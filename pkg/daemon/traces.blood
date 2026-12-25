@@ -1,0 +1,80 @@
+namespace daemon
+
+priv struct Trace {
+    call: yoke.ToolCall
+    started: str
+    ended: str = ""
+    result: str = "null"
+    status: str = "pending"
+    projection: str = ""
+    turn: u64
+    iteration: u64
+    sequence: u64
+    before: str
+    after: str = "[]"
+}
+
+priv fn trace_json(t: Trace,detail: bool) -> str {
+    let v = std.json.Value.parse(t.call.arguments) ?? .Null
+    let args = yoke.Obj.new().str("raw",t.call.arguments).raw("executed",if v.is_object() { v.encode() } else { "null" }).done()
+    let time = yoke.Obj.new().str("started",t.started).raw("ended",nullable(t.ended)).raw("durationMs","null").done()
+    yoke.Obj.new().str("id",t.call.id).str("toolName",t.call.name).str("status",t.status)
+        .raw("turnID","${t.turn}").raw("iteration","${t.iteration}").raw("sequence","${t.sequence}")
+        .raw("arguments",args).raw("time",time).raw("result",t.result).raw("resultProjection",if detail { nullable(t.projection) } else { "null" })
+        .raw("output","{\"retainedChars\":0,\"truncated\":false,\"latestSeq\":0}").raw("context",t.before).raw("afterContext",t.after).str("retention","session").done()
+}
+
+priv fn traces(session: store.Session,r: Request,parts: Vec<str>) -> Response fails { store.Error } {
+    let calls: Vec<Trace> = []
+    let pending: Map<str,u64> = Map.new()
+    let turn: u64 = 0
+    let iteration: u64 = 0
+    let context: str = "[]"
+    let marked: u64 = 0
+    for e in session.tree.branch() {
+        let m = e.to_message()? ?? continue
+        if m.role==.User { turn+=1
+            iteration=0 }
+        if m.role==.Assistant { iteration+=1 }
+        if (m.role==.User || m.role==.Assistant) && m.content!="" {
+            context = yoke.json_list([yoke.Obj.new().str("role",m.role.name()).str("text",yoke.first_chars(m.content,1000)).done()])
+            for i in marked..calls.len() { calls[i].after=context.clone() }
+            marked=calls.len()
+        }
+        for call in m.calls {
+            pending.insert(call.id.clone(),calls.len())
+            calls.push(Trace {call:call.clone(),started:e.created_at.clone(),turn,iteration,sequence:calls.len()+1,before:context.clone()})
+        }
+        if m.role==.Tool {
+            let at = pending.remove(m.call_id) ?? continue
+            let value = std.json.Value.parse(m.content) ?? .Null
+            calls[at].ended=e.created_at.clone()
+            calls[at].projection=m.projected.clone()
+            calls[at].status=if yoke.flag(value,"cancelled") { "cancelled" } else if yoke.flag(value,"ok",true) { "ok" } else { "failed" }
+            calls[at].result=if value.is_object() { value.encode() } else { yoke.Obj.new().str("output",m.content).done() }
+        }
+    }
+    if parts.len()>=4 {
+        for t in calls {
+            if t.call.id!=parts[3] { continue }
+            if parts.len()==4 { return data(trace_json(t,true)) }
+            if parts.len()==5 && parts[4]=="output" {
+                return Response {body:"{\"data\":[],\"cursor\":{\"next\":0,\"truncatedBefore\":0}}"}
+            }
+            return missing()
+        }
+        return problem(404,"tool_call_not_found")
+    }
+    let status = param(r,"status")
+    let target = param(r,"turnID")
+    calls.retain({ t => (status=="" || t.status==status) && (target=="" || "${t.turn}"==target) })
+    if param(r,"order")=="latest" { calls.reverse() }
+    let start: u64 = 0
+    if r.query.lookup("cursor") is .Some(anchor) { start=(calls.find_index({ t => t.call.id==anchor }) ?? return bad())+1 }
+    let limit = if r.query.contains("limit") { page_limit(r) } else { 100 }
+    let end = std.num.min(start+limit,calls.len())
+    let page: Vec<str> = []
+    for i in start..end { page.push(trace_json(calls[i],false)) }
+    let next = if end>0 && end<calls.len() { calls[end-1].call.id.clone() } else { "" }
+    Response {body:yoke.Obj.new().raw("data",yoke.json_list(page)).raw("cursor",cursor(next)).raw("total","${calls.len()}").done()}
+}

@@ -1,0 +1,258 @@
+namespace daemon
+
+priv fn prompt_json(i: store.Input) -> str {
+    yoke.Obj.new().str("text",i.prompt).raw("attachments",i.attachments).bool("continuation",i.continuation).done()
+}
+priv fn pause(i: store.Input) -> str {
+    match i.phase { .Paused(.Workspace) => q("workspace"), .Paused(.User) => q("user"), _ => "null" }
+}
+priv fn hold(queue: store.Queue) -> str {
+    match queue.held { .Some(reason) => yoke.Obj.new().str("reason",reason).done(), .None => "null" }
+}
+priv fn input_obj(i: store.Input,k: str) -> yoke.Obj {
+    let turn = match i.phase { .Running(t) => "$t", _ => "null" }
+    let outcome = match i.phase { .Settled { outcome:o,.. } => q(o.name()), _ => "null" }
+    yoke.Obj.new().str(k,i.id).str("phase",i.phase.name()).str("delivery",i.delivery.name())
+        .raw("position",if i.phase.is_waiting() { "${i.position}" } else { "null" }).raw("pauseCause",pause(i))
+        .raw("turnID",turn).raw("outcome",outcome).raw("clientID",opt(i.client_id)).str("prompt",i.prompt)
+}
+priv fn queue_json(queue: store.Queue) -> str {
+    let items = queue.items.map({ i =>
+        yoke.Obj.new().str("id",i.id).raw("prompt",prompt_json(i)).str("delivery",i.delivery.name())
+            .bool("paused",i.phase is .Paused(_)).str("createdAt",i.created_at).raw("pauseCause",pause(i)).done()
+    })
+    yoke.Obj.new().raw("revision","${queue.revision}").raw("items",yoke.json_list(items)).raw("held",hold(queue))
+        .raw("pendingImages",queue.pending_images).raw("inputRevision","${queue.input_revision}").done()
+}
+
+priv fn queue_changed(s: Server,mut db: store.Store,id: str) needs { Needs } fails { store.Error } {
+    let queue = db.queue(id)?
+    let _ = publish(s,mut db,id,"session.queue.updated",yoke.Obj.new().raw("revision","${queue.revision}").done())?
+}
+
+priv fn changed(s: Server,mut db: store.Store,id: str,i: store.Input,previous: str,cause: str) needs { Needs } fails { store.Error } {
+    let queue = db.queue(id)?
+    let payload = input_obj(i,"inputID").raw("previous",nullable(previous)).str("cause",cause).raw("inputRevision","${queue.input_revision}").done()
+    let _ = publish(s,mut db,id,"session.input.changed",payload)?
+}
+priv fn held(s: Server,mut db: store.Store,id: str,reason: str) needs { Needs } fails { store.Error } {
+    let queue = db.set_hold(id,if reason == "" { .None } else { .Some(reason.clone()) })?
+    let payload = yoke.Obj.new().raw("held",hold(queue)).raw("inputRevision","${queue.input_revision}").done()
+    let _ = publish(s,mut db,id,"session.queue.held",payload)?
+}
+
+priv fn capture(mut s: Server,mut db: store.Store,id: str,i: store.Input) needs { Needs } fails { store.Error } {
+    if i.client_id is .Some(owner) {
+        let env = s.clients.lookup("$id:$owner") ?? ""
+        let approval = (s.modes.lookup("$id:$owner") ?? "")=="approval-required"
+        s.bindings.insert("$id:${i.id}",(env,approval))
+    }
+    pin_files(mut db,id,i.attachments)?
+}
+priv fn pin_files(mut db: store.Store,id: str,raw: str) needs { Needs } fails { store.Error } {
+    let files = std.json.Value.parse(raw) ?? return
+    for i in 0..files.len() {
+        let file = files.at_view(i) ?? continue
+        if upload_id(field(file,"uri")) is .Some(key) { db.pin_upload(id,key)? }
+    }
+}
+
+priv fn check_prompt(mut db: store.Store,id: str,p: std.json.Value,text: str,files: str) -> Response needs { Needs } fails { store.Error } {
+    if yoke.flag(p,"continuation") {
+        if text!="" || files!="[]" { return problem(400,"invalid_continuation") }
+        if !db.load(id)?.tree.branch().any({ e => e.kind==.User }) { return problem(400,"empty_continuation") }
+    } else if text.trim()=="" && files=="[]" { return problem(400,"empty_prompt") }
+    Response {}
+}
+
+priv fn submit(mut s: Server,mut db: store.Store,id: str,b: std.json.Value) -> Response needs { Needs } fails { store.Error } {
+    let p = b.get_view("prompt") ?? return bad()
+    let prompt = field(p,"text")
+    if prompt.len()>1_048_576 { return problem(413,"prompt_too_large") }
+    let attachments: str = "[]"
+    if p.get_view("attachments") is .Some(a) {
+        if !a.is_array() { return bad() }
+        if a.len()>20 { return problem(400,"too_many_attachments") }
+        let checked = validate_uploads(mut db,id,a)?
+        if checked.status!=200 { return checked }
+        attachments=a.encode()
+    }
+    let validation = check_prompt(mut db,id,p,prompt,attachments)?
+    if validation.status!=200 { return validation }
+    let delivery: store.Delivery = match yoke.opt_str(b,"delivery") ?? "steer" {
+        "steer" => .Steer, "queue" => .Queue, _ => return bad(),
+    }
+    let owner = yoke.opt_str(b,"clientID")
+    if owner is .Some(o) { if !s.clients.contains("$id:$o") { return problem(409,"client_not_attached") } }
+    let resume = yoke.flag(b,"resume",true)
+    let key = yoke.opt_str(b,"id")
+    let fresh = true
+    if key is .Some(k) {
+        if k.len()==0 || k.len()>128 || k.contains("\0") { return bad() }
+        fresh = db.input(id,k)?.is_none()
+    }
+    if fresh && owner.is_some() && s.bindings.len()>=512 { return problem(429,"queue_full") }
+    let n = store.NewInput { id:key,prompt,delivery,client_id:owner,attachments,continuation:yoke.flag(p,"continuation") }
+    let input = db.admit(id,n,resume && fresh)?
+    let seq = input.seq
+    if fresh {
+        capture(mut s,mut db,id,input)?
+        let payload = yoke.Obj.new().str("inputID",input.id).raw("clientID",opt(input.client_id)).str("delivery",delivery.name()).raw("prompt",prompt_json(input)).done()
+        seq = publish(s,mut db,id,"session.prompt.admitted",payload)?
+        changed(s,mut db,id,input,"","admit")?
+        queue_changed(s,mut db,id)?
+        let t = runtime(s,id)
+        if !resume && t.input=="" { held(s,mut db,id,"manual")? }
+        if resume {
+            if delivery==.Steer && t.input!="" { stop_turn(mut s,mut db,id,"steering")? }
+            wake(mut s,mut db,id)?
+        }
+    }
+    let current = db.input(id,input.id)? ?? return bad()
+    let promoted: str = "null"
+    if fresh && current.phase.is_active() { promoted = "${seq+3}" }
+    if !fresh {
+        let after: u64 = 0
+        while true {
+            let page = db.history(id,after,200)?
+            for raw in page {
+                after+=1
+                let event = std.json.Value.parse(raw) ?? continue
+                let payload = event.get_view("data") ?? continue
+                if field(payload,"inputID")!=input.id { continue }
+                if field(event,"type")=="session.prompt.admitted" { seq=after }
+                if field(event,"type")=="session.prompt.promoted" { promoted="$after" }
+            }
+            if page.len()<200 || promoted!="null" { break }
+        }
+    }
+    let phase = if fresh && current.phase.is_active() { "promoted" } else { current.phase.name() }
+    data(yoke.Obj.new().str("id",input.id).str("sessionID",id).raw("prompt",prompt_json(input)).str("delivery",delivery.name())
+        .str("phase",phase).raw("admittedSeq","$seq").raw("promotedSeq",promoted).str("timeCreated",input.created_at).done())
+}
+
+priv fn edit(mut s: Server,mut db: store.Store,id: str,b: std.json.Value) -> Response needs { Needs } fails { store.Error } {
+    let expected = yoke.opt_u64(b,"expectedRevision") ?? return bad()
+    let ops = b.get_view("operations") ?? return bad()
+    if !ops.is_array() || ops.len()>1000 { return bad() }
+    let admissions: Vec<store.NewInput> = []
+    if b.get_view("admissions") is .Some(a) {
+        if !a.is_array() || a.len()>100 { return bad() }
+        for i in 0..a.len() {
+            let item = a.at_view(i) ?? return bad()
+            let key = yoke.opt_str(item,"id") ?? "inp_${store.new_entry_id()?}"
+            if key=="" || key.len()>128 || key.contains("\0") { return bad() }
+            let owner = yoke.opt_str(item,"clientID")
+            if owner is .Some(o) { if !s.clients.contains("$id:$o") { return problem(409,"client_not_attached") } }
+            let p = item.get_view("prompt") ?? return bad()
+            let text = field(p,"text")
+            if text.len()>1_048_576 { return bad() }
+            let delivery: store.Delivery = match yoke.opt_str(item,"delivery") ?? "steer" {
+                "steer"=>.Steer, "queue"=>.Queue, _=>return bad(),
+            }
+            let files: str = "[]"
+            if p.get_view("attachments") is .Some(items) {
+                let check = validate_uploads(mut db,id,items)?
+                if check.status!=200 { return check }
+                files = items.encode()
+            }
+            let validation = check_prompt(mut db,id,p,text,files)?
+            if validation.status!=200 { return validation }
+            admissions.push(store.NewInput {id:.Some(key),prompt:text,delivery,client_id:owner,attachments:files,continuation:yoke.flag(p,"continuation")})
+        }
+    }
+    let changes: Vec<store.QueueEdit> = []
+    for i in 0..ops.len() {
+        let item = ops.at_view(i) ?? return bad()
+        let key = field(item,"id")
+        let change: store.QueueEdit = match field(item,"op") {
+            "remove" => .Remove {id:key},
+            "setDelivery" => .Deliver {id:key,delivery:match field(item,"delivery") { "queue"=>.Queue,"steer"=>.Steer,_=>return bad() }},
+            "setPaused" => .Pause {id:key,paused:(item.get_view("paused") ?? return bad()).as_bool() ?? return bad()},
+            "moveBefore" => .MoveBefore {id:key,other:field(item,"beforeID")},
+            "moveAfter" => .MoveAfter {id:key,other:field(item,"afterID")},
+            "moveToStart" => .MoveToStart {id:key},
+            "update" => {
+                let p = item.get_view("prompt") ?? return bad()
+                let text = field(p,"text")
+                if text.trim()=="" || text.len()>1_048_576 { return bad() }
+                let files: str = "[]"
+                if p.get_view("attachments") is .Some(items) {
+                    let check = validate_uploads(mut db,id,items)?
+                    if check.status!=200 { return check }
+                    files = items.encode()
+                }
+                .Update {id:key,prompt:text,attachments:files,skill:yoke.opt_str(p,"skill")}
+            },
+            _ => return bad(),
+        }
+        changes.push(change)
+    }
+    let resume = yoke.flag(b,"resume",true)
+    let images: Option<str> = if b.get_view("pendingImages").is_some() { .Some(std.json.encode(yoke.str_list(b,"pendingImages"))) } else { .None }
+    if s.bindings.len()+admissions.len()>512 { return problem(429,"queue_full") }
+    let queue = db.edit_queue(id,expected,changes,resume,images,admissions)?
+    for change in changes {
+        if change is .Remove {id:key} { let _ = s.bindings.remove("$id:$key") }
+        if change is .Update {attachments,..} { pin_files(mut db,id,attachments)? }
+    }
+    for item in admissions {
+        let added = db.input(id,item.id ?? continue)? ?? continue
+        capture(mut s,mut db,id,added)?
+        let payload = yoke.Obj.new().str("inputID",added.id).raw("clientID",opt(added.client_id)).str("delivery",added.delivery.name()).raw("prompt",prompt_json(added)).done()
+        let _ = publish(s,mut db,id,"session.prompt.admitted",payload)?
+        changed(s,mut db,id,added,"","admit")?
+    }
+    let _ = publish(s,mut db,id,"session.queue.updated",queue_json(queue))?
+    if resume { wake(mut s,mut db,id)? }
+    data(queue_json(db.queue(id)?))
+}
+
+priv fn inputs(mut s: Server,mut db: store.Store,id: str,r: Request,route: str,parts: Vec<str>) -> Response needs { Needs } fails { store.Error } {
+    match route {
+        "POST prompt" => return submit(mut s,mut db,id,r.body)?,
+        "GET queue" => return data(queue_json(db.queue(id)?)),
+        "PATCH queue" => return edit(mut s,mut db,id,r.body)?,
+        "POST queue/resume" => {
+            held(s,mut db,id,"")?
+            wake(mut s,mut db,id)?
+            return data(queue_json(db.queue(id)?))
+        },
+        "GET input" => {
+            let queue = db.queue(id)?
+            let items = db.live_inputs(id,param(r,"live")=="false")?.map({ i => input_obj(i,"id").done() })
+            return data(yoke.Obj.new().raw("inputRevision","${queue.input_revision}").raw("held",hold(queue)).raw("inputs",yoke.json_list(items)).done())
+        },
+        "POST interrupt" => {
+            let t = runtime(s,id)
+            if t.operation!="" { return data("{\"interrupted\":false,\"turnID\":null,\"reason\":\"operation_not_interruptible\"}") }
+            if t.input!="" { stop_turn(mut s,mut db,id,"user")? }
+            return data(yoke.Obj.new().bool("interrupted",t.input!="").raw("turnID",if t.input=="" { "null" } else { "${t.turn}" }).raw("reason","null").done())
+        },
+        "POST wait" | "POST drain" => {
+            let ms = std.num.parse_u64(r.query.lookup("timeoutMs") ?? "30000") ?? return bad()
+            if ms<1 || ms>300000 { return bad() }
+            s.waiting.insert(r.fd,Wait { session:id.clone(),until:tick()+ms,drain:route=="POST drain" })
+            return Response {status:0}
+        },
+        _ => (),
+    }
+    if parts.len()>=4 && parts[2]=="input" {
+        let key = parts[3]
+        let i = db.input(id,key)? ?? return problem(404,"input_not_found")
+        if parts.len()==5 && parts[4]=="cancel" && r.method=="POST" {
+            if i.phase.is_waiting() {
+                let queue = db.queue(id)?
+                let _ = db.edit_queue(id,queue.revision,[.Remove {id:key.clone()}])?
+                let _ = s.bindings.remove("$id:$key")
+                let removed = db.input(id,key)? ?? return bad()
+                changed(s,mut db,id,removed,i.phase.name(),"remove")?
+                queue_changed(s,mut db,id)?
+                let _ = publish(s,mut db,id,"session.prompt.removed",yoke.Obj.new().str("inputID",key).done())?
+            } else if i.phase.is_active() { stop_turn(mut s,mut db,id,"user")? } else { return problem(409,"input_settled") }
+            i = db.input(id,key)? ?? return bad()
+        } else if parts.len()!=4 || r.method!="GET" { return missing() }
+        return data(input_obj(i,"id").done())
+    }
+    missing()
+}

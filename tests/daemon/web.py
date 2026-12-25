@@ -1,0 +1,48 @@
+"""Fetch the binary's public assets into an isolated copy of the JS test harness."""
+
+import http.client
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from parity import start
+
+
+def run(binary, python_root):
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        start(binary, Path(tmp) / "home") as (_, rec),
+    ):
+        base = Path(tmp)
+        web = Path("src/yoke/web")
+        for path in (python_root / web).rglob("*"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(python_root / web)
+            c = http.client.HTTPConnection("127.0.0.1", rec["port"], timeout=4)
+            c.request("GET", "/" if str(rel) == "index.html" else "/" + rel.as_posix())
+            r = c.getresponse()
+            assert r.status == 200, rel
+            data = r.read()
+            c.close()
+            if path.name not in ("session-view.js", "inspector.js"):
+                assert data == path.read_bytes(), rel
+            target = base / web / rel
+            target.parent.mkdir(exist_ok=True, parents=True)
+            target.write_bytes(data)
+        shutil.copytree(
+            python_root / "scripts",
+            base / "scripts",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        (base / "package.json").write_text('{"type":"module"}')
+        scripts = sorted((base / "scripts").glob("test_web_*.mjs"))
+        subprocess.run(
+            ["node", "--test", "--test-concurrency=1", *scripts], cwd=base, check=True
+        )
+
+
+if __name__ == "__main__":
+    run(sys.argv[1], Path(sys.argv[2]))

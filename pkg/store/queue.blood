@@ -68,7 +68,8 @@ pub fn Store.queue(mut s: Store, session: str) -> Queue needs { std.sys.Fs } fai
 }
 
 /// Inputs that are not settled or removed, in order of admission.
-pub fn Store.live_inputs(mut s: Store, session: str) -> Vec<Input> needs { std.sys.Fs } fails { Error } {
+pub fn Store.live_inputs(mut s: Store, session: str, include_terminal: bool = false) -> Vec<Input> needs { std.sys.Fs } fails { Error } {
+    if include_terminal { return read_inputs(mut s.db,session,"1=1 ORDER BY seq")? }
     read_inputs(mut s.db, session, "phase NOT IN ('settled', 'removed') ORDER BY seq")?
 }
 
@@ -113,7 +114,7 @@ pub fn Store.admit(mut s: Store, session: str, n: NewInput, resume: bool = false
 /// Applies `edits` together. Fails with `QueueConflict` when the queue is not at `expected`.
 /// `resume` lifts a hold; `pending_images` replaces the JSON array of that name.
 pub fn Store.edit_queue(mut s: Store, session: str, expected: u64, edits: Vec<QueueEdit>, resume: bool = false,
-    pending_images: Option<str> = .None) -> Queue needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    pending_images: Option<str> = .None, admissions: Vec<NewInput> = []) -> Queue needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     write(mut s.db, { mut db =>
         need_session(mut db, session)?
         let q = read_queue(mut db, session)?
@@ -124,8 +125,21 @@ pub fn Store.edit_queue(mut s: Store, session: str, expected: u64, edits: Vec<Qu
             q.pending_images = images.clone()
         }
         for e in edits { apply_edit(mut db, session, mut q, e)? }
+        for n in admissions {
+            let id = n.id.clone() ?? fail invalid("Batch admissions require input IDs.")
+            if find_input(mut db, session, id)?.is_some() { fail Error.InputConflict {id} }
+            let _ = parse_json(n.attachments, "The attachment list")?
+            let seq = number(mut db, "SELECT max(seq) FROM inputs WHERE session_id = ?", [text(session)])? + 1
+            let input = Input {
+                id, seq, prompt: n.prompt.clone(), attachments: n.attachments.clone(), continuation: n.continuation,
+                skill: n.skill.clone(), delivery: n.delivery, client_id: n.client_id.clone(), created_at: now(), phase: .Queued,
+                position: q.items.len(),
+            }
+            write_input(mut db, session, input)?
+            q.items.push(input)
+        }
         q.revision += 1
-        q.input_revision += edits.len()
+        q.input_revision += edits.len() + admissions.len()
         write_queue(mut db, session, mut q)?
         q
     })?

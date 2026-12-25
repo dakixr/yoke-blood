@@ -1,0 +1,164 @@
+namespace daemon
+
+pub shareable extern service Net {
+    priv fn connect(path: [u8], request: [u8]) -> i32 = "yb_connect";
+    priv fn read(fd: i32, mut out: [u8]) -> i64 = "yb_read";
+    priv fn release(fd: i32) = "yb_release";
+    priv fn autostart(env: [u8]) -> i32 = "yb_autostart";
+    priv fn list(root: [u8], path: [u8], mut out: [u8]) -> i64 = "yb_list";
+    priv fn file(root: [u8], path: [u8], mut out: [u8]) -> i64 = "yb_file";
+    priv fn materialize(id: [u8], data: [u8]) -> i32 = "yb_materialize";
+    priv fn pid() -> i32 = "yb_pid";
+    priv fn project(path: [u8]) -> i32 = "yb_project";
+    priv fn directory(path: [u8]) -> i32 = "yb_dir";
+    priv fn start(path: [u8], port: i32, fallback: i32) -> i32 = "yb_start";
+    priv fn publish(json: [u8]) -> i32 = "yb_publish";
+    priv fn next(mut id: i32, mut local: i32, mut buf: [u8]) -> i64 = "yb_next";
+    priv fn close(id: i32) = "yb_close";
+    priv fn send(id: i32, data: [u8], done: i32) -> i32 = "yb_send";
+    priv fn asset(id: i32, path: [u8]) -> i32 = "yb_asset";
+    priv fn spawn(env: [u8]) -> i32 = "yb_spawn";
+    priv fn cancel(id: i32) = "yb_cancel";
+    priv fn reap() = "yb_reap";
+    priv fn finish() = "yb_finish";
+}
+
+priv bundle Needs = { Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio }
+
+priv struct Response { status: u64 = 200, body: str = "" }
+priv fn data(json: str) -> Response { Response { body: yoke.Obj.new().raw("data",json).done() } }
+priv fn problem(status: u64, code: str, message: str = "") -> Response {
+    let err = yoke.Obj.new().str("code",code).str("message",if message == "" { code } else { message })
+        .raw("details","{}").str("requestID","").done()
+    Response { status, body: yoke.Obj.new().raw("error",err).done() }
+}
+priv fn bad() -> Response { problem(422,"validation_error","Invalid request.") }
+priv fn missing() -> Response { problem(404,"not_found") }
+priv fn db_error(e: store.Error) -> Response {
+    match e {
+        .SessionNotFound(_) => problem(404,"session_not_found"),
+        .SessionExists(_) => problem(409,"session_identity_conflict"),
+        .QueueConflict { .. } => problem(409,"queue_revision_conflict"),
+        .TreeConflict { .. } => problem(409,"tree_revision_conflict"),
+        .InputConflict(_) => problem(409,"input_identity_conflict"),
+        .Invalid(_) => bad(),
+        _ => problem(503,"storage_unavailable"),
+    }
+}
+
+priv fn reply(fd: i32, r: Response) needs { Net } {
+    if r.status == 0 { return }
+    let body = r.body
+    let h = "HTTP/1.1 ${r.status} Response\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+    if Net.send(fd,h,0) != 0 || Net.send(fd,body,1) != 0 { Net.close(fd) }
+}
+
+priv struct Request {
+    fd: i32
+    method: str
+    path: str
+    query: Map<str,str>
+    mime: str = ""
+    upload: Vec<u8> = []
+    body: std.json.Value = .Null
+}
+
+priv fn param(r: Request, key: str) -> str { r.query.lookup(key) ?? "" }
+priv fn page_limit(r: Request) -> u64 { std.num.parse_u64(r.query.lookup("limit") ?? "50") ?? 0 }
+priv fn nibble(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b-48) }
+    if b >= 97 && b <= 102 { return .Some(b-87) }
+    if b >= 65 && b <= 70 { return .Some(b-55) }
+    .None
+}
+priv fn decode(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 37 {
+            if i+2 >= s.len() { return .None }
+            let a = nibble(s.byte(i+1)) ?? return .None
+            let b = nibble(s.byte(i+2)) ?? return .None
+            out.push_byte(a*16+b)
+            i += 3
+        } else {
+            out.push_byte(if c == 43 { 32 } else { c })
+            i += 1
+        }
+    }
+    let v = out.to_str() ?? return .None
+    if v.contains("\0") { .None } else { .Some(v) }
+}
+
+priv struct Packet { bytes: std.bytes.Bytes, at: u64, end: u64 = 0, size: u64 = 0 }
+priv fn parse_packet(mut p: Packet, fd: i32, local: bool, port: i32, token: str) -> Option<Request> needs { Net } fails { Response } {
+    let buf = p.bytes.view_of()
+    if buf.len()<4 { return .None }
+    if p.end == 0 {
+        for i in 3..buf.len() {
+            if buf[i-3] == 13 && buf[i-2] == 10 && buf[i-1] == 13 && buf[i] == 10 { p.end = i+1
+                break }
+        }
+        if p.end > 16384 || (p.end == 0 && buf.len() > 16384) { fail problem(431,"headers_too_large") }
+        if p.end == 0 { return .None }
+    }
+    if buf.len() < p.end+p.size { return .None }
+    let head = std.text.from_utf8_slice(buf[0..p.end]) ?? fail bad()
+    if head.contains("\0") { fail bad() }
+    let lines = head.split("\r\n")
+    if lines.len() < 3 || lines.len() > 100 { fail bad() }
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !first[1].starts_with("/") || (first[2]!="HTTP/1.1" && first[2]!="HTTP/1.0") { fail bad() }
+    let h: Map<str,str> = Map.new()
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line == "" { continue }
+        if line.contains("\r") || line.contains("\n") { fail bad() }
+        let at = line.find(":") ?? fail bad()
+        let k = std.text.ascii_lower_str(line[0..at].clone())
+        if k.trim() != k || h.contains(k) || k == "transfer-encoding" || k == "expect" { fail bad() }
+        h.insert(k,line[at+1..line.len()].trim().clone())
+    }
+    let host = h.lookup("host") ?? ""
+    let origin = h.lookup("origin") ?? ""
+    if !(host == "127.0.0.1:$port" || host == "localhost:$port" || (local && (host == "yoke" || host == "localhost"))) ||
+        (origin != "" && origin != "http://$host") { fail problem(403,"forbidden") }
+    let url = first[1].split("?")
+    if url.len() > 2 || url[0].contains("..") || url[0].contains("%") || url[0].contains("\\") { fail missing() }
+    let path = url[0]
+    if first[0] == "GET" && !path.starts_with("/api/") {
+        let asset = if path == "/" || path == "/new" || path == "/settings" || (path.starts_with("/session/") && store.is_session_id(path[9..path.len()])) { "/index.html" } else { path.clone() }
+        if Net.asset(fd,asset) == 1 { fail Response { status: 0 } }
+        fail missing()
+    }
+    if !local && !(first[0] == "GET" && (path == "/api/v1/health" || path == "/api/v1/openapi.json" || path == "/api/v1/daemon/identity")) &&
+        !std.crypto.ct_eq(h.lookup("authorization") ?? "","Bearer $token") { fail problem(401,"unauthorized","Invalid or missing bearer token.") }
+    if !path.starts_with("/api/v1/") { fail missing() }
+    let size = std.num.parse_u64(h.lookup("content-length") ?? "0") ?? fail bad()
+    if size>20_980_000 { fail problem(413,"attachment_too_large") }
+    if path!="/api/v1/upload" && size > 2_097_152 { fail problem(413,"request_too_large") }
+    p.size = size
+    if buf.len() < p.end+size { return .None }
+    if buf.len() != p.end+size { fail bad() }
+    let query: Map<str,str> = Map.new()
+    if url.len() == 2 {
+        for pair in url[1].split("&") {
+            if query.len() > 64 { fail bad() }
+            let eq = pair.find("=") ?? continue
+            query.insert(pair[0..eq].clone(),decode(pair[eq+1..pair.len()]) ?? fail bad())
+        }
+    }
+    let r = Request { fd,method:first[0].clone(),path:path[8..path.len()].clone(),query }
+    if r.path=="upload" {
+        r.mime = h.lookup("content-type") ?? ""
+        r.upload = buf[p.end..buf.len()].to_vec()
+        return .Some(r)
+    }
+    if size > 0 {
+        let raw = std.text.from_utf8_slice(buf[p.end..buf.len()]) ?? fail bad()
+        r.body = std.json.Value.parse(raw) ?? fail bad()
+        if !r.body.is_object() { fail bad() }
+    }
+    .Some(r)
+}

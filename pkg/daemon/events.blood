@@ -1,0 +1,109 @@
+namespace daemon
+
+priv fn q(s: str) -> str { yoke.json_str(s) }
+priv fn opt(s: Option<str>) -> str { match s { .Some(v) => q(v), .None => "null" } }
+priv fn nullable(s: str) -> str { if s == "" { "null" } else { q(s) } }
+priv fn field(b: std.json.Value, k: str) -> str { yoke.opt_str(b,k) ?? "" }
+priv fn location(dir: str) -> str { yoke.Obj.new().str("directory",dir).done() }
+priv fn tick() -> u64 needs { std.sys.Clock } { std.sys.Clock.now()/1_000_000 }
+priv fn stamp() -> str needs { std.sys.Clock } { std.json.encode(std.sys.Clock.wall().ns.to_f64()/1_000_000_000.0) }
+
+priv struct Stream { session: str, lease: str, only_lease: bool }
+priv struct Wait { session: str, until: u64, drain: bool }
+priv struct Runtime {
+    pending: str = ""
+    request: str = ""
+    details: str = ""
+    operation: str = ""
+    worker: i32 = -1
+    input: str = ""
+    turn: u64 = 0
+    started: str = ""
+    activity: str = ""
+    reason: str = ""
+    error: str = ""
+    revision: u64 = 0
+    deadline: u64 = 0
+    usage: str = ""
+}
+priv struct Server {
+    port: i32
+    token: str
+    home: str
+    idle: u64
+    last: u64
+    heartbeat: u64
+    exit: str = ""
+    streams: Map<i32,Stream> = Map.new()
+    titles: Map<str,i32> = Map.new()
+    waiting: Map<i32,Wait> = Map.new()
+    packets: Map<i32,Packet> = Map.new()
+    active: Map<str,Runtime> = Map.new()
+    workers: Map<i32,str> = Map.new()
+    policies: Map<str,Map<str,bool>> = Map.new()
+    modes: Map<str,str> = Map.new()
+    bindings: Map<str,(str,bool)> = Map.new()
+    clients: Map<str,str> = Map.new()
+    owners: Map<str,Vec<str>> = Map.new()
+    ready: Vec<str> = []
+}
+priv fn runtime(s: Server,id: str) -> Runtime { s.active.lookup(id) ?? Runtime {} }
+priv fn snapshot(t: Runtime,live: bool = false) -> str {
+    let busy = t.input != "" || t.operation!=""
+    let state = if t.reason != "" { "stopping" } else if t.pending!="" { "waiting_input" } else if busy { "running" } else if t.error != "" { "error" } else { "idle" }
+    let phase = if t.reason != "" { "retiring" } else if t.operation!="" { "operation_active" } else if busy { "turn_active" } else { "idle" }
+    let obj = yoke.Obj.new().str("state",state).str("phase",phase).raw("revision","${t.revision}")
+        .raw("inputID",nullable(t.input)).raw("turnID",if t.input!="" { "${t.turn}" } else { "null" })
+        .raw("startedAt",nullable(t.started)).raw("activity",nullable(t.activity)).raw("operation",if t.operation=="" { "null" } else { yoke.Obj.new().str("id",t.operation).str("kind",if t.operation.starts_with("title_") { "title" } else { "compaction" }).done() })
+        .raw("error",nullable(t.error))
+    if live { return obj.done() }
+    obj.raw("lastError",nullable(t.error)).done()
+}
+priv fn envelope(eid: str, kind: str, seq: u64, id: str, dir: str, payload: str) -> str needs { std.sys.Clock } {
+    let durable = if seq == 0 { "null" } else { yoke.Obj.new().str("aggregateID",id).raw("seq","$seq").raw("version","1").done() }
+    yoke.Obj.new().str("id",eid).str("type",kind).str("time",store.now()).raw("sessionID",nullable(id))
+        .raw("location",if id == "" { "null" } else { location(dir) }).raw("durable",durable).raw("data",payload).done()
+}
+
+priv fn frame(fd: i32, kind: str, eid: str, json: str) needs { Net } {
+    let out = std.bytes.Bytes.new()
+    http.sse_event(mut out,kind,eid,json)
+    let _ = Net.send(fd,out.view_of(),0)
+}
+
+priv fn publish(s: Server, mut db: store.Store, id: str, kind: str, payload: str, durable: bool = true) -> u64 needs { Needs } fails { store.Error } {
+    let eid = "evt_${store.new_entry_id()?}"
+    let seq = if durable { db.event_seq(id)?+1 } else { 0 }
+    let json = envelope(eid,kind,seq,id,db.info(id)?.workspace ?? "",payload)
+    if durable { db.record_event(id,seq,json)? }
+    for fd in s.streams.keys_view() {
+        let c = s.streams.get_view(fd) ?? continue
+        if !c.only_lease && (c.session == "" || c.session == id) { frame(fd,kind,eid,json) }
+    }
+    seq
+}
+
+priv fn transition(mut s: Server, mut db: store.Store,id: str,move t: Runtime) needs { Needs } fails { store.Error } {
+    t.revision = runtime(s,id).revision+1
+    let snapshot = snapshot(t,true)
+    s.active.insert(id.clone(),move t)
+    let _ = publish(s,mut db,id,"session.active.changed",snapshot,false)?
+}
+
+priv fn subscribe(mut s: Server,r: Request) -> Response needs { Needs } {
+    let client = param(r,"client")
+    let only = r.path == "daemon/lease"
+    if (client == "" && (only || r.query.contains("client"))) || client.len()>64 { return bad() }
+    let lease = if client == "" { "" } else {
+        let pid = std.num.parse_u64(param(r,"pid")) ?? 0
+        yoke.Obj.new().str("id","lease_${r.fd}").str("client",client).raw("pid",if pid==0 { "null" } else { "$pid" }).raw("openedAt",stamp()).done()
+    }
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+    if Net.send(r.fd,head,0) != 0 { return problem(503,"unavailable") }
+    if only { frame(r.fd,"daemon.lease","",lease) } else {
+        let payload = yoke.Obj.new().str("serverInstanceID","daemon_${Net.pid()}").done()
+        frame(r.fd,"server.connected","connected",envelope("connected","server.connected",0,"","",payload))
+    }
+    s.streams.insert(r.fd,Stream {session:param(r,"sessionID"),lease,only_lease:only})
+    Response { status:0 }
+}

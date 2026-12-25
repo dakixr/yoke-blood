@@ -1,0 +1,241 @@
+namespace daemon
+
+priv const BUILD: str = "yoke-blood-0.1.0"
+priv const FEATURES: str = """
+    {"protocolVersion":"3","features":{"globalEvents":true,"promptAdmission":true,"inputLifecycle":true,"steering":true,"queueEditor":true,"sessionTree":true,"toolInspector":true,"processInspector":false,"pty":false,"permissions":true,"questions":true,"mcp":false,"skills":true,"images":true,"sessionArchive":true,"sessionTitleRegeneration":true},"limits":{"maxPromptBytes":1048576,"maxAttachmentBytes":20971520,"historyPageMax":200}}
+    """
+priv fn leases(s: Server) -> Vec<str> {
+    let list: Vec<str> = []
+    for fd in s.streams.keys_view() {
+        let c = s.streams.get_view(fd) ?? continue
+        if c.lease!="" { list.push(c.lease.clone()) }
+    }
+    list
+}
+priv fn busy(s: Server) -> bool { s.workers.len()>0 || s.ready.len()>0 }
+priv fn status(s: Server,mut db: store.Store) -> Response needs { Needs } fails { store.Error } {
+    let running: Vec<str> = []
+    for id in s.active.keys_view() { if occupied(runtime(s,id)) { running.push(id.clone()) } }
+    let work = yoke.Obj.new().raw("runningSessions",std.json.encode(running)).raw("runnableQueues",std.json.encode(db.runnable_sessions()?))
+        .raw("heldQueues",std.json.encode(db.held_sessions()?)).raw("mutations","0").bool("admissionChanged",false).done()
+    data(yoke.Obj.new().raw("pid","${Net.pid()}").str("buildID",BUILD).str("protocolVersion","3").str("databasePath",db.path)
+        .str("socket","${s.home}/.yoke-blood/daemon.sock").raw("port","${s.port}").bool("idleExit",s.idle>0)
+        .bool("busy",busy(s)).bool("restartPending",s.exit=="restart").raw("leases",yoke.json_list(leases(s)))
+        .str("phase",if s.exit=="" { "serving" } else { "draining" }).raw("pendingExit",nullable(s.exit)).raw("exitReason","null").raw("work",work).done())
+}
+
+priv fn route(mut s: Server,mut db: store.Store,r: Request) -> Response needs { Needs } fails { store.Error } {
+    let max_limit: u64 = if r.path.ends_with("/output") { 500 } else if r.path.ends_with("/tree") { 2000 } else if r.path.ends_with("/context") || r.path=="location/browse" { 1000 } else { 200 }
+    if page_limit(r)==0 || page_limit(r)>max_limit { return bad() }
+    let method = "${r.method} ${r.path}"
+    match method {
+        "GET health" => return data(yoke.Obj.new().bool("healthy",true).str("version","0.1.0").str("protocolVersion","3").str("buildID",BUILD).done()),
+        "GET openapi.json" => return Response {body:SCHEMA.clone()},
+        "GET daemon/identity" => {
+            let nonce = param(r,"nonce")
+            if nonce.len()!=64 || std.text.ascii_lower_str(nonce)!=nonce { return bad() }
+            for i in 0..64 { if nibble(nonce.byte(i)).is_none() { return bad() } }
+            let proof = std.crypto.hmac_sha256(s.token,"yoke-daemon-identity-v1\0$nonce:${s.port}")
+            return data(yoke.Obj.new().str("proof",std.enc.hex_str(proof)).done())
+        },
+        "GET capabilities" => return data(FEATURES),
+        "GET daemon" => return status(s,mut db)?,
+        "POST daemon/stop" | "POST daemon/restart" => {
+            let restart = r.path=="daemon/restart"
+            if busy(s) && !yoke.flag(r.body,if restart { "whenIdle" } else { "force" }) { return problem(409,"daemon_busy") }
+            s.exit = if restart { "restart" } else { "stop" }
+            if !restart {
+                let ids = s.active.keys_view().to_vec()
+                for id in ids { stop_turn(mut s,mut db,id,"shutdown")? }
+            }
+            return data(yoke.Obj.new().str("action",s.exit).str("scheduled",if restart { "when_idle" } else { "now" }).done())
+        },
+        "GET event" | "GET daemon/lease" => return subscribe(mut s,r),
+        "POST upload" => return multipart(r,mut db)?,
+        "GET session" => return list_sessions(mut db,r)?,
+        "POST session" => return create(mut s,mut db,r.body)?,
+        "GET session/active" => {
+            let active = yoke.Obj.new()
+            for id in s.active.keys_view() {
+                let t = runtime(s,id)
+                if occupied(t) || t.error!="" { active = active.raw(id,snapshot(t)) }
+            }
+            return data(active.done())
+        },
+        "GET location/recent" => {
+            let dirs: Vec<str> = []
+            for item in db.list()?.sessions {
+                if item.info.workspace is .Some(w) { if !dirs.contains(w) { dirs.push(w.clone()) } }
+            }
+            return data(yoke.json_list(dirs.map({ w => location(w) })))
+        },
+        "GET fs/list" | "GET fs/find" | "GET fs/read" => return files(s,r),
+        "GET location" | "GET provider" | "GET model" | "GET location/browse" => return catalog(s,r),
+        "GET command" => return data(COMMANDS),
+        "GET skill" => return skills(mut s,mut db,r,"","")?,
+        "GET tool" => return tools(mut s,mut db,r,param(r,"sessionID"))?,
+        "GET mcp" => return data("[]"),
+        "GET process" => return Response {body:"{\"data\":[],\"cursor\":{\"next\":null,\"previous\":null},\"total\":0}"},
+        _ => (),
+    }
+    if r.path.starts_with("session/") { return session_route(mut s,mut db,r)? }
+    missing()
+}
+
+priv fn catalog(s: Server,r: Request) -> Response needs { Needs } {
+    let dir = r.query.lookup("directory") ?? s.home.clone()
+    if r.path=="location" {
+        if Net.directory(dir)==0 { return problem(400,"workspace_unavailable") }
+        let parts = dir.split("/")
+        let name = parts.pop() ?? ""
+        return data(yoke.Obj.new().str("directory",dir).str("name",name).raw("git","null").done())
+    }
+    if r.path=="location/browse" {
+        let path = param(r,"path")
+        let root = if path=="~" { s.home.clone() } else if path.starts_with("~/") { std.path.join(s.home,path[2..path.len()].clone()) } else { path }
+        if Net.directory(root)==0 { return problem(400,"workspace_unavailable") }
+        let entries: Vec<str> = []
+        for e in std.sys.Fs.list(root) ?? [] {
+            if entries.len()>=500 { break }
+            let child = std.path.join(root,e.name)
+            if Net.directory(child)!=0 { entries.push(yoke.Obj.new().str("name",e.name).str("directory",child).done()) }
+        }
+        let parent = std.path.parent(root) ?? ""
+        return data(yoke.Obj.new().str("browseDirectory",root).raw("parentDirectory",nullable(parent)).str("selectableDirectory",root).str("separator","/").raw("entries",yoke.json_list(entries)).done())
+    }
+    catalog_models(dir,r)
+}
+
+priv fn disconnect(mut s: Server,fd: i32) needs { Net } {
+    let abandoned: Vec<str> = []
+    for id in s.titles.keys_view() { if s.titles.lookup(id)==.Some(fd) { abandoned.push(id.clone()) } }
+    for id in abandoned { let _ = s.titles.remove(id) }
+    let _ = s.streams.remove(fd)
+    let _ = s.waiting.remove(fd)
+    let _ = s.packets.remove(fd)
+    Net.close(fd)
+}
+
+priv fn receive(mut s: Server,mut db: store.Store,fd: i32,local: bool,buf: [u8]) needs { Needs } {
+    if s.workers.lookup(fd) is .Some(id) {
+        worker_bytes(mut s,mut db,fd,id,buf) catch { e => {
+            std.sys.Stdio.eprintln("Could not save turn for $id: ${e.message()}")
+            let _ = s.workers.remove(fd)
+            disconnect(mut s,fd)
+            if s.titles.remove(id) is .Some(waiter) { reply(waiter,problem(502,"title_regeneration_failed")) }
+            let current = runtime(s,id)
+            let failed = Runtime {error:"Could not save turn.",revision:current.revision+1}
+            s.active.insert(id.clone(),failed.clone())
+            let _ = db.set_hold(id,.Some("finalization_failed")) ?? return
+            if current.input!="" { let _ = db.settle_input(id,current.input,.Failed) ?? return }
+            let _ = publish(s,mut db,id,"session.active.changed",snapshot(failed,true),false) ?? return
+        }}
+        return
+    }
+    if buf.len==0 || s.titles.keys_view().any({ id => s.titles.lookup(id)==.Some(fd) }) || s.streams.contains(fd) || s.waiting.contains(fd) { disconnect(mut s,fd)
+        return }
+    let packet = s.packets.remove(fd) ?? Packet {bytes:std.bytes.Bytes.new(),at:tick()}
+    let buffered = packet.bytes.len()+buf.len
+    for other in s.packets.keys_view() {
+        if s.workers.contains(other) { continue }
+        let p = s.packets.get_view(other) ?? continue
+        buffered+=p.bytes.len()
+    }
+    if buffered>67_108_864 { reply(fd,problem(503,"server_busy"))
+        return }
+    packet.bytes.push_bytes(buf)
+    match (try parse_packet(mut packet,fd,local,s.port,s.token)) {
+        .Err(e) => reply(fd,e),
+        .Ok(.None) => s.packets.insert(fd,packet),
+        .Ok(.Some(r)) => {
+            s.last = tick()
+            let response = route(mut s,mut db,r) catch { e => db_error(e) }
+            reply(fd,response)
+        },
+    }
+}
+
+priv fn maintain(mut s: Server,mut db: store.Store) needs { Needs } fails { store.Error } {
+    let now = tick()
+    let completed: Vec<i32> = []
+    for fd in s.waiting.keys_view() {
+        let w = s.waiting.get_view(fd) ?? continue
+        let t = runtime(s,w.session)
+        if occupied(t) && now<w.until { continue }
+        let drain = yoke.Obj.new().bool("drained",!occupied(t)).raw("activeWorkers",if !occupied(t) { "0" } else { "1" }).done()
+        reply(fd,data(if w.drain { drain } else { snapshot(t) }))
+        completed.push(fd)
+    }
+    for fd in completed { let _ = s.waiting.remove(fd) }
+    if now>=s.heartbeat {
+        s.heartbeat = now+15000
+        for fd in s.streams.keys_view() { let _ = Net.send(fd,": heartbeat\n\n",0) }
+    }
+    let expired: Vec<i32> = []
+    for fd in s.packets.keys_view() {
+        let p = s.packets.get_view(fd) ?? continue
+        if !s.workers.contains(fd) && now>p.at+15000 { expired.push(fd) }
+    }
+    for fd in expired { disconnect(mut s,fd) }
+    let overdue: Vec<i32> = []
+    for fd in s.workers.keys_view() {
+        let id = s.workers.get_view(fd) ?? continue
+        let t = runtime(s,id)
+        if t.deadline>0 && now>t.deadline { overdue.push(fd) }
+    }
+    for fd in overdue { receive(mut s,mut db,fd,false,[]) }
+    if s.ready.len()>0 { schedule(mut s,mut db)? }
+    if busy(s) || leases(s).len()>0 { s.last=now }
+    if s.exit=="" && s.idle>0 && now>=s.last+s.idle { s.exit="idle" }
+    Net.reap()
+}
+
+priv fn serve_loop(mut s: Server,mut db: store.Store) needs { Needs } fails { store.Error } {
+    db.open_journal()?
+    recover(s,mut db)?
+    let record = yoke.Obj.new().raw("pid","${Net.pid()}").str("build_id",BUILD).str("protocol_version","3")
+        .str("socket","${s.home}/.yoke-blood/daemon.sock").raw("port","${s.port}").str("token",s.token).bool("idle_exit",s.idle>0).raw("started_at",stamp()).done()
+    if Net.publish(record)!=0 { fail store.Error.Failed {message:"Discovery failed."} }
+    let buf = Vec.filled<u8>(65536,0)
+    while s.exit=="" || busy(s) {
+        let fd: i32 = 0
+        let local: i32 = 0
+        let n = Net.next(mut fd,mut local,mut buf)
+        if n == -2 { s.exit="signal"
+            break }
+        if n!=0 {
+            let size = if n<0 { 0 } else { n.to_u64() }
+            receive(mut s,mut db,fd,local!=0,buf.view_of()[0..size])
+        }
+        maintain(mut s,mut db)?
+    }
+    for fd in s.streams.keys_view() {
+        let body = yoke.Obj.new().str("reason",s.exit).done()
+        frame(fd,"daemon.exiting","",body)
+    }
+}
+
+pub fn serve(args: Vec<str>) -> u8 needs { Needs } {
+    let home = std.sys.Env.var("HOME") ?? return 1
+    let base = "$home/.yoke-blood"
+    let requested = std.sys.Env.var("YOKE_BLOOD_DAEMON_PORT")
+    if args.find_index({ x => x=="--port" }) is .Some(i) {
+        if i+1>=args.len() { return 2 }
+        requested = .Some(args[i+1].clone())
+    }
+    let port = std.num.parse_u64(requested ?? "8771") ?? return 2
+    if port>65535 { return 2 }
+    let token = std.enc.hex_str(std.sys.Random.bytes(32) ?? return 1)
+    let bound = Net.start(base,port.to_i32(),if requested.is_none() { 1 } else { 0 })
+    if bound<0 { return 1 }
+    defer { Net.finish() }
+    let db = store.Store.open("$base/sessions.db") ?? return 1
+    defer store.Store.close(move db)
+    let idle: u64 = if args.contains("--no-idle-exit") || !args.contains("--daemon") { 0 } else { 5000 }
+    let s = Server {port:bound,token,home,idle,last:tick(),heartbeat:tick()+15000}
+    serve_loop(mut s,mut db) catch { e => {
+        std.sys.Stdio.eprintln(e.message())
+        return 1
+    }}
+    0
+}

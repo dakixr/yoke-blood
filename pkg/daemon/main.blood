@@ -1,0 +1,110 @@
+namespace daemon
+
+/// Pass argv without the executable name. Dispatch before loading any project config.
+pub fn command(args: Vec<str>) -> u8 needs { yoke.TurnNeeds, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Signals, Net } {
+    let name = args.get_cloned(0) ?? return 2
+    let rest = args.slice(1,args.len())
+    match name {
+        "daemon-worker" => work(),
+        "serve" => serve(rest),
+        "daemon" => control(rest),
+        "session-handoff" => session_handoff(rest),
+        "db" => db_command(rest),
+        "resume" => resume(rest),
+        _ => 2,
+    }
+}
+priv fn print_line(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$text\n") ?? return 1
+    0
+}
+
+pub fn control(args: Vec<str>) -> u8 needs { Needs } {
+    let op = args.get_cloned(0) ?? "status"
+    let c = connect(false) ?? return print_line("Daemon is not running or is incompatible.")
+    if op=="status" { return print_line((c.request("GET","/daemon") ?? return 1).encode()) }
+    if op!="restart" && op!="stop" { return 2 }
+    let body = if op=="stop" { yoke.Obj.new().bool("force",args.contains("--force")).done() }
+        else { yoke.Obj.new().bool("whenIdle",args.contains("--when-idle")).done() }
+    let result = c.request("POST","/daemon/$op",body) ?? return 1
+    if op=="restart" && !args.contains("--when-idle") {
+        for _i in 0..100 {
+            if (try connect(false)).is_err() { break }
+            std.time.sleep(std.time.millis(50))
+        }
+        let _ = connect() ?? return 1
+    }
+    print_line(result.encode())
+}
+
+pub fn resume(args: Vec<str>) -> u8 needs { Needs } {
+    let c = connect() ?? return 1
+    let id = args.get_cloned(0) ?? ""
+    if id=="" { return print_line((c.request("GET","/session") ?? return 1).encode()) }
+    if !store.is_session_id(id) { return 2 }
+    let path = "/session/$id"
+    let _ = c.request("GET",path) ?? return 1
+    if args.find_index({ a => a=="--headless" || a=="-p" }) is .Some(i) {
+        let prompt = args.get_cloned(i+1) ?? return 2
+        let owner = "cli-${Net.pid()}"
+        c.attach(id,owner,std.sys.Env.vars()) ?? return 1
+        defer { let _ = c.request("DELETE","$path/client?owner=$owner") ?? .Null }
+        let body = yoke.Obj.new().str("clientID",owner).raw("prompt",yoke.Obj.new().str("text",prompt).done()).done()
+        let receipt = c.request("POST","$path/prompt",body) ?? return 1
+        let input = field(receipt.get_view("data") ?? return 1,"id")
+        while true {
+            let _ = c.request("POST","$path/wait?timeoutMs=10000","{}") ?? return 1
+            let response = c.request("GET","$path/input/$input") ?? return 1
+            let state = response.get_view("data") ?? return 1
+            if field(state,"phase")=="settled" {
+                if field(state,"outcome")!="completed" { return 1 }
+                break
+            }
+            if field(state,"phase")!="running" && field(state,"phase")!="promoted" { return 1 }
+        }
+        let transcript = c.request("GET","$path/message?limit=1") ?? return 1
+        let items = transcript.get_view("data") ?? return 1
+        let message = items.at_view(0) ?? return 1
+        let parts = message.get_view("content") ?? return 1
+        return print_line(field(parts.at_view(0) ?? return 1,"text"))
+    }
+    print_line((c.request("GET","$path/message?order=asc") ?? return 1).encode())
+}
+
+pub fn session_handoff(args: Vec<str>) -> u8 needs { Needs } {
+    let home = std.sys.Env.var("HOME") ?? return 1
+    let id = args.get_cloned(0) ?? return 2
+    let db = store.Store.open_existing("$home/.yoke-blood/sessions.db") ?? return 1
+    defer store.Store.close(move db)
+    let options = store.HandoffOptions {full_tools:args.contains("--full-tools")}
+    if args.find_index({ a => a=="--tail" }) is .Some(i) { options.tail=.Some(std.num.parse_u64(args.get_cloned(i+1) ?? return 2) ?? return 2) }
+    if args.find_index({ a => a=="--max-chars" }) is .Some(i) { options.max_chars=std.num.parse_u64(args.get_cloned(i+1) ?? return 2) ?? return 2 }
+    let h = db.handoff(id,options) ?? return 1
+    print_line(if args.contains("--json") { h.json() } else { h.markdown() })
+}
+
+pub fn db_command(args: Vec<str>) -> u8 needs { Needs } {
+    let home = std.sys.Env.var("HOME") ?? return 1
+    let path = "$home/.yoke-blood/sessions.db"
+    let op = args.get_cloned(0) ?? "info"
+    if op=="check" {
+        let result = store.check(path)
+        let _ = print_line(std.text.join(result.lines,"\n"))
+        if result.ok() { return 0 }
+        let _ = print_line(std.text.join(result.problems,"\n"))
+        return 1
+    }
+    let db = store.Store.open_existing(path) ?? return 1
+    defer store.Store.close(move db)
+    match op {
+        "info" => print_line(std.text.join((db.database_info() ?? return 1).lines(),"\n")),
+        "stats" => print_line(std.text.join(db.stats() ?? return 1,"\n")),
+        "backup" => { db.backup(args.get_cloned(1) ?? return 2) ?? return 1
+            0 },
+        "rebuild-search" => { db.rebuild_search() ?? return 1
+            0 },
+        "compact" => { db.compact() ?? return 1
+            0 },
+        _ => 2,
+    }
+}

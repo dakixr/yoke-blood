@@ -1,0 +1,93 @@
+namespace daemon
+
+priv fn upload_id(uri: str) -> Option<str> {
+    if !uri.starts_with("yoke-upload://upl_") || uri.len()!=42 { return .None }
+    for i in 18..42 { if nibble(uri.byte(i)).is_none() { return .None } }
+    .Some(uri[14..42].clone())
+}
+
+priv fn multipart(r: Request,mut db: store.Store) -> Response needs { Needs } fails { store.Error } {
+    let session = r.query.lookup("sessionID")
+    if session is .Some(id) { let _ = db.info(id)? }
+    let parts = r.mime.split("boundary=")
+    if parts.len()!=2 || !r.mime.starts_with("multipart/form-data;") { return bad() }
+    let boundary = parts[1].replace("\"","")
+    if boundary.len()==0 || boundary.len()>128 { return bad() }
+    let bytes = r.upload.view_of()
+    let end: u64 = 0
+    for i in 3..std.num.min(bytes.len,8192) {
+        if bytes[i-3]==13 && bytes[i-2]==10 && bytes[i-1]==13 && bytes[i]==10 { end=i+1
+            break }
+    }
+    if end==0 { return bad() }
+    let header = std.text.from_utf8_slice(bytes[0..end]) ?? return bad()
+    if !header.starts_with("--$boundary\r\n") || !header.contains("name=\"file\"") { return bad() }
+    let suffix = "\r\n--$boundary--"
+    let limit = bytes.len
+    if limit>=2 && bytes[limit-2]==13 && bytes[limit-1]==10 { limit-=2 }
+    if limit<end+suffix.len() { return bad() }
+    let last = limit-suffix.len()
+    if (std.text.from_utf8_slice(bytes[last..limit]) ?? "")!=suffix { return bad() }
+    if last-end>20_971_520 { return problem(413,"attachment_too_large") }
+    let names = header.split("filename=\"")
+    if names.len()!=2 { return bad() }
+    let name = names[1].split("\"").get_cloned(0) ?? return bad()
+    if name=="" || name.len()>128 || name.contains("/") || name.contains("\\") || name=="." || name==".." { return bad() }
+    for c in name.chars() { if c<32 || c==127 { return bad() } }
+    let mime: str = "application/octet-stream"
+    for line in header.split("\r\n") {
+        if std.text.ascii_lower_str(line).starts_with("content-type:") { mime=std.text.lower(line[13..line.len()].trim()) }
+    }
+    if mime.len()>127 || mime.split("/").len()!=2 { return problem(400,"unsupported_attachment") }
+    for c in mime.chars() { if c<=32 || c>=127 { return problem(400,"unsupported_attachment") } }
+    let body = bytes[end..last]
+    if mime.starts_with("image/") {
+        if !["image/png","image/jpeg","image/gif","image/tiff","image/webp","image/bmp"].any({ m => m==mime }) { return problem(400,"unsupported_attachment") }
+        let _ = yoke.image_url(body) ?? return problem(400,"invalid_image")
+    }
+    let id = "upl_${std.enc.hex_str(std.sys.Random.bytes(12) ?? return problem(503,"unavailable"))}"
+    let expires = store.format_time(std.time.Timestamp {ns:std.sys.Clock.wall().ns+86_400_000_000_000})
+    let u = store.Upload {id:id.clone(),session_id:session,name:name.clone(),mime:mime.clone(),size:body.len,expires_at:expires.clone(),durable:false}
+    db.add_upload(u,body)?
+    data(yoke.Obj.new().str("id",id).str("uri","yoke-upload://$id").str("name",name).str("mime",mime).raw("size","${body.len}").str("expiresAt",expires).done())
+}
+
+priv fn validate_uploads(mut db: store.Store,id: str,items: std.json.Value) -> Response needs { Needs } fails { store.Error } {
+    if !items.is_array() { return bad() }
+    if items.len()>20 { return problem(400,"too_many_attachments") }
+    let total: u64 = 0
+    for i in 0..items.len() {
+        let item = items.at_view(i) ?? return bad()
+        let key = upload_id(field(item,"uri")) ?? return problem(400,"invalid_attachment_uri")
+        let (u,bytes) = db.upload(key)? ?? return problem(404,"upload_not_found")
+        if u.session_id is .Some(sid) { if sid!=id { return problem(403,"attachment_session_mismatch") } }
+        if u.mime!=field(item,"mime") || u.name!=field(item,"name") { return problem(409,"attachment_identity_conflict") }
+        if !u.durable && u.expires_at<store.now() { return problem(404,"upload_not_found") }
+        total+=bytes.len()
+        if total>20_971_520 { return problem(413,"attachment_too_large") }
+        if Net.materialize(key,bytes)!=0 { return problem(503,"storage_unavailable") }
+    }
+    Response {}
+}
+
+priv fn with_files(home: str,prompt: str,items: std.json.Value) -> Option<yoke.Message> needs { std.sys.Fs } {
+    let input = yoke.Message.user(prompt.clone())
+    let images: Vec<yoke.Part> = []
+    for i in 0..items.len() {
+        let item = items.at_view(i) ?? return .None
+        let key = upload_id(field(item,"uri")) ?? return .None
+        let path = "$home/.yoke-blood/uploads/$key"
+        if field(item,"mime").starts_with("image/") {
+            let bytes = std.sys.Fs.read(path) ?? return .None
+            let url = yoke.image_url(bytes.view_of()) ?? return .None
+            images.push(.Image {url,label:yoke.image_label(images.len()+1)})
+        } else {
+            input.content.push("\n\n[Attachment: ${field(item,"name")}] $path")
+        }
+    }
+    if images.len()>0 {
+        if input.content!="" { input.parts.push(.Text(input.content.clone())) }
+        input.parts.append_move(images)
+    }
+    .Some(input)
+}

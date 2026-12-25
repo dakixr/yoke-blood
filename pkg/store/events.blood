@@ -1,0 +1,47 @@
+/// The daemon journal is optional for clients that only use the session tree.
+namespace store
+
+pub fn Store.open_journal(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    exec(mut s.db, "CREATE TABLE IF NOT EXISTS daemon_events (session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE, seq INTEGER, body TEXT NOT NULL, PRIMARY KEY(session_id, seq))")?
+}
+
+pub fn Store.event_seq(mut s: Store, id: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    number(mut s.db, "SELECT max(seq) FROM daemon_events WHERE session_id = ?", [text(id)])?
+}
+
+pub fn Store.record_event(mut s: Store, id: str, seq: u64, body: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    write(mut s.db, { mut db =>
+        let _ = run(mut db, "INSERT INTO daemon_events VALUES (?, ?, ?)", [text(id), int(seq), text(body)])?
+    })?
+}
+
+pub fn Store.history(mut s: Store, id: str, after: u64, limit: u64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let events: Vec<str> = []
+    if after > 9_223_372_036_854_775_807 || limit > 201 { fail invalid("Invalid event page.") }
+    each<Error>(mut s.db, "SELECT body FROM daemon_events WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+        [text(id), int(after), int(limit)], { row => events.push(row_text(row, 0)?) })?
+    events
+}
+
+pub fn Store.unfinished_sessions(mut s: Store) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<str> = []
+    for r in rows(mut s.db, "SELECT DISTINCT session_id FROM inputs WHERE phase IN ('promoted','running')")? {
+        ids.push(row_text(r, 0)?)
+    }
+    ids
+}
+
+pub fn Store.held_sessions(mut s: Store) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<str> = []
+    for r in rows(mut s.db, "SELECT session_id FROM queues WHERE held_reason IS NOT NULL ORDER BY session_id")? {
+        ids.push(row_text(r, 0)?)
+    }
+    ids
+}
+
+pub fn Store.pin_upload(mut s: Store, session: str, id: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    write(mut s.db, { mut db =>
+        let _ = run(mut db, "UPDATE uploads SET session_id = ?, durable = 1 WHERE id = ? AND (session_id IS NULL OR session_id = ?)",
+            [text(session), text(id), text(session)])?
+    })?
+}

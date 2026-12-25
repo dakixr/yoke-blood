@@ -1,0 +1,192 @@
+namespace daemon
+
+priv fn selection(i: store.SessionInfo) -> str {
+    yoke.Obj.new().raw("provider",opt(i.provider)).raw("model",opt(i.model)).raw("reasoningEffort",opt(i.effort)).done()
+}
+priv fn session_json(mut db: store.Store,i: store.SessionInfo,snippet: str = "") -> str needs { Needs } fails { store.Error } {
+    let dir = i.workspace ?? ""
+    let space = if Net.directory(dir)!=0 { "available" } else if dir=="" { "unconfigured" } else { "missing" }
+    let status = yoke.Obj.new().str("status",space).raw("message","null").done()
+    let time = yoke.Obj.new().str("created",i.created_at).str("updated",i.updated_at).raw("lastUserMessage",opt(i.last_user_at)).done()
+    let tree = yoke.Obj.new().raw("leafID",opt(i.leaf_id)).raw("entryCount","${i.entry_count}").done()
+    let queue = db.queue(i.id)?
+    let steer: u64 = 0
+    let paused: u64 = 0
+    for item in queue.items {
+        if item.phase is .Paused(_) { paused+=1 } else if item.delivery==.Steer { steer+=1 }
+    }
+    let summary = yoke.Obj.new().raw("total","${queue.items.len()}").raw("steering","$steer")
+        .raw("queued","${queue.items.len()-steer-paused}").raw("paused","$paused").raw("revision","${queue.revision}").done()
+    yoke.Obj.new().str("id",i.id).str("origin",i.origin).raw("searchSnippet",nullable(snippet)).raw("title",opt(i.title))
+        .bool("pinned",i.pinned).raw("archivedAt",opt(i.archived_at)).raw("location",location(dir)).raw("workspace",status)
+        .raw("time",time).raw("selection",selection(i)).raw("contextUsage",i.context_usage ?? "null")
+        .str("databasePath",db.path).raw("contextWindowTokens",std.json.encode(i.context_window)).raw("tree",tree).raw("queue",summary).done()
+}
+priv fn cursor(next: str) -> str { yoke.Obj.new().raw("previous","null").raw("next",nullable(next)).done() }
+priv fn list_sessions(mut db: store.Store,r: Request) -> Response needs { Needs } fails { store.Error } {
+    let order = param(r,"order")
+    let page = db.list(store.ListQuery {
+        workspace:r.query.lookup("directory"),search:param(r,"search"),origin:r.query.lookup("origin"),
+        pinned:r.query.lookup("pinned").map({ move x => x=="true" }),archived:r.query.lookup("archived").map({ move x => x=="true" }),
+        order:if order.starts_with("created") { .Created } else if order.starts_with("lastUser") { .LastUser } else { .Updated },
+        oldest_first:order.ends_with("Asc"),limit:page_limit(r),after:r.query.lookup("cursor"),
+    })?
+    let items: Vec<str> = []
+    let next: str = ""
+    for item in page.sessions {
+        items.push(session_json(mut db,item.info,item.excerpt)?)
+        if page.more { next = item.info.id.clone() }
+    }
+    Response {body:yoke.Obj.new().raw("data",yoke.json_list(items)).raw("cursor",cursor(next)).raw("total","${page.total}").done()}
+}
+
+priv fn attach(mut s: Server,id: str,b: std.json.Value) -> Response {
+    let owner = field(b,"owner")
+    if owner=="" || owner.len()>128 || owner.contains("\0") { return bad() }
+    let mode = yoke.opt_str(b,"mode") ?? "full-access"
+    if mode!="full-access" && mode!="approval-required" { return problem(400,"unsupported_client_mode") }
+    let env: str = ""
+    if b.get_view("env") is .Some(values) {
+        if values is .Object {keys,..} {
+            if keys.len()>4096 { return bad() }
+            for i in 0..keys.len() {
+                let key = keys[i]
+                let value = yoke.opt_str(values,key) ?? return bad()
+                if key=="" || key.contains("=") || key.contains("\0") || value.contains("\0") { return bad() }
+                if key!="HOME" { env.push("$key=$value\0") }
+            }
+            env.push("HOME=${s.home}\0")
+        } else if !values.is_null() { return bad() }
+    }
+    if env.len()>262144 || (s.clients.len()>=256 && !s.clients.contains("$id:$owner")) { return problem(413,"client_limit") }
+    let owners = s.owners.remove(id) ?? []
+    if !owners.contains(owner) { owners.push(owner.clone()) }
+    s.owners.insert(id.clone(),owners.clone())
+    s.modes.insert("$id:$owner",mode.clone())
+    s.clients.insert("$id:$owner",env)
+    data(yoke.Obj.new().str("mode",mode).raw("plan","null").raw("owners",std.json.encode(owners)).done())
+}
+
+priv fn create(mut s: Server,mut db: store.Store,b: std.json.Value) -> Response needs { Needs } fails { store.Error } {
+    let loc = b.get_view("location") ?? return bad()
+    let dir = yoke.opt_str(loc,"directory") ?? return bad()
+    if Net.directory(dir)==0 { return problem(400,"workspace_unavailable") }
+    let id = yoke.opt_str(b,"id") ?? store.new_session_id()?
+    if !store.is_session_id(id) { return bad() }
+    let origin = yoke.opt_str(b,"origin") ?? "web"
+    let exists = db.exists(id)?
+    if exists && (db.info(id)?.workspace ?? "")!=dir { return problem(409,"session_identity_conflict") }
+    if b.get_view("client") is .Some(client) {
+        if !client.is_null() {
+            origin = yoke.opt_str(client,"kind") ?? "acp"
+            let attached = attach(mut s,id,client)
+            if attached.status!=200 { return attached }
+        }
+    }
+    if !exists {
+        let sel = b.get("selection") ?? .Null
+        let _ = db.create(store.NewSession {id:.Some(id.clone()),origin,workspace:.Some(dir),title:yoke.opt_str(b,"title"),
+            provider:yoke.opt_str(sel,"provider"),model:yoke.opt_str(sel,"model"),effort:yoke.opt_str(sel,"reasoningEffort")})?
+        let _ = publish(s,mut db,id,"session.created",yoke.Obj.new().str("sessionID",id).done())?
+    }
+    let info = db.info(id)?
+    if yoke.flag(b,"startup") {
+        if occupied(runtime(s,id)) { return problem(409,"session_busy") }
+        let sel = b.get("selection") ?? .Null
+        let provider = yoke.opt_str(sel,"provider") ?? info.provider ?? "opencode-go"
+        let model = yoke.opt_str(sel,"model") ?? info.model ?? default_model(provider)
+        let m = upstream.find_model(models(provider),provider,model) ?? return problem(400,"session_startup_failed")
+        let effort = m.effort(.Some(yoke.opt_str(sel,"reasoningEffort") ?? info.effort ?? m.default_effort.clone()))
+        info = db.set_model(id,.Some(provider),.Some(model),.Some(effort),.Some(m.context_window))?
+        let names = yoke.str_list(b,"skills")
+        if names.len()>0 { info=db.set_skills(id,std.json.encode(names),"[]")? }
+    }
+    let startup = if yoke.flag(b,"startup") { "{\"warnings\":[],\"activeSkills\":[],\"toolReport\":{},\"modelSource\":null}" } else { "null" }
+    Response {body:yoke.Obj.new().raw("data",session_json(mut db,info)?).raw("startup",startup).done()}
+}
+
+priv fn session_route(mut s: Server,mut db: store.Store,r: Request) -> Response needs { Needs } fails { store.Error } {
+    let parts = r.path.split("/")
+    if parts.len()<2 || !store.is_session_id(parts[1]) { return missing() }
+    let id = parts[1]
+    let info = db.info(id)?
+    let route = "${r.method} ${std.text.join(parts.slice(2,parts.len()),"/")}"
+    let b = r.body
+    let busy = occupied(runtime(s,id))
+    if parts.len()>=3 && (parts[2]=="permission" || parts[2]=="question") { return human(mut s,mut db,id,r,parts)? }
+    match route {
+        "GET " => return data(session_json(mut db,info)?),
+        "PATCH " => {
+            if b.get_view("title").is_none() && b.get_view("archived").is_none() && b.get_view("pinned").is_none() { return problem(400,"empty_mutation") }
+            if b.get_view("archived") is .Some(a) {
+                let flag = a.as_bool() ?? return problem(400,"invalid_archived")
+                if flag && busy { return problem(409,"session_busy") }
+                if flag && db.queue(id)?.items.len()>0 { return problem(409,"session_has_pending_work") }
+                info = db.set_archived(id,flag)?
+            }
+            if b.get_view("pinned") is .Some(p) { info = db.set_pinned(id,p.as_bool() ?? return problem(400,"invalid_pinned"))? }
+            if b.get_view("title").is_some() { info = db.set_title(id,field(b,"title"))? }
+            let _ = publish(s,mut db,id,"session.updated",update_json(info))?
+            return data(session_json(mut db,info)?)
+        },
+        "POST fork" => {
+            let loc = b.get("location") ?? .Null
+            let dir = yoke.opt_str(loc,"directory")
+            if Net.directory(dir ?? info.workspace ?? "")==0 { return problem(400,"workspace_unavailable") }
+            let child = db.fork(id,store.Fork {id:yoke.opt_str(b,"id"),title:yoke.opt_str(b,"title"),workspace:dir,leaf:yoke.opt_str(b,"fromEntryID")})?
+            let _ = publish(s,mut db,child.id,"session.created",yoke.Obj.new().str("sessionID",child.id).done())?
+            return data(session_json(mut db,child)?)
+        },
+        "POST relocate" => {
+            if busy { return problem(409,"session_workspace_busy") }
+            let dir = field(b,"directory")
+            if Net.directory(dir)==0 { return problem(400,"workspace_unavailable") }
+            let old = info.workspace ?? ""
+            if (yoke.opt_str(b,"expectedDirectory") ?? old.clone())!=old { return problem(409,"session_workspace_conflict") }
+            info = db.relocate(id,dir)?
+            let _ = publish(s,mut db,id,"session.workspace.relocated",yoke.Obj.new().str("sessionID",id).str("previousDirectory",old).str("directory",dir).done())?
+            return data(session_json(mut db,info)?)
+        },
+        "POST selection" => {
+            if busy { return problem(409,"session_busy") }
+            if field(b,"provider")=="" || field(b,"model")=="" { return bad() }
+            info = db.set_model(id,yoke.opt_str(b,"provider"),yoke.opt_str(b,"model"),yoke.opt_str(b,"reasoningEffort"),.None)?
+            let _ = publish(s,mut db,id,"session.selection.changed",selection(info))?
+            return data(yoke.Obj.new().raw("effective",selection(info)).str("applies","immediately").done())
+        },
+        "GET history" => {
+            let after = std.num.parse_u64(r.query.lookup("after") ?? "0") ?? return bad()
+            let entries = db.history(id,after,page_limit(r)+1)?
+            let more = entries.len()>page_limit(r)
+            if more { entries.truncate(page_limit(r)) }
+            return Response {body:yoke.Obj.new().raw("data",yoke.json_list(entries)).bool("hasMore",more).done()}
+        },
+        "GET client" => {
+            let owners = s.owners.lookup(id) ?? []
+            if owners.len()==0 || (r.query.contains("owner") && !owners.contains(param(r,"owner"))) { return data("null") }
+            let owner = r.query.lookup("owner") ?? owners[0].clone()
+            return data(yoke.Obj.new().str("mode",s.modes.lookup("$id:$owner") ?? "full-access").raw("plan","null").raw("owners",std.json.encode(owners)).done())
+        },
+        "PUT client" => return attach(mut s,id,b),
+        "DELETE client" => {
+            let owner = param(r,"owner")
+            if owner=="" { return bad() }
+            let _ = s.modes.remove("$id:$owner")
+            let _ = s.clients.remove("$id:$owner")
+            let owners = s.owners.remove(id) ?? []
+            owners.retain({ x => x!=owner })
+            s.owners.insert(id.clone(),owners)
+            return data("{\"detached\":true}")
+        },
+        "POST compact" => return compact(mut s,mut db,id)?,
+        "GET skill" => return skills(mut s,mut db,r,id,"")?,
+        "PATCH tool" => return tools(mut s,mut db,r,id)?,
+        "GET mcp" => return data("[]"),
+        _ => (),
+    }
+    if r.method=="POST" && parts.len()==5 && parts[2]=="skill" && parts[4]=="activate" { return skills(mut s,mut db,r,id,parts[3])? }
+    if parts.len()>2 && ["message","context","tool-call","tree","title"].any({ x => x==parts[2] }) {
+        return inspect(mut s,mut db,id,r,route,parts)?
+    }
+    inputs(mut s,mut db,id,r,route,parts)?
+}

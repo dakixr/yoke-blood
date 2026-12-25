@@ -1,0 +1,72 @@
+namespace daemon
+
+priv const ASK: str = """
+    {"type":"function","function":{"name":"request_user_input","description":"Ask the user a question and wait for their answer. Omit options for a free-text answer.","parameters":{"type":"object","properties":{"question":{"type":"string","minLength":1},"options":{"type":"array","items":{"type":"string"},"maxItems":30},"multiple":{"type":"boolean"}},"required":["question"],"additionalProperties":false}}}
+    """
+
+priv layer Human: yoke.Extensions needs { std.sys.Stdio } {
+    fn drain() -> Vec<yoke.Message> { [] }
+    fn invoke(call: yoke.ToolCall) -> yoke.ToolResult {
+        let v = std.json.Value.parse(call.arguments) ?? .Null
+        let question = field(v,"question")
+        let options = yoke.str_list(v,"options")
+        if call.name!="request_user_input" || question=="" || options.len()>30 {
+            return yoke.ToolResult.of(yoke.failure("Invalid question.").done())
+        }
+        emit(yoke.Obj.new().str("event","question").str("question",question).raw("options",std.json.encode(options)).bool("multiple",yoke.flag(v,"multiple")).done())
+        let answer = std.json.Value.parse(read_line()) ?? .Null
+        if yoke.flag(answer,"rejected",true) { return yoke.ToolResult.of(yoke.failure("Question declined.").done()) }
+        yoke.ToolResult.of(yoke.ok().raw("answers",std.json.encode(yoke.str_list(answer,"answers"))).done())
+    }
+}
+
+priv fn permission(call: yoke.ToolCall) -> bool needs { std.sys.Stdio } {
+    let tool = yoke.Obj.new().str("name",call.name).str("id",call.id).str("arguments",call.arguments).done()
+    emit(yoke.Obj.new().str("event","permission").str("permission",call.name).str("message","Allow ${call.name}?").raw("toolCall",tool).done())
+    let resolution = std.json.Value.parse(read_line()) ?? return false
+    field(resolution,"reply")=="allow"
+}
+
+priv fn ask(mut s: Server,mut db: store.Store,id: str,kind: str,v: std.json.Value) needs { Needs } fails { store.Error } {
+    let t = runtime(s,id)
+    if t.reason!="" { return }
+    t.pending = kind.clone()
+    t.request = "req_${store.new_entry_id()?}"
+    let obj = yoke.Obj.new().str("id",t.request).str("sessionID",id).str("createdAt",store.now())
+    if kind=="question" {
+        obj = obj.str("question",field(v,"question")).raw("options",std.json.encode(yoke.str_list(v,"options"))).bool("multiple",yoke.flag(v,"multiple"))
+    } else {
+        obj = obj.str("permission",field(v,"permission")).str("message",field(v,"message")).raw("toolCall",(v.get("toolCall") ?? .Null).encode())
+    }
+    t.details = obj.done()
+    t.activity = "Waiting for input"
+    let _ = publish(s,mut db,id,"session.$kind.requested",t.details,false)?
+    transition(mut s,mut db,id,move t)?
+}
+priv fn human(mut s: Server,mut db: store.Store,id: str,r: Request,parts: Vec<str>) -> Response needs { Needs } fails { store.Error } {
+    let t = runtime(s,id)
+    if parts.len()<3 { return missing() }
+    let kind = parts[2]
+    if r.method=="GET" && parts.len()==3 { return data(if t.pending==kind { "[${t.details}]" } else { "[]" }) }
+    if r.method!="POST" || parts.len()!=5 || (parts[4]!="reply" && !(kind=="question" && parts[4]=="reject")) { return missing() }
+    if t.pending!=kind || t.request!=parts[3] || t.reason!="" { return problem(404,"${kind}_not_found") }
+    let obj = yoke.Obj.new().str("requestID",t.request).str("by","user")
+    if kind=="question" {
+        let answers = yoke.str_list(r.body,"answers")
+        if parts[4]=="reply" && answers.len()==0 { return bad() }
+        obj = obj.raw("answers",std.json.encode(answers)).bool("rejected",parts[4]=="reject")
+    } else {
+        let decision = field(r.body,"reply")
+        if decision!="allow" && decision!="deny" { return bad() }
+        obj = obj.str("reply",decision).raw("message",opt(yoke.opt_str(r.body,"message")))
+    }
+    let result = obj.done()
+    if Net.send(t.worker,"$result\n",0)!=0 { return problem(409,"request_expired") }
+    let _ = publish(s,mut db,id,"session.$kind.resolved",result,false)?
+    t.pending=""
+    t.request=""
+    t.details=""
+    t.activity="Running tool"
+    transition(mut s,mut db,id,move t)?
+    data(result)
+}

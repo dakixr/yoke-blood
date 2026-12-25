@@ -1,0 +1,49 @@
+namespace daemon
+
+priv fn files(s: Server,r: Request) -> Response needs { Net } {
+    let dir = r.query.lookup("directory") ?? s.home.clone()
+    let path = param(r,"path")
+    if !dir.starts_with("/") || path.starts_with("/") || path.split("/").contains("..") || path.len()>4096 {
+        return problem(403,"path_outside_location")
+    }
+    if r.path=="fs/read" {
+        if path=="" { return bad() }
+        let bytes = Vec.filled<u8>(8_388_608,0)
+        let n = Net.file(dir,path,mut bytes)
+        if n<0 { return problem(404,"path_not_found") }
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox\r\nContent-Disposition: attachment\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: $n\r\n\r\n"
+        if Net.send(r.fd,head,0)!=0 || Net.send(r.fd,bytes.view_of()[0..n.to_u64()],1)!=0 { Net.close(r.fd) }
+        return Response {status:0}
+    }
+    let find = r.path=="fs/find"
+    let needle = std.text.lower(param(r,"query"))
+    if find && needle=="" { return bad() }
+    let limit: u64 = if find { page_limit(r) } else { 2000 }
+    let dirs: Vec<str> = [path]
+    let entries: Vec<str> = []
+    let buf = Vec.filled<u8>(131072,0)
+    let idx: u64 = 0
+    while idx<dirs.len() && idx<256 && entries.len()<limit {
+        let parent = dirs[idx].clone()
+        idx+=1
+        let n = Net.list(dir,parent,mut buf)
+        if n<0 {
+            if idx==1 { return problem(404,"path_not_found") }
+            continue
+        }
+        let listing = std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()])
+        for row in listing.split("\0") {
+            if row.len()<2 || entries.len()>=limit { continue }
+            let folder = row.byte(0)==100
+            let name = row[1..row.len()].clone()
+            let relative = if parent=="" { name.clone() } else { "$parent/$name" }
+            let kind = if folder { "directory" } else { "file" }
+            if find {
+                if folder && dirs.len()<256 && name!=".git" { dirs.push(relative.clone()) }
+                if kind!=(r.query.lookup("type") ?? "file") || !std.text.lower(relative).contains(needle) { continue }
+            }
+            entries.push(yoke.Obj.new().str("name",name).str("path",relative).str("type",kind).raw("size","null").done())
+        }
+    }
+    Response {body:yoke.Obj.new().raw("location",location(dir)).raw("data",yoke.json_list(entries)).done()}
+}

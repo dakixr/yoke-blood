@@ -1,0 +1,102 @@
+/// Blocking Unix socket client. UI callers run requests and streams on their own tasks.
+namespace daemon
+
+pub enum Error { Unavailable, Incompatible, Invalid, Http { status:u64, body:str } }
+pub struct Client { priv socket: str }
+
+pub fn Client.socket_path(c: Client) -> str { c.socket.clone() }
+
+priv fn open_request(c: Client,method: str,path: str,body: str) -> i32 needs { Net } fails { Error } {
+    if path.len()>8192 || !path.starts_with("/") || path.contains("\r") || path.contains("\n") || path.contains(" ") ||
+        !["GET","POST","PATCH","PUT","DELETE"].any({ m => m==method }) { fail .Invalid }
+    let raw = "$method /api/v1$path HTTP/1.1\r\nHost: yoke\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    let fd = Net.connect(c.socket,raw)
+    if fd<0 { fail .Unavailable }
+    fd
+}
+
+pub fn Client.request(c: Client,method: str,path: str,body: str = "") -> std.json.Value needs { Net } fails { Error } {
+    let fd = open_request(c,method,path,body)?
+    defer { Net.release(fd) }
+    let all = std.bytes.Bytes.new()
+    let buf = Vec.filled<u8>(16384,0)
+    while true {
+        let n = Net.read(fd,mut buf)
+        if n<0 || all.len()>33_554_432 { fail .Unavailable }
+        if n==0 { break }
+        all.push_bytes(buf.view_of()[0..n.to_u64()])
+    }
+    let raw = all.to_str() ?? fail .Invalid
+    let at = raw.find("\r\n\r\n") ?? fail .Invalid
+    let head = raw[0..at].clone().split(" ")
+    if head.len()<2 { fail .Invalid }
+    let code = std.num.parse_u64(head[1]) ?? fail .Invalid
+    let text = raw[at+4..raw.len()].clone()
+    if code<200 || code>=300 { fail .Http {status:code,body:text} }
+    std.json.Value.parse(text) ?? fail .Invalid
+}
+
+/// Consume one lease or event stream until the callback returns false or the peer disconnects.
+pub fn Client.stream(c: Client,path: str,receive_event: |str,str| -> bool) needs { Net } fails { Error } {
+    let fd = open_request(c,"GET",path,"")?
+    defer { Net.release(fd) }
+    let head = std.bytes.Bytes.new()
+    let buf = Vec.filled<u8>(16384,0)
+    let parser = http.SseParser.new()
+    let opened = false
+    while true {
+        let n = Net.read(fd,mut buf)
+        if n<=0 { fail .Unavailable }
+        let at: u64 = 0
+        if !opened {
+            while at<n.to_u64() && !opened {
+                head.push_byte(buf[at])
+                at+=1
+                if head.len()>16384 { fail .Invalid }
+                if buf[at-1]==10 {
+                    let text = head.to_str() ?? fail .Invalid
+                    if text.ends_with("\r\n\r\n") {
+                        if !text.starts_with("HTTP/1.1 200 ") || !text.contains("text/event-stream") { fail .Invalid }
+                        opened=true
+                    }
+                }
+            }
+        }
+        while at<n.to_u64() {
+            let item = parser.step(buf.view_of()[0..n.to_u64()],mut at) ?? fail .Invalid
+            if item is .Some(e) { if !receive_event(e.event,e.data) { return } }
+        }
+    }
+}
+
+priv fn detached() needs { Net,std.sys.Env } fails { Error } {
+    let env: str = ""
+    for k in ["HOME","PATH","LANG","TMPDIR","TEMP","TMP","XDG_RUNTIME_DIR","YOKE_BLOOD_DAEMON_PORT","HTTPS_PROXY","HTTP_PROXY","NO_PROXY","SSL_CERT_FILE","SSL_CERT_DIR"] {
+        if std.sys.Env.var(k) is .Some(v) { env.push("$k=$v\0") }
+    }
+    if Net.autostart(env)!=0 { fail .Unavailable }
+}
+
+pub fn connect(autostart: bool = true) -> Client needs { Net,std.sys.Env,std.sys.Clock } fails { Error } {
+    let home = std.sys.Env.var("HOME") ?? fail .Unavailable
+    let c = Client {socket:"$home/.yoke-blood/daemon.sock"}
+    for i in 0..101 {
+        if (try c.request("GET","/health")) is .Ok(response) {
+            let h = response.get_view("data") ?? fail .Invalid
+            if field(h,"protocolVersion")!="3" || field(h,"buildID")!=BUILD { fail .Incompatible }
+            return c
+        }
+        if !autostart { fail .Unavailable }
+        if i==0 { detached()? }
+        std.time.sleep(std.time.millis(50))
+    }
+    fail .Unavailable
+}
+
+pub fn Client.attach(c: Client,id: str,owner: str,env: Vec<(str,str)>) needs { Net } fails { Error } {
+    if !store.is_session_id(id) { fail .Invalid }
+    let vars = yoke.Obj.new()
+    for pair in env { vars = vars.str(pair.0,pair.1) }
+    let body = yoke.Obj.new().str("owner",owner).str("kind","cli").raw("env",vars.done()).done()
+    let _ = c.request("PUT","/session/$id/client",body)?
+}

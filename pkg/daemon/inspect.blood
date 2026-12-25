@@ -1,0 +1,144 @@
+namespace daemon
+
+priv fn content(text: str) -> str {
+    if text=="" { return "[]" }
+    yoke.json_list([yoke.Obj.new().str("type","text").str("text",text).done()])
+}
+priv fn phase(e: store.Entry) -> str {
+    let v = std.json.Value.parse(e.message ?? "{}") ?? return "null"
+    opt(yoke.opt_str(v,"phase"))
+}
+priv fn projected(e: store.Entry) -> str fails { store.Error } {
+    let o = yoke.Obj.new().str("id",e.id).str("kind",e.kind.name()).str("timeCreated",e.created_at).raw("turnSummary","null")
+    let meta = std.json.Value.parse(e.metadata) ?? .Null
+    let input = opt(yoke.opt_str(meta,"input_id"))
+    let text = e.text()?
+    match e.kind {
+        .User => o.str("type","user").raw("inputID",input).raw("content",content(text)).done(),
+        .Assistant | .AssistantToolCalls => {
+            let m = store.parse_message(e.message ?? "{}")?
+            let calls = m.calls.map({ c => yoke.Obj.new().str("id",c.id).str("name",c.name).str("arguments",c.arguments).done() })
+            o.str("type","assistant").raw("inputID",input).raw("phase",phase(e)).raw("content",content(text)).raw("toolCalls",yoke.json_list(calls)).done()
+        },
+        .ToolResult => {
+            let m = store.parse_message(e.message ?? "{}")?
+            o.str("type","tool").str("callID",m.call_id).str("status","completed").str("result",text).done()
+        },
+        .Control => o.str("type","control").str("control","interrupted").raw("text","null").done(),
+        _ => o.str("type","control").str("control",e.kind.name()).str("text",text).done(),
+    }
+}
+priv fn messages(session: store.Session,r: Request,parts: Vec<str>,seq: u64) -> Response fails { store.Error } {
+    let entries = session.tree.branch()
+    if param(r,"order")!="asc" { entries.reverse() }
+    let page: Vec<str> = []
+    let anchor = param(r,"cursor")
+    let next: str = ""
+    let last: str = ""
+    for e in entries {
+        if e.kind is .Instruction | .ToolContext | .MemorySnapshot { continue }
+        if parts.len()==4 {
+            if e.id==parts[3] { return data(projected(e)?) }
+            continue
+        }
+        if anchor!="" {
+            if e.id==anchor { anchor="" }
+            continue
+        }
+        if page.len()==page_limit(r) { next=last.clone()
+            break }
+        page.push(projected(e)?)
+        last=e.id.clone()
+    }
+    if parts.len()==4 { return problem(404,"message_not_found") }
+    if anchor!="" { return problem(400,"invalid_cursor") }
+    Response {body:yoke.Obj.new().raw("data",yoke.json_list(page)).raw("cursor",cursor(next)).raw("snapshotSeq","$seq").done()}
+}
+priv fn context(session: store.Session,r: Request) -> Response fails { store.Error } {
+    let items = session.tree.messages()?
+    let max = std.num.parse_u64(r.query.lookup("maxChars") ?? "100000") ?? return bad()
+    if max==0 || max>1_000_000 { return bad() }
+    let used: u64 = 0
+    let kept: Vec<str> = []
+    let truncated = false
+    items.reverse()
+    for m in items {
+        if m.role==.System && param(r,"includeSystem")!="true" { continue }
+        if m.role==.Tool && param(r,"includeToolResults")=="false" { continue }
+        if used>=max || kept.len()>=page_limit(r) { truncated=true
+            break }
+        let text = yoke.first_chars(m.content,max-used)
+        used+=yoke.char_count(text)
+        if text!=m.content { truncated=true }
+        kept.push(yoke.Obj.new().str("role",m.role.name()).raw("content",content(text)).raw("toolCallID",nullable(m.call_id)).raw("phase","null").done())
+    }
+    kept.reverse()
+    data(yoke.Obj.new().raw("messages",yoke.json_list(kept)).raw("totalEntries","${items.len()}").raw("retainedEntries","${kept.len()}")
+        .raw("retainedChars","$used").raw("maxChars","$max").bool("truncated",truncated).done())
+}
+priv fn node_json(n: store.Node) -> str fails { store.Error } {
+    let e = n.entry
+    yoke.Obj.new().str("id",e.id).raw("parentID",opt(e.parent_id)).str("kind",e.kind.name()).raw("phase",phase(e))
+        .str("createdAt",e.created_at).raw("label",nullable(n.label)).bool("active",n.on_branch).bool("current",n.current)
+        .raw("preview",nullable(yoke.first_chars(e.text()?,200))).raw("childCount","${n.children}").done()
+}
+priv fn tree_page(session: store.Session,r: Request) -> Response fails { store.Error } {
+    let nodes = session.tree.outline()?
+    let end = nodes.len()
+    if r.query.lookup("cursor") is .Some(anchor) { end = nodes.find_index({ n => n.entry.id==anchor }) ?? return problem(400,"invalid_cursor") }
+    let count = if r.query.contains("limit") { page_limit(r) } else { 200 }
+    let start = end-std.num.min(end,count)
+    let entries: Vec<str> = []
+    for i in start..end { entries.push(node_json(nodes[i])?) }
+    let next = if start>0 && start<end { nodes[start].entry.id.clone() } else { "" }
+    data(yoke.Obj.new().raw("revision","${session.info.tree_rev}").raw("leafID",opt(session.tree.leaf_id()))
+        .raw("entries",yoke.json_list(entries)).raw("totalEntries","${nodes.len()}").raw("cursor",cursor(next)).done())
+}
+priv fn inspect(mut s: Server,mut db: store.Store,id: str,r: Request,route: str,parts: Vec<str>) -> Response needs { Needs } fails { store.Error } {
+    let session = db.load(id)?
+    if r.method=="GET" && parts.len()>=3 && parts[2]=="tool-call" { return traces(session,r,parts)? }
+    if r.method=="GET" && parts.len()>=3 && parts[2]=="message" { return messages(session,r,parts,db.event_seq(id)?)? }
+    match route {
+        "GET context" => return context(session,r)?,
+        "GET tree" => return tree_page(session,r)?,
+        "GET tree/navigation-preview" => {
+            let target = param(r,"targetID")
+            let preview = session.tree.preview_move(target) ?? return problem(404,"entry_not_found")
+            let abandoned: Vec<str> = []
+            for e in preview.abandoned {
+                abandoned.push(yoke.Obj.new().str("id",e.id).str("kind",e.kind.name()).str("preview",yoke.first_chars(e.text()?,200)).done())
+            }
+            return data(yoke.Obj.new().str("targetID",target).bool("current",(session.tree.leaf_id() ?? "")==target).raw("editorText",opt(preview.editor_text))
+                .raw("abandoned",yoke.json_list(abandoned)).raw("abandonedTotal","${abandoned.len()}").bool("abandonedTruncated",false).done())
+        },
+        "POST title/regenerate" => {
+            if occupied(runtime(s,id)) { return problem(409,"session_busy") }
+            if !session.tree.branch().any({ e => e.kind==.User }) { return problem(400,"title_regeneration_unavailable") }
+            let operation = "title_${store.new_entry_id()?}"
+            transition(mut s,mut db,id,Runtime {operation,started:store.now(),activity:"Generating title"})?
+            s.titles.insert(id.clone(),r.fd)
+            s.ready.push(id.clone())
+            schedule(mut s,mut db)?
+            return Response {status:0}
+        },
+        _ => (),
+    }
+    if runtime(s,id).input!="" { return problem(409,"session_busy") }
+    if (yoke.opt_u64(r.body,"expectedRevision") ?? return bad())!=session.info.tree_rev { return problem(409,"tree_revision_conflict") }
+    let result: str = ""
+    if route=="POST tree/navigate" {
+        let summary = field(r.body,"branchSummary")
+        let moved = session.tree.move_to(field(r.body,"targetID"),summary)?
+        db.save(mut session)?
+        result = yoke.Obj.new().raw("revision","${session.info.tree_rev}").raw("leafID",opt(session.tree.leaf_id())).raw("editorText",opt(moved.editor_text)).bool("summaryAdded",summary!="").done()
+    } else if parts.len()==4 && parts[2]=="tree" && r.method=="PATCH" {
+        session.tree.set_label(parts[3],field(r.body,"label"))?
+        db.save(mut session)?
+        for n in session.tree.outline()? {
+            if n.entry.id==parts[3] { result = yoke.Obj.new().raw("revision","${session.info.tree_rev}").raw("entry",node_json(n)?).done() }
+        }
+    }
+    if result=="" { return missing() }
+    let _ = publish(s,mut db,id,"session.tree.updated",result)?
+    data(result)
+}
