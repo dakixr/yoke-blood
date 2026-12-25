@@ -57,7 +57,7 @@ pub fn Sim.new(replies: Vec<Reply>, root: str) -> Sim {
     s.session = cli.SessionInfo {
         id: "demo-1", root: root.clone(), provider: "opencode-go", model: "deepseek-v4.1-flash", effort: "high", efforts: ["low", "high", "max"],
     }
-    for t in [("read", "file.read"), ("extract_file_context", "file.read"), ("attach_image", "image.attach"), ("webresearch", "web.research"), ("websearch", "web.search"), ("rg", "file.search"), ("fd", "file.search"), ("edit", "file.write"), ("write", "file.write"), ("command_exec", "shell"), ("webfetch", "web.fetch")] {
+    for t in [("read", "file.read"), ("view_img", "image.attach"), ("webresearch", "web.research"), ("websearch", "web.search"), ("rg", "file.search"), ("fd", "file.search"), ("edit", "file.write"), ("write", "file.write"), ("command_exec", "shell"), ("webfetch", "web.fetch")] {
         s.tools.push(cli.Tool { name: t.0.clone(), capability: t.1.clone() })
     }
     s

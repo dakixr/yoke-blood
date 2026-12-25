@@ -21,7 +21,7 @@ priv fn generate(s: Session, args: std.json.Value, mut context: Vec<Message>) ->
     }
     for raw in paths {
         let v = std.json.Value.parse(Obj.new().str("path", raw).done()) ?? std.json.Value.Null
-        let (_, m) = attach_image(s.workspace, 1, v)?
+        let (_, m) = view_img(s.workspace, 1, v)?
         for p in m.parts { if p is .Image { url, .. } { refs.push(url.clone()) } }
     }
     let encoded = try { Model.image(prompt, refs)? } catch {

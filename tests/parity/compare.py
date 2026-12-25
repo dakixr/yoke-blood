@@ -58,6 +58,19 @@ def tools(row: dict) -> dict[str, dict]:
 
 
 reference, candidate = load(sys.argv[1]), load(sys.argv[2])
+# Translate only the deliberate tool differences on the Python side.
+for row in reference:
+    body = row["body"]
+    body["tools"] = [t for t in body.get("tools", []) if t["function"]["name"] != "extract_file_context"]
+    for tool in body["tools"]:
+        fn = tool["function"]
+        if fn["name"] == "attach_image":
+            fn["name"] = "view_img"
+            fn["parameters"]["title"] = "ViewImgTool"
+    for message in body.get("messages", []):
+        for call in message.get("tool_calls", []):
+            if call["function"]["name"] == "attach_image":
+                call["function"]["name"] = "view_img"
 failed = len(reference) != len(candidate)
 print(f"{len(reference)} reference requests, {len(candidate)} candidate requests")
 want, have = tools(reference[0]), tools(candidate[0])

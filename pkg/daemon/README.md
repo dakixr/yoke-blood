@@ -60,8 +60,7 @@ and command output also appear in the tool inspector.
 
 The client modes are `full-access`, `approval-required`, `auto-accept-edits`
 and `plan`. Denial returns a tool error to the model and the turn continues.
-Clients with kind `acp` can publish plans and ask questions. The daemon
-supports configured MCP servers, session overrides and global and repo
+The daemon supports configured MCP servers, session overrides and global and repo
 policy edits. Global changes go to `~/.yoke-blood/mcp.json`. The legacy
 home config is read-only. Menu discovery runs in a separate worker and
 can initialize a second server. Turn workers apply changes on the next job.

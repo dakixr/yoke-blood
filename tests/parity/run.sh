@@ -16,8 +16,13 @@ for s in scenarios/*.json; do
     model=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("model", "") if isinstance(d, dict) else "")' "$s")
     # Python Yoke refuses models it does not know, so both catalogs define the same gateway.
     [ -n "$model" ] && py=gateway:$model blood=gateway:$model
-    slot; reference "$s" "../../build/py-$n" "$1" --model "$py" --headless "Fix the notes" &
-    slot; ./record.sh "$s" "../../build/blood-$n" "$2" --model "$blood" --headless "Fix the notes" &
+    ref="$s"
+    if [ "$n" = media ]; then
+        ref=../../build/python-media.json
+        sed 's/"view_img"/"attach_image"/g' "$s" >"$ref"
+    fi
+    slot; reference "$ref" "../../build/py-$n" "$1" --model "$py" --headless "Fix the notes" &
+    slot; ./record.sh "$s" "../../build/blood-$n" "$2" --model "$blood" "Fix the notes" &
 done
 wait
 for s in scenarios/*.json; do

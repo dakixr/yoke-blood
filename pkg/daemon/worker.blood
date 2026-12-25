@@ -251,8 +251,6 @@ priv fn prepare(job: std.json.Value) -> Option<yoke.Session> needs { Net,yoke.Tu
         for i in 0..items.len() { history.push(unpack(items.at_view(i) ?? return .None) ?? return .None) }
     }
     if yoke.flag(job,"attached") {
-        tools.definitions.push(PLAN.clone())
-        tools.definitions.push(ASK.clone())
         if field(job,"mode")=="plan" {
             preamble.push(yoke.Message.system("The client selected plan mode. Inspect files and develop a plan. File mutations, command execution, and unclassified MCP calls are blocked until the client switches mode."))
         }

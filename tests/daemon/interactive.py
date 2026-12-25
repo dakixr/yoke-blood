@@ -1,4 +1,4 @@
-"""Attached environments, questions, permission fences and manual compaction."""
+"""Attached environments, permission fences and manual compaction."""
 
 import json
 from pathlib import Path
@@ -11,15 +11,7 @@ from parity import call, start
 
 def run(binary, python=False):
     replies = [
-        {
-            "calls": [
-                [
-                    "request_user_input",
-                    {"question": "Which?", "options": ["one", "two"]},
-                ]
-            ]
-        },
-        {"text": "You chose one."},
+        {"text": "Ready."},
         {"text": "Summary."},
         {"calls": [["read", {"path": "absent"}]]},
         {"text": "Done."},
@@ -30,7 +22,6 @@ def run(binary, python=False):
         {"calls": [["write", {"path": "auto", "content": "auto"}]]},
         {"text": "Automatic."},
         {"calls": [["write", {"path": "plan", "content": "plan"}]]},
-        {"calls":[["update_plan",dict(plan=[dict(step="Check",status="in_progress")])]]},
         {"text": "Planning."},
     ]
     with (
@@ -79,13 +70,19 @@ def run(binary, python=False):
                 == expected
             )
 
-        ask("question", dict(answers=["one"]))
+        ask("", {})
+        if not python:
+            requests = (Path(tmp) / "home/requests").read_text().splitlines()
+            first = next(json.loads(line)["body"] for line in requests if not json.loads(line)["title"])
+            names = {t["function"]["name"] for t in first["tools"]}
+            assert "read" in names
+            assert names.isdisjoint({"request_user_input", "update_plan", "extract_file_context", "attach_image"}), names
         assert call(r, path + "compact", {"reason": "manual"})[0] == 202
         assert call(r, path + "wait?timeoutMs=5000", {})[1]["data"]["state"] == "idle"
         assert "memory_snapshot" in json.dumps(call(r, path + "tree"))
         ask("", {})
         rows = call(r, path + "tool-call")[1]["data"]
-        assert [x["toolName"] for x in rows] == ["request_user_input", "read"], rows
+        assert [x["toolName"] for x in rows] == ["read"], rows
         assert call(r, path + "tool-call/" + rows[-1]["id"])[0] == 200
         ask("permission", dict(reply="allow"))
         assert (Path(tmp) / "allowed").exists()
@@ -97,10 +94,10 @@ def run(binary, python=False):
         assert (Path(tmp) / "auto").exists()
         assert not (Path(tmp) / "plan").exists()
         plan=call(r,path+"client?owner=cli")[1]["data"]["plan"]
-        assert plan["steps"]==[dict(step="Check",status="in_progress")],plan
+        assert plan is None, plan
         assert "Plan mode permits read-only tools" in (Path(tmp) / "home/requests").read_text()
         assert not (Path(tmp) / "denied").exists()
-        print("question, compaction, allow, deny and tool traces passed")
+        print("compaction, allow, deny and tool traces passed")
 
 
 if __name__ == "__main__":

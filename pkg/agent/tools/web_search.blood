@@ -147,3 +147,30 @@ priv fn search_result(s: Search, query: str, max: u64) -> ToolResult {
     }
     ToolResult { json: o.done(), shown }
 }
+
+/// Replaces every `<...>` with a space.
+priv fn strip_tags(s: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while (try s.find_from("<", at)) is .Ok(open) {
+        let close = s.find_from(">", open + 1) ?? break
+        if close == open + 1 {
+            out.push(s[at..close])
+            at = close
+            continue
+        }
+        out.push(s[at..open])
+        out.push(" ")
+        at = close + 1
+    }
+    out.push(s[at..s.len()])
+    out
+}
+
+/// The next `<open...>body</close>` from `at`: its attributes, its body and where it ends.
+priv fn next_element(s: str, open: str, close: str, at: u64) -> Option<(str, str, u64)> {
+    let start = s.find_from(open, at) ?? return .None
+    let tag_end = s.find_from(">", start + open.len()) ?? return .None
+    let body_end = s.find_from(close, tag_end + 1) ?? return .None
+    .Some((s[start + open.len()..tag_end].clone(), s[tag_end + 1..body_end].clone(), body_end + close.len()))
+}

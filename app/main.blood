@@ -96,7 +96,7 @@ fn open(move o: Options, config: yoke.Config, endpoints: Vec<Endpoint>, home: st
         options.model = p.model.clone()
         options.effort = p.effort.clone() ?? ""
     }
-    if o.headless {
+    if o.headless || o.words.len() > 0 {
         if resuming && options.resume.len() == 0 { return complain("Name the session to resume.") }
         if prompt.len() == 0 && !std.sys.Stdio.is_tty(0) {
             prompt = std.text.from_utf8_lossy((std.sys.Stdio.read_all_bytes(1_048_576) ?? return complain("Could not read the prompt.")).view_of()).trim().clone()

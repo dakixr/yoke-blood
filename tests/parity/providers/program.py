@@ -72,11 +72,11 @@ def run(model, steps, *, window=400000, interrupt=False, code=0, image=False):
 
 
 read = ("read", {"path": "pixel.png"})
-attach = ("attach_image", {"path": "pixel.png"})
+attach = ("view_img", {"path": "pixel.png"})
 for model in ["opencode-go", "zai", "codex"]:
     steps = [chat(calls=[attach]), chat("done")]
     if model == "codex":
-        steps = [{"calls": [["attach_image", json.dumps(attach[1])]]}, {"text": "done"}]
+        steps = [{"calls": [["view_img", json.dumps(attach[1])]]}, {"text": "done"}]
     rows = run(model, steps)
     assert len(rows) == 2
     body = rows[1]["body"]
@@ -120,7 +120,7 @@ assert rows[2]["body"]["input"][-1]["content"][2]["type"] == "input_image"
 print("ok hosted image generation")
 
 rows = run("local", [chat(calls=[attach]), chat("done")])
-assert "attach_image" not in [t["function"]["name"] for t in rows[0]["body"]["tools"]]
+assert "view_img" not in [t["function"]["name"] for t in rows[0]["body"]["tools"]]
 assert "Unknown tool" in rows[1]["body"]["messages"][-1]["content"]
 print("ok text-only tools")
 

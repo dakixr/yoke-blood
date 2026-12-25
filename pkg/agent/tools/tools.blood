@@ -34,13 +34,13 @@ pub fn Workspace.display(w: Workspace, path: str) -> str {
 }
 
 /// Every built-in tool. `choose_tools` decides which of them a session gets.
-pub const TOOL_NAMES: [str; 18] = [
-    "read", "edit", "write", "command_exec", "rg", "fd", "apply_patch", "extract_file_context", "python_exec",
-    "process_input", "process_read", "process_cancel", "attach_image", "image_generation", "web_fetch", "web_search", "web_research", "skill",
+pub const TOOL_NAMES: [str; 17] = [
+    "read", "edit", "write", "command_exec", "rg", "fd", "apply_patch", "python_exec",
+    "process_input", "process_read", "process_cancel", "view_img", "image_generation", "web_fetch", "web_search", "web_research", "skill",
 ]
 
 /// Tools that change nothing and keep no state, so calls next to each other can run together.
-priv fn runs_in_parallel(name: str) -> bool { one_of(["read", "rg", "fd", "extract_file_context"], name) }
+priv fn runs_in_parallel(name: str) -> bool { one_of(["read", "rg", "fd"], name) }
 
 /// The arguments as a JSON object, or the result that explains why they are not one.
 priv fn parse_arguments(call: ToolCall) -> Result<std.json.Value, ToolResult> {
@@ -65,7 +65,6 @@ pub fn run_tool(w: Workspace, call: ToolCall) -> ToolResult
             "write" => ToolResult.of(write_file(w, args)?),
             "edit" => ToolResult.of(edit_file(w, args)?),
             "apply_patch" => apply_patch(w, args)?,
-            "extract_file_context" => extract_file_context(w, args)?,
             "rg" => rg(w, args)?,
             "fd" => fd(w, args)?,
             _ => ToolResult.of(failure("'Unknown tool: ${call.name}'").done()),

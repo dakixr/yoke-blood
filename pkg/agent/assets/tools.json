@@ -50,35 +50,6 @@
  {
   "type": "function",
   "function": {
-   "name": "extract_file_context",
-   "description": "Extract readable context from a file under the workspace root. Supports plain text directly and best-effort extraction for docx, xlsx, pdf, pptx, and common image formats.",
-   "parameters": {
-    "description": "Extract readable context from a file using the best strategy.",
-    "properties": {
-     "path": {
-      "minLength": 1,
-      "title": "Path",
-      "type": "string"
-     },
-     "max_chars": {
-      "default": 20000,
-      "maximum": 200000,
-      "minimum": 500,
-      "title": "Max Chars",
-      "type": "integer"
-     }
-    },
-    "required": [
-     "path"
-    ],
-    "title": "ExtractFileContextTool",
-    "type": "object"
-   }
-  }
- },
- {
-  "type": "function",
-  "function": {
    "name": "edit",
    "description": "Edit a text file. Use oldText/newText for one exact replacement, edits for multiple exact replacements applied in order, or newText without oldText to replace the entire file. Use occurrence to target a specific repeated match or replaceAll for every exact match. Missing files are created only for whole-file replacement.",
    "parameters": {
@@ -621,7 +592,7 @@
  {
   "type": "function",
   "function": {
-   "name": "attach_image",
+   "name": "view_img",
    "description": "Attach an image from disk into the conversation context so the model can inspect it natively. Use this when an image file exists locally and should become part of the multimodal context.",
    "parameters": {
     "description": "Attach a local image into the next conversation context turn.",
@@ -648,7 +619,7 @@
     "required": [
      "path"
     ],
-    "title": "AttachImageTool",
+    "title": "ViewImgTool",
     "type": "object"
    }
   }
@@ -1248,6 +1219,66 @@
      }
     },
     "title": "SkillTool",
+    "type": "object"
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "image_generation",
+   "description": "Generate an image using the active Codex provider. Provide clear generation prompt and an output_path where the PNG should be saved. The resulting image is attached to the conversation context.",
+   "parameters": {
+    "description": "Generate an image with Codex subscription auth and attach it to context.",
+    "properties": {
+     "prompt": {
+      "description": "Detailed prompt for the image to generate or edit.",
+      "title": "Prompt",
+      "type": "string"
+     },
+     "output_path": {
+      "description": "Workspace-relative or absolute path where the generated PNG is saved.",
+      "title": "Output Path",
+      "type": "string"
+     },
+     "referenced_image_paths": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "maxItems": 5,
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "Optional local image paths to use as edit/reference inputs. Provide at most 5.",
+      "title": "Referenced Image Paths"
+     },
+     "num_last_images_to_include": {
+      "anyOf": [
+       {
+        "maximum": 5,
+        "minimum": 1,
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "Optional number of most recent conversation images to use as edit/reference inputs. Use only when referenced_image_paths is omitted.",
+      "title": "Num Last Images To Include"
+     }
+    },
+    "required": [
+     "prompt",
+     "output_path"
+    ],
+    "title": "ImageGenerationTool",
     "type": "object"
    }
   }

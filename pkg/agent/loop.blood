@@ -125,9 +125,9 @@ priv fn run_with_state(mut s: Session, call: ToolCall, mut context: Vec<Message>
                 ToolResult.of(json)
             },
             "image_generation" => generate(s, args, mut context)?,
-            "attach_image" => {
+            "view_img" => {
                 let number = std.u64.saturating_add(next_image_number(s.messages), next_image_number(context) - 1)
-                let (result, message) = attach_image(s.workspace, number, args)?
+                let (result, message) = view_img(s.workspace, number, args)?
                 message.tool_context = true
                 context.push(message)
                 result

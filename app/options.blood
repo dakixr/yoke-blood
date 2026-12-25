@@ -1,17 +1,17 @@
 namespace app
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 priv const USAGE: str = """
     Usage: yoke-blood [OPTIONS] [PROMPT]
            yoke-blood COMMAND [ARGS]
 
-    A coding agent for the terminal and browser. With no command it opens a session
-    in the current directory.
+    A coding agent for the terminal and browser. A positional prompt runs one turn
+    and exits. With no arguments it opens the terminal UI.
 
     Options:
       -p, --headless       Run one turn, print the answer and exit
-          --prompt TEXT    First prompt; a bare argument does the same
+          --prompt TEXT    Start a session with an initial prompt
           --model SEL      provider:model[:effort], or just a model name
           --session ID     Continue this session, or create it
           --fork ID        Copy a saved session and continue there

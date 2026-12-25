@@ -17,8 +17,12 @@ yoke-blood models set codex:gpt-6.1-sol:high
 yoke-blood                          # open the terminal UI
 yoke-blood serve --open             # open the web UI
 yoke-blood resume                   # pick a saved session
-yoke-blood --headless "fix the failing test"
+yoke-blood "fix the failing test"   # print the answer and exit
+yoke-blood --prompt "review this"   # start an interactive session
 ```
+
+A positional prompt is equivalent to `--headless "prompt"`. Use `--headless`
+without a prompt to read from a pipe.
 
 ## Models and configuration
 
@@ -77,7 +81,9 @@ personal skills and the built-in `create-skill` and `yoke-sessions` skills.
 - No Python plugins for tools or providers, and no Python SDK.
 - No `yoke-mcp` server and no Agent Client Protocol (`yoke acp`).
 - Linux x86-64 and macOS on Apple silicon only.
-- Most PDFs need `pdftotext` installed to be read.
+- Vision models use `view_img`. Existing `attach_image` rules still apply.
+- Agents have no `extract_file_context`, `update_plan` or `request_user_input`
+  tools. Permission prompts and read-only plan mode still work.
 - All built-in capabilities (`shell` and `mcp` included) are enabled by default.
 - Data lives in `~/.yoke-blood`. It never writes to `~/.yoke`.
 

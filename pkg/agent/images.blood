@@ -1,4 +1,4 @@
-/// Images in the conversation: `attach_image`, and what a model without image input sees instead.
+/// Images in the conversation: `view_img`, and what a model without image input sees instead.
 namespace yoke
 
 /// One piece of a message that is not plain text.
@@ -77,7 +77,7 @@ priv fn image_path(w: Workspace, raw: str) -> str needs { std.sys.Fs } fails { B
 }
 
 /// Answers the tool result and the user message that carries the image. `number` is the image's.
-pub fn attach_image(w: Workspace, number: u64, args: std.json.Value) -> (ToolResult, Message) needs { std.sys.Fs } fails { BadArgs } {
+pub fn view_img(w: Workspace, number: u64, args: std.json.Value) -> (ToolResult, Message) needs { std.sys.Fs } fails { BadArgs } {
     let .Some(raw) = text_arg(args, "path")? else { fail BadArgs { message: "path: Field required" } }
     let caption = text_arg(args, "caption")?
     let path = image_path(w, raw)?

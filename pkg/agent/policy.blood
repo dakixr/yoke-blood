@@ -59,7 +59,13 @@ priv fn merge_config(mut config: Config, text: str) fails { ConfigError } {
         for c in DEFAULT_CAPABILITIES { config.capabilities.insert(c.clone(), true) }
     } else {
         for (name, allowed) in policies(v, "capabilities")? { config.capabilities.insert(name.clone(), allowed) }
-        for (name, allowed) in tools { config.tools.insert(name.clone(), allowed) }
+        // Preserve existing image restrictions across the tool rename.
+        for (name, allowed) in tools {
+            if name == "attach_image" { config.tools.insert("view_img", allowed) }
+        }
+        for (name, allowed) in tools {
+            if name != "attach_image" { config.tools.insert(name.clone(), allowed) }
+        }
     }
     if config_text(v, "default_model")? is .Some(m) {
         let colon = m.find(":") ?? fail ConfigError { message: "Invalid value at `default_model`. Expected `provider-name:model-name` separated by `:`." }
@@ -123,7 +129,6 @@ priv fn inventory(x: ToolContext) -> Vec<(str, str, str, bool)> {
     let patches = std.text.ascii_lower_str(x.model).contains("gpt")
     let all: Vec<(str, str, str, bool)> = [
         ("file.read", "read", TOOL_READ, true),
-        ("file.read", "extract_file_context", TOOL_EXTRACT_FILE_CONTEXT, true),
         ("file.write", "apply_patch", TOOL_APPLY_PATCH, patches),
         ("file.write", "edit", TOOL_EDIT, !patches),
         ("file.write", "write", TOOL_WRITE, !patches),
@@ -132,7 +137,7 @@ priv fn inventory(x: ToolContext) -> Vec<(str, str, str, bool)> {
         ("shell", "process_input", TOOL_PROCESS_INPUT, true),
         ("shell", "process_read", TOOL_PROCESS_READ, true),
         ("shell", "process_cancel", TOOL_PROCESS_CANCEL, true),
-        ("image.attach", "attach_image", TOOL_ATTACH_IMAGE, x.images),
+        ("image.attach", "view_img", TOOL_VIEW_IMG, x.images),
         ("image.generate", "image_generation", TOOL_IMAGE_GENERATION, x.generation),
         ("web.fetch", "web_fetch", TOOL_WEB_FETCH, true),
         ("web.search", "web_search", TOOL_WEB_SEARCH, true),

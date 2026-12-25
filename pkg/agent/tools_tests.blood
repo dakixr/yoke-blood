@@ -37,7 +37,7 @@ test "GPT models get apply_patch with its instructions" {
     let s = choose_tools(Config.default(), context("gpt-6.1-sol"))
     assert names(s).contains("apply_patch") && !names(s).contains("edit") && s.messages.len() == 1
     assert choose_tools(Config.default(), context("glm-5.4")).messages.len() == 0
-    assert !names(choose_tools(Config.default(), ToolContext { model: "x", images: false })).contains("attach_image")
+    assert !names(choose_tools(Config.default(), ToolContext { model: "x", images: false })).contains("view_img")
 }
 
 test "a model without image input gets a note for each image" {
@@ -95,8 +95,6 @@ test "damaged pages, feeds and patches are handled" {
         let _ = clean_hits(bing_hits(p), 5)
         let _ = search_terms(p)
         let _ = link_target(first_chars(p, 60))
-        let _ = tidy_xml(p)
-        let _ = row_cells(p, [])
         if (try parse_patch(damage(patch, mut seed, ["@@", "*** ", "+", "-", "\n", "é"]))) is .Ok(_) { accepted += 1 }
     }
     assert accepted < 400
@@ -112,16 +110,20 @@ test "hunks apply in order and keep the text around them" {
     assert (try apply_hunks("f", "a\n", [Hunk { context: .Some("it's"), old: ["a"], new: [], at_end: false }])) is .Err(_)
 }
 
-test "text files decode from UTF-16 and Windows-1252" {
-    assert decode_text([0xff, 0xfe, 0x68, 0x00, 0x3d, 0xd8, 0x00, 0xde]) == "h😀"
-    assert decode_text([0x63, 0x61, 0x66, 0xe9]) == "café"
-    assert decode_text([0xff, 0xfe, 0x3d]) == "" && looks_binary([0, 1])
-}
-
 test "large images shrink and keep transparency" {
     let pixels: Vec<u8> = Vec.filled<u8>(2000 * 100 * 4, 255)
     assert image_url(image.bmp_encode(image.Image { w: 2000, h: 100, pixels: pixels.clone() })?.view_of())?.starts_with("data:image/jpeg")
     pixels[3] = 10
     assert image_url(image.bmp_encode(image.Image { w: 2000, h: 100, pixels })?.view_of())?.starts_with("data:image/png")
     assert (try image_url(b"nothing")) is .Err(_)
+}
+
+test "the image tool keeps legacy restrictions and accepts the new name" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/global", r#"{"tools":{"attach_image":"deny"}}"#)?
+        std.sys.write_text("/repo", r#"{"tools":{"view_img":"allow"}}"#)?
+        assert !names(choose_tools(load_config(["/global"])?, context("x"))).contains("view_img")
+        let got = names(choose_tools(load_config(["/global", "/repo"])?, context("x")))
+        assert got.contains("view_img") && !got.contains("attach_image") && !got.contains("extract_file_context")
+    }
 }
