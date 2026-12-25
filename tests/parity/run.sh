@@ -14,8 +14,8 @@ reference() {
 for s in scenarios/*.json; do
     n=$(basename "$s" .json) py=opencode-go:deepseek-v4.1-flash blood=opencode-go:deepseek-v4.1-flash
     model=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("model", "") if isinstance(d, dict) else "")' "$s")
-    # Python Yoke refuses models it does not know, so gateway.py offers them there.
-    [ -n "$model" ] && py=gateway:$model blood=opencode-go:$model
+    # Python Yoke refuses models it does not know, so both catalogs define the same gateway.
+    [ -n "$model" ] && py=gateway:$model blood=gateway:$model
     slot; reference "$s" "../../build/py-$n" "$1" --model "$py" --headless "Fix the notes" &
     slot; ./record.sh "$s" "../../build/blood-$n" "$2" --model "$blood" --headless "Fix the notes" &
 done

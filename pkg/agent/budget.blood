@@ -1,0 +1,88 @@
+namespace yoke
+
+@derive(Copy) pub struct Budget { input: u64, recent: u64, target: u64 }
+
+priv fn percent(n: u64, ratio: u64) -> u64 {
+    let v = n * ratio
+    let floor = v / 100
+    if v % 100 > 50 || (v % 100 == 50 && floor % 2 == 1) { floor + 1 } else { floor }
+}
+
+pub fn budget(window: u64) -> Budget {
+    if window == 400_000 { return Budget { input: 272_000, recent: 20_000, target: 12_000 } }
+    let n = std.num.clamp(window, 2, 1_000_000_000)
+    let reserve = std.num.min(std.num.max(8_000, percent(n, 16)), n / 2)
+    let recent = std.num.min(std.num.max(4_000, percent(n, 11)), n - reserve)
+    let target = std.num.min(std.num.max(2_000, percent(n, 6)), std.num.max(1, recent - 1))
+    Budget { input: n - reserve, recent, target }
+}
+
+priv fn image_tokens(url: str, model: str) -> u64 {
+    let comma = url.find(",") ?? return 1024
+    let data = std.enc.base64_decode_vec(url[comma + 1..], .Standard) ?? return 1024
+    let header = image.inspect(data.view_of(), image.Caps { max_pixels: MAX_DECODED_PIXELS }) ?? return 1024
+    let w = header.w.to_u64()
+    let h = header.h.to_u64()
+    if w == 0 || h == 0 { return 1024 }
+    for limit in [2048u64, 768u64] {
+        let side = if limit == 2048 { std.num.max(w, h) } else { std.num.min(w, h) }
+        if side > limit {
+            w = std.num.max(1, w * limit / side)
+            h = std.num.max(1, h * limit / side)
+        }
+    }
+    let tiles = ((w + 511) / 512) * ((h + 511) / 512)
+    if model.starts_with("gpt-5") { return 70 + tiles * 140 }
+    if model.starts_with("gpt-4o-mini") { return 2833 + tiles * 5667 }
+    if model.starts_with("o1") || model.starts_with("o3") { return 75 + tiles * 150 }
+    if model.contains("computer") { return 65 + tiles * 129 }
+    85 + tiles * 170
+}
+
+priv fn text_tokens(text: str) -> u64 { (char_count(text) + 3) / 4 }
+
+priv fn message_tokens(m: Message, model: str) -> u64 {
+    let n = text_tokens(m.role.name())
+    if m.parts.len() == 0 { return n + text_tokens(if m.projected.len() > 0 { m.projected } else { m.content }) }
+    for p in m.parts {
+        n += match p { .Text(t) => text_tokens(t), .Image { url, .. } => image_tokens(url, model) }
+    }
+    n
+}
+
+pub fn estimate(messages: Vec<Message>, model: str) -> u64 {
+    let n: u64 = 0
+    for m in messages { n += message_tokens(m, model) }
+    std.num.max(1, n)
+}
+
+priv const TRUNCATED: str = "\n\n[Earlier part of this user message was truncated during context compaction.]"
+
+priv fn retain(messages: Vec<Message>, p: Provider) -> Vec<Message> {
+    let left = budget(p.context_window).recent
+    let kept: Vec<Message> = []
+    let i = messages.len()
+    while i > 0 && left > 0 {
+        i -= 1
+        let m = messages[i]
+        if m.role != .User || m.tool_context { continue }
+        let cost = message_tokens(m, p.model)
+        if cost <= left {
+            kept.push(m.clone())
+            left -= cost
+            continue
+        }
+        let room = (left - 1) * 4
+        if room > TRUNCATED.len() {
+            let text = m.content.clone()
+            for part in m.parts {
+                match part { .Text(t) => text.push(t), .Image { label, .. } => text.push(label) }
+            }
+            let start = first_chars(text, std.u64.saturating_sub(char_count(text), room - TRUNCATED.len())).len()
+            if text.len() > 0 { kept.push(Message.user("${std.text.trim_start(text[start..])}$TRUNCATED")) }
+        }
+        break
+    }
+    kept.reverse()
+    kept
+}

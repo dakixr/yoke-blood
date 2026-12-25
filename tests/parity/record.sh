@@ -32,6 +32,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 "$here/fake_model.py" "$scenario" "$out/reques
 trap 'kill $server 2>/dev/null' EXIT
 until [ -s "$out/port" ]; do sleep 0.02; done
 read -r port tls <"$out/port"
+# Match gateway.py with the Blood catalog's custom endpoint.
+printf '{"capabilities":{"shell":"allow"},"providers":{"gateway":{"base_url":"http://127.0.0.1:%s","api_key_env":"OPENCODE_API_KEY","model":"gpt-test","efforts":["high","low"],"images":true}}}\n' "$port" >"$work/home/.yoke-blood/config.json"
 # Python Yoke's daemon drops LD_PRELOAD, but it imports the plugins in ~/.yoke.
 cat >"$work/home/.yoke/offline.py" <<PY
 import socket

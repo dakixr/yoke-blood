@@ -211,7 +211,7 @@ priv fn finish(move s: Stream) -> Finished {
     }
     let usage = match s.usage { .Some(u) => upstream.usage(u), .None => yoke.Usage {} }
     Finished {
-        reply: yoke.Reply { message: yoke.Message { role: .Assistant, content: text, calls }, usage },
+        reply: yoke.Reply { message: yoke.Message { role: .Assistant, content: text, phase: phase.clone(), calls }, usage },
         phase, response_id: s.response_id.clone(), output: s.output.clone(),
     }
 }

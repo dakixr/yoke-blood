@@ -15,6 +15,9 @@ pub fn Role.name(r: Role) -> str {
     content: str = ""
     /// The compact form of a tool result that the model sees. Empty when it is `content`.
     projected: str = ""
+    phase: Option<str> = .None
+    reasoning_signature: Option<str> = .None
+    tool_context: bool = false
     reasoning: Option<str> = .None
     calls: Vec<ToolCall> = []
     call_id: str = ""

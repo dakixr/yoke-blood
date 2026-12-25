@@ -1,0 +1,50 @@
+namespace app
+
+priv layer Script: yoke.Model {
+    fn start_turn() {}
+    fn keep_alive() {}
+    fn request(messages: Vec<yoke.Message>, tools: str, emit: yoke.Delta -> ()) -> yoke.Reply fails { yoke.ProviderError } {
+        if messages.len() == 0 { fail .Cancelled }
+        let last = messages[messages.len() - 1]
+        if last.content == "stop" { fail .Cancelled }
+        if last.role == .Tool {
+            assert last.content == "{\"ok\":true}"
+            return yoke.Reply { message: yoke.Message { role: .Assistant, content: "done" }, usage: yoke.Usage {} }
+        }
+        assert last.content == "steer"
+        assert tools.contains("mcp_test")
+        let call = yoke.ToolCall { id: "one", name: "mcp_test", arguments: "{}" }
+        yoke.Reply { message: yoke.Message { role: .Assistant, calls: [call] }, usage: yoke.Usage {} }
+    }
+}
+
+priv layer Queue: yoke.Extensions {
+    let pending: std.sync.Mutex<Vec<yoke.Message>> = initial_queue()
+    fn drain() -> Vec<yoke.Message> { pending.with { q => std.mem.take(mut q) } }
+    fn invoke(call: yoke.ToolCall) -> yoke.ToolResult {
+        assert call.name == "mcp_test"
+        yoke.ToolResult.of("{\"ok\":true}")
+    }
+}
+
+priv fn initial_queue() -> std.sync.Mutex<Vec<yoke.Message>> {
+    std.sync.Mutex.new<Vec<yoke.Message>>([yoke.Message.user("steer")])
+}
+
+test "steering, externally registered tools and a cancelled next turn" {
+    provide { std.sys.Host } {
+        provide { std.sys.FsSys, std.tasks.PoolTasks, http.DnsLookup, ossl.Live(true), proc.Live, Script, Queue } {
+            let s = yoke.Session {
+                provider: yoke.Provider { name: "test", base_url: "", api_key: "", model: "test", effort: .None,
+                    max_tokens: 100, session_id: "one", max_retries: 0 },
+                workspace: yoke.Workspace { root: "/", home: "/", shell: "" },
+                tools: r#"[{"type":"function","function":{"name":"mcp_test"}}]"#,
+                preamble: [], messages: [],
+            }
+            assert yoke.run_interactive(mut s, "hello", { _ => () })? == "done"
+            assert s.messages.len() == 5 && s.messages[1].content == "steer"
+            assert (try yoke.run_bound(mut s, "stop", { _ => () })) is .Err(.Cancelled)
+            assert s.messages.len() == 7 && s.messages[6].content == yoke.INTERRUPTED
+        }
+    }
+}

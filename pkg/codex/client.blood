@@ -104,7 +104,11 @@ pub fn complete(mut c: Client, messages: Vec<yoke.Message>, tools: str, on_delta
     let trace = start_trace(messages.len(), r, "websocket")?
     let number: u64 = 0
     while true {
-        match move (try attempt(mut c, r, on_delta)) {
+        let emitted = false
+        match move (try attempt(mut c, r, { d =>
+            emitted = true
+            on_delta(d)
+        })) {
             .Ok(done) => {
                 let mode = Mode.name(c.chain.mode)
                 let extra = trace_fields(c, trace, number).str("continuity_mode", mode)
@@ -118,6 +122,7 @@ pub fn complete(mut c: Client, messages: Vec<yoke.Message>, tools: str, on_delta
             .Err(fault) => {
                 let wait = recover(mut c, fault, number, trace)?
                 if !upstream.pause(wait) { fail .Cancelled }
+                if emitted { on_delta(.Restart) }
             },
         }
         number += 1
@@ -232,6 +237,7 @@ priv fn recover(mut c: Client, fault: Fault, number: u64, trace: Trace) -> u64
         },
         .Rejected { message, status } => {
             disconnect(mut c, true)
+            if (status ?? 0) == 413 { fail .Failed { message: "HTTP 413 from codex: $message" } }
             if (status ?? 0) == 401 || is_invalid_token(message) {
                 replace_account(mut c, message)?
                 if number < c.config.max_retries { return 0 }

@@ -1,0 +1,65 @@
+namespace yoke
+
+priv layer Summary: Model {
+    fn start_turn() {}
+    fn keep_alive() {}
+    fn request(messages: Vec<Message>, tools: str, emit: Delta -> ()) -> Reply {
+        assert messages.len() > 0
+        assert messages[messages.len() - 1].content.contains("CONTEXT CHECKPOINT COMPACTION")
+        assert tools == "[]"
+        Reply { message: Message { role: .Assistant, content: "handoff" }, usage: Usage {} }
+    }
+}
+
+priv fn history_session() -> Session {
+    Session {
+        provider: Provider { name: "test", base_url: "", api_key: "", model: "test", effort: .None,
+            max_tokens: 100, session_id: "one", max_retries: 0 },
+        workspace: Workspace { root: "/", home: "/", shell: "" },
+        tools: "[]", preamble: [Message.system("instructions")],
+        messages: [
+            Message.user(std.text.repeat("é", 90_000)),
+            Message.system("Active skill:\ntext"),
+            Message { role: .User, content: "notice", tool_context: true },
+            Message { role: .Assistant, content: "old answer" },
+            Message.user("newest"),
+        ],
+    }
+}
+
+test "manual checkpoint retains truncated values and active skills without tool context" {
+    provide { Summary } {
+        let s = history_session()
+        compact(mut s)?
+        let messages = s.context()
+        assert messages.len() == 5
+        assert messages[1].content == "Active skill:\ntext"
+        assert messages[2].content.ends_with(TRUNCATED)
+        assert messages[3].content == "newest" && messages[4].content == "handoff"
+        assert estimate(s.checkpoints[0].retained, "test") == 20_000
+        compact(mut s)?
+        assert s.messages.len() == 5 && s.checkpoints.len() == 2
+        assert s.context() == messages
+    }
+}
+
+test "a smaller model that cannot fit the handoff leaves the original context intact" {
+    provide { Summary } {
+        let s = history_session()
+        let p = s.provider.clone()
+        p.context_window = 100
+        assert (try prepare_switch(mut s, p)).is_err()
+        assert s.checkpoints.len() == 0 && s.messages.len() == 5
+        p.context_window = 29_000
+        prepare_switch(mut s, p)?
+        assert s.checkpoints.len() == 1
+        assert s.provider.context_window == 400_000
+    }
+}
+
+test "usage covers output reasoning tokens and newly cached input" {
+    let v = std.json.Value.parse(r#"{"input_tokens":10,"cache_creation_input_tokens":4,"cache_read_input_tokens":5,"output_tokens":6,"total_tokens":25,"output_tokens_details":{"reasoning_tokens":2}}"#)?
+    let u = parse_usage(v)
+    assert u.input == 19 && u.output == 6 && u.total == 25
+    assert u.cache_creation == 4 && u.cached == 5 && u.reasoning == 2
+}

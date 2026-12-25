@@ -1,0 +1,31 @@
+namespace yoke
+
+/// Bind one layer for the lifetime of a session. No shared provider selection.
+pub service Model {
+    fn image(prompt: str, references: Vec<str>) -> str fails { ProviderError } {
+        fail .Failed { message: "The active provider does not support image generation." }
+    }
+    fn start_turn()
+    fn keep_alive()
+    fn request(messages: Vec<Message>, tools: str, emit: Delta -> ()) -> Reply fails { ProviderError }
+}
+
+pub layer Chat(move config: Provider): Model needs { WebNeeds, std.tasks.Tasks } {
+    fn start_turn() {}
+    fn keep_alive() {}
+    fn request(messages: Vec<Message>, tools: str, emit: Delta -> ()) -> Reply fails { ProviderError } {
+        complete(config, messages, tools, emit)?
+    }
+}
+
+/// Supply one layer per session for MCP tool calls and pending user input.
+/// Append the matching function definitions to Session.tools before the turn.
+pub service Extensions {
+    fn invoke(call: ToolCall) -> ToolResult
+    fn drain() -> Vec<Message>
+}
+
+pub layer Local: Extensions {
+    fn invoke(call: ToolCall) -> ToolResult { ToolResult.of(failure("'Unknown tool: ${call.name}'").done()) }
+    fn drain() -> Vec<Message> { [] }
+}

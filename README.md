@@ -3,16 +3,69 @@
 A rewrite of [Yoke](https://github.com/dakixr/yoke), a coding agent for the
 terminal and browser, in [Blood](https://github.com/anomalyco/blood).
 
-**Status: early work, not a replacement yet.** Headless turns work with
-OpenCode Go models and all of Yoke's built-in tools. Shell commands are off
-until your config allows them, as in Yoke. Codex, Z.ai and saved sessions are
-written but not connected to the program yet. There is no interactive UI,
-daemon, web UI or MCP support yet.
+**Status: early work.** Headless turns support OpenCode Go, Z.ai Coding Plan,
+ChatGPT Codex and configured Chat Completions endpoints. Shell commands are
+off until you enable them.
 
 ```sh
-export OPENCODE_API_KEY=...
+yoke-blood providers doctor
+yoke-blood login codex
+yoke-blood models list
+yoke-blood models set codex:gpt-6.1-sol:high
 yoke-blood --headless "fix the failing test"
 ```
+
+## Models and configuration
+
+Use `--image FILE` to attach an image to a prompt. Repeat it for multiple images.
+Use `--model provider:model:effort` for one run. The effort and model can
+both be omitted. `models list` shows each model's supported efforts.
+`models set` saves the default in `~/.yoke-blood/config.json`. Add `--repo`
+to save in the workspace's `.yoke/config.json`, which takes precedence.
+`providers list` and `providers doctor` check local configuration without
+contacting the providers. Set `OPENCODE_API_KEY`, `ZAI_API_KEY` or
+`YOKE_CODEX_API_KEY` for API key authentication. Codex also accepts the
+subscription credentials saved by `login codex` (use `--paste` for a manual
+redirect). Codex provides the hosted `image_generation` tool.
+
+Define additional OpenAI-compatible streaming Chat Completions endpoints in
+the **global** config. Only the global file may bind an environment variable
+to a URL, so opening a project cannot redirect your API key. Each provider
+name selects one model. For example, use `--model local` with this config.
+
+```json
+{
+  "providers": {
+    "local": {
+      "base_url": "http://127.0.0.1:8080/v1",
+      "model": "my-model",
+      "api_key_env": "LOCAL_MODEL_KEY",
+      "context_window": 32000,
+      "images": false,
+      "efforts": ["medium", "high"]
+    }
+  }
+}
+```
+
+Only `base_url` and `model` are required. Omit `api_key_env` for anonymous
+requests and `efforts` to omit reasoning effort. The first effort is the
+default. The context window defaults to 400,000 tokens and image support
+defaults to false. Use HTTPS for remote endpoints.
+
+```sh
+yoke-blood tools list
+yoke-blood tools activate shell
+yoke-blood tools deactivate command_exec --tool --global
+yoke-blood skills list
+yoke-blood skills show create-skill
+yoke-blood skills init repo-style
+```
+
+Tool policy and skill scaffolding default to the workspace. Use `--global`
+for personal settings and `--root DIR` to select a workspace. Exact tool
+rules override capability rules. Workspace skills take precedence over
+personal skills and the built-in `create-skill` and `yoke-sessions` skills.
 
 ## Differences from Yoke
 

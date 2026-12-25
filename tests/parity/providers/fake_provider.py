@@ -178,6 +178,8 @@ class Http:
             return self.reply(200, "application/json", json.dumps(self.quota(account)))
         number, step = next_step()
         record({"kind": "http", "path": path, "headers": headers, "body": json.loads(body)})
+        if "json" in step:
+            return self.reply(200, "application/json", json.dumps(step["json"]))
         if "status" in step:
             return self.reply(step["status"], "text/plain", step.get("body", ""), step.get("headers", {}))
         self.file.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")

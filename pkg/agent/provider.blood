@@ -10,6 +10,8 @@ pub struct Provider {
     max_tokens: u64
     session_id: str
     max_retries: u64
+    model_prefix: str = ""
+    context_window: u64 = 400_000
     /// Whether the model takes images. Without this, it gets a note in place of each one.
     images: bool = true
 }
@@ -20,16 +22,20 @@ pub struct Provider {
     Cancelled,
 }
 
-@derive(Copy) pub struct Usage { input: u64 = 0, output: u64 = 0, cached: u64 = 0 }
+@derive(Copy) pub struct Usage { input: u64 = 0, output: u64 = 0, cached: u64 = 0, reasoning: u64 = 0, total: u64 = 0, cache_creation: u64 = 0 }
 
 pub struct Reply { message: Message, usage: Usage }
 
-pub enum Delta { Text(str), Reasoning(str) }
+pub enum Delta { Restart, Text(str), Reasoning(str) }
+
+pub fn Provider.upstream_model(p: Provider) -> str {
+    if p.model_prefix.len() > 0 { "${p.model_prefix}/${p.model}" } else { p.model.clone() }
+}
 
 pub fn chat_body(p: Provider, messages: Vec<Message>, tools: str) -> str {
     let closed = close_tool_batches(messages)
     let list = (if p.images { closed } else { omit_images(closed) }).map({ m => m.to_chat_json() })
-    let o = Obj.new().str("model", p.model).raw("messages", json_list(list)).bool("stream", true)
+    let o = Obj.new().str("model", p.upstream_model()).raw("messages", json_list(list)).bool("stream", true)
         .raw("stream_options", "{\"include_usage\":true}")
     if tools.len() > 0 { o = o.raw("tools", tools).str("tool_choice", "auto") }
     o = o.num("max_tokens", p.max_tokens.to_i64())
@@ -41,7 +47,7 @@ pub fn chat_body(p: Provider, messages: Vec<Message>, tools: str) -> str {
 pub fn complete(p: Provider, messages: Vec<Message>, tools: str, on_delta: |Delta| -> ()) -> Reply
     needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
     fails { ProviderError } {
-    let body = chat_body(p, messages, tools)
+    let body = if responses_api(p) { responses_body(p, messages, tools)? } else { chat_body(p, messages, tools) }
     let attempt: u64 = 0
     while true {
         let started = false
@@ -77,10 +83,11 @@ priv fn stream_once(p: Provider, body: str, on_delta: |Delta| -> ()) -> Reply
     let local = p.base_url.starts_with("http://")
     let config = http.StreamConfig { allow_http: local, allow_private_ips: true }
     let stream = try {
-        let req = http.ClientRequest.post("${p.base_url}/chat/completions").with_json_body(body)
-            .with_header("Authorization", "Bearer ${p.api_key}")?
-            .with_header("x-opencode-session", p.session_id)?
+        let route = if responses_api(p) { "responses" } else { "chat/completions" }
+        let req = http.ClientRequest.post("${p.base_url}/$route").with_json_body(body)
             .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 900_000, total_ms: 0, idle_ms: 900_000 })
+        if p.api_key.len() > 0 { req = req.with_header("Authorization", "Bearer ${p.api_key}")? }
+        if p.name == "opencode-go" { req = req.with_header("x-opencode-session", p.session_id)? }
         http.HttpStream.open(req, config)?
     } catch {
         http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail .Fatal { message: "The API key contains characters a header cannot carry." },
@@ -93,9 +100,13 @@ priv fn stream_once(p: Provider, body: str, on_delta: |Delta| -> ()) -> Reply
         let text = stream.read_all_text() ?? ""
         let message = "HTTP $status from ${p.name}: ${first_chars(text, 2000)}"
         if status == 408 || status == 409 || status == 429 || status >= 500 {
-            fail .Transient { message, wait_ms: retry * 1000 }
+            fail .Transient { message, wait_ms: std.num.min(retry, 86_400) * 1000 }
         }
         fail .Fatal { message }
+    }
+    if responses_api(p) {
+        let raw = try { stream.read_all_text()? } catch { e => fail from_client(e) }
+        return responses_reply(raw, on_delta)?
     }
     let parser = http.SseParser.new()
     let acc = Accumulator {}
@@ -136,8 +147,7 @@ priv fn accept(mut acc: Accumulator, data: str, on_delta: |Delta| -> ()) fails {
     }
     if v.get_view("usage") is .Some(u) {
         if u.is_object() {
-            acc.usage = Usage { input: opt_u64(u, "prompt_tokens") ?? 0, output: opt_u64(u, "completion_tokens") ?? 0 }
-            if u.get_view("prompt_tokens_details") is .Some(d) { acc.usage.cached = opt_u64(d, "cached_tokens") ?? 0 }
+            acc.usage = parse_usage(u)
         }
     }
     let .Some(choices) = v.get_view("choices") else { return }
@@ -180,5 +190,28 @@ priv fn merge_call(mut acc: Accumulator, c: std.json.Value) fails { Attempt } {
     if c.get_view("function") is .Some(f) {
         if opt_str(f, "name") is .Some(n) { acc.calls[at].name.push(n) }
         if opt_str(f, "arguments") is .Some(a) { acc.calls[at].arguments.push(a) }
+    }
+}
+
+/// Reads the token counts of either OpenAI API.
+pub fn parse_usage(v: std.json.Value) -> Usage {
+    let details = v.get_view("input_tokens_details") ?? v.get_view("prompt_tokens_details") ?? std.json.Value.Null
+    let created = opt_u64(v, "cache_creation_input_tokens") ?? opt_u64(details, "cache_creation_tokens") ?? 0
+    let read = opt_u64(v, "cache_read_input_tokens")
+    let input = match opt_u64(v, "prompt_tokens") {
+        .Some(n) => n,
+        .None => match opt_u64(v, "input_tokens") {
+            .Some(n) => std.u64.saturating_add(n, std.u64.saturating_add(read ?? 0, created)),
+            .None => 0,
+        },
+    }
+    let output_details = v.get_view("output_tokens_details") ?? v.get_view("completion_tokens_details") ?? std.json.Value.Null
+    Usage {
+        reasoning: opt_u64(v, "reasoning_tokens") ?? opt_u64(output_details, "reasoning_tokens") ?? 0,
+        total: opt_u64(v, "total_tokens") ?? 0,
+        cache_creation: created,
+        input,
+        output: opt_u64(v, "output_tokens") ?? opt_u64(v, "completion_tokens") ?? 0,
+        cached: opt_u64(v, "cached_input_tokens") ?? read ?? opt_u64(details, "cached_tokens") ?? 0,
     }
 }

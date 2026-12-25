@@ -107,7 +107,7 @@ priv fn first(env: |str| -> Option<str>, a: str, b: str) -> Option<str> {
 
 priv fn number(text: str, name: str) -> f64 fails { yoke.ProviderError } {
     let n = (try std.num.parse_f64(text.trim())).ok() ?? -1.0
-    if n.is_nan() || n < 0.0 { fail .Failed { message: "$name must be a number, not '$text'." } }
+    if n.is_nan() || n.is_infinite() || n < 0.0 || n > 4_294_967_295.0 { fail .Failed { message: "$name must be a number, not '$text'." } }
     n
 }
 

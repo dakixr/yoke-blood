@@ -35,7 +35,7 @@ pub fn next_image_number(messages: Vec<Message>) -> u64 {
             }
         }
     }
-    highest + 1
+    std.u64.saturating_add(highest, 1)
 }
 
 /// Replaces every image with a note, for a model that takes only text.

@@ -8,6 +8,7 @@ pub struct Config {
     capabilities: Map<str, bool>
     /// Exact tool names. These override the tool's capability.
     tools: Map<str, bool>
+    providers: str = "{}"
     default_model: Option<str> = .None
     default_effort: Option<str> = .None
 }
@@ -43,11 +44,12 @@ priv fn merge_config(mut config: Config, text: str) fails { ConfigError } {
     if !(v is .Object { .. }) { fail ConfigError { message: "Input should be an object." } }
     if v is .Object { keys, .. } {
         for i in 0..keys.len() {
-            if !one_of(["capabilities", "tools", "default_model", "default_reasoning_effort"], keys[i]) {
+            if !one_of(["providers", "capabilities", "tools", "default_model", "default_reasoning_effort"], keys[i]) {
                 fail ConfigError { message: "Invalid value at `${keys[i]}`. Extra inputs are not permitted" }
             }
         }
     }
+    if v.get_view("providers") is .Some(endpoints) { config.providers = endpoints.encode() }
     let tools = policies(v, "tools")?
     let old = false
     for (name, _) in tools { old = old || name.contains("*") || name.contains("?") || name.contains("[") }
@@ -66,6 +68,7 @@ priv fn merge_config(mut config: Config, text: str) fails { ConfigError } {
             fail ConfigError { message: "Invalid value at `default_model`. Expected `provider-name:model-name` with both parts non-empty." }
         }
         config.default_model = .Some("$provider:$model")
+        config.default_effort = .None
     }
     if config_text(v, "default_reasoning_effort")? is .Some(e) {
         if e.len() == 0 { fail ConfigError { message: "Invalid value at `default_reasoning_effort`. Expected a non-empty provider-supported effort." } }
@@ -101,6 +104,7 @@ pub fn Config.allows(c: Config, capability: str, tool: str) -> bool {
 pub struct ToolContext {
     /// The model without its provider, such as `gpt-6.1-sol`.
     model: str
+    generation: bool = false
     images: bool = true
     rg: bool = true
     fd: bool = true
@@ -113,8 +117,7 @@ pub struct ToolSet {
     messages: Vec<Message>
 }
 
-/// The tools a model gets under a configuration. The `skill` tool is not part of any policy.
-pub fn choose_tools(c: Config, x: ToolContext) -> ToolSet {
+priv fn inventory(x: ToolContext) -> Vec<(str, str, str, bool)> {
     // GPT models are trained on patches.
     let patches = std.text.ascii_lower_str(x.model).contains("gpt")
     let all: Vec<(str, str, str, bool)> = [
@@ -129,14 +132,29 @@ pub fn choose_tools(c: Config, x: ToolContext) -> ToolSet {
         ("shell", "process_read", TOOL_PROCESS_READ, true),
         ("shell", "process_cancel", TOOL_PROCESS_CANCEL, true),
         ("image.attach", "attach_image", TOOL_ATTACH_IMAGE, x.images),
+        ("image.generate", "image_generation", TOOL_IMAGE_GENERATION, x.generation),
         ("web.fetch", "web_fetch", TOOL_WEB_FETCH, true),
         ("web.search", "web_search", TOOL_WEB_SEARCH, true),
         ("web.research", "web_research", TOOL_WEB_RESEARCH, true),
         ("file.search", "rg", TOOL_RG, x.rg),
         ("file.search", "fd", TOOL_FD, x.fd),
     ]
+    all
+}
+
+pub fn tool_policies(c: Config) -> Vec<(str, str, bool)> {
+    let rows: Vec<(str, str, bool)> = []
+    for (capability, name, _, _) in inventory(ToolContext { model: "" }) {
+        rows.push((capability.clone(), name.clone(), c.allows(capability, name)))
+    }
+    for name in ["mcp_inspect", "mcp_call"] { rows.push(("mcp", name.clone(), c.allows("mcp", name))) }
+    rows
+}
+
+/// The tools a model gets under a configuration. The `skill` tool is not part of any policy.
+pub fn choose_tools(c: Config, x: ToolContext) -> ToolSet {
     let set = ToolSet { definitions: [], messages: [] }
-    for (capability, name, definition, exists) in all {
+    for (capability, name, definition, exists) in inventory(x) {
         if !exists || !c.allows(capability, name) { continue }
         set.definitions.push(definition.clone())
         if name == "apply_patch" { set.messages.push(Message.system(PATCH_INSTRUCTIONS.clone())) }

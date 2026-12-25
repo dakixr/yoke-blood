@@ -36,21 +36,4 @@ pub fn pause(ms: u64) -> bool needs { std.tasks.Tasks } {
     true
 }
 
-/// Reads the token counts of either OpenAI API.
-pub fn usage(v: std.json.Value) -> yoke.Usage {
-    let details = v.get_view("input_tokens_details") ?? v.get_view("prompt_tokens_details") ?? std.json.Value.Null
-    let created = yoke.opt_u64(v, "cache_creation_input_tokens") ?? yoke.opt_u64(details, "cache_creation_tokens") ?? 0
-    let read = yoke.opt_u64(v, "cache_read_input_tokens")
-    let input = match yoke.opt_u64(v, "prompt_tokens") {
-        .Some(n) => n,
-        .None => match yoke.opt_u64(v, "input_tokens") {
-            .Some(n) => std.u64.saturating_add(n, std.u64.saturating_add(read ?? 0, created)),
-            .None => 0,
-        },
-    }
-    yoke.Usage {
-        input,
-        output: yoke.opt_u64(v, "output_tokens") ?? yoke.opt_u64(v, "completion_tokens") ?? 0,
-        cached: yoke.opt_u64(v, "cached_input_tokens") ?? read ?? yoke.opt_u64(details, "cached_tokens") ?? 0,
-    }
-}
+pub fn usage(v: std.json.Value) -> yoke.Usage { yoke.parse_usage(v) }

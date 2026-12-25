@@ -10,16 +10,23 @@ pub fn main() -> u8 {
     }
 }
 
-fn start() -> u8 needs { yoke.TurnNeeds, std.sys.FsSys, std.sys.Signals, std.sys.Stdio, std.sys.Env } {
+fn start() -> u8 needs { yoke.TurnNeeds, std.sys.Random, std.sys.FsSys, std.sys.Signals, std.sys.Stdio, std.sys.Env } {
     let args = std.os.args()
     if args.len() == 1 && args[0] == "version" { return say("0.1.0\n") }
+    let words: Vec<str> = []
+    let images: Vec<str> = []
+    let headless = false
     let model: str = ""
     let root: str = std.sys.cwd() ?? "/"
     let prompt: str = ""
     let i: u64 = 0
     while i < args.len() {
         match args[i][0..args[i].len()] {
-            "--headless" | "-p" => {},
+            "--headless" | "-p" => { headless = true },
+            "--image" if i + 1 < args.len() => {
+                i += 1
+                images.push(args[i].clone())
+            },
             "--model" if i + 1 < args.len() => {
                 i += 1
                 model = args[i].clone()
@@ -28,48 +35,72 @@ fn start() -> u8 needs { yoke.TurnNeeds, std.sys.FsSys, std.sys.Signals, std.sys
                 i += 1
                 root = std.path.normalize(args[i])
             },
-            _ => { prompt = args[i].clone() },
+            "--root" | "--model" | "--image" => return complain("Missing value for ${args[i]}"),
+            _ => words.push(args[i].clone()),
         }
         i += 1
     }
-    if prompt.len() == 0 { return complain("Usage: yoke-blood [--model SEL] [--root DIR] --headless PROMPT") }
-    let home = std.sys.Env.var("HOME") ?? "/"
-    let files: Vec<str> = ["$home/.yoke/config.json", "$home/.yoke-blood/config.json", "$root/.yoke/config.json"]
+    let home = std.sys.Env.var("HOME") ?? return complain("HOME is required.")
+    if home.len() == 0 { return complain("HOME is required.") }
+    if !root.starts_with("/") { root = std.path.normalize(std.path.join(std.sys.cwd() ?? "/", root)) }
+    let data = "$home/.yoke-blood"
+    let files: Vec<str> = ["$data/config.json"]
+    let dirs: Vec<str> = []
+    if std.path.normalize(root) != std.path.normalize(home) {
+        files.push("$root/.yoke/config.json")
+        dirs.push("$root/.yoke/skills")
+    }
+    dirs.push("$data/skills")
     let config = try { yoke.load_config(files)? } catch { yoke.ConfigError { message } => return complain(message) }
+    // A project may choose a model, but cannot redirect credentials to a new endpoint.
+    let global = yoke.load_config(["$data/config.json"]) ?? return complain("Invalid global configuration.")
+    let endpoints = try { catalog(global)? } catch { yoke.ProviderError.Failed { message } => return complain(message), yoke.ProviderError.Cancelled => return 130 }
+    let (skills, warnings) = yoke.find_skills(dirs)
+    for w in warnings { std.sys.Stdio.eprintln("Warning: $w") }
+    if prompt.len() == 0 && words.len() > 0 {
+        if !headless && ["models", "providers", "login", "tools", "skills"].any({ x => x == words[0] }) {
+            return manage(words, endpoints, config, skills, data, root)
+        }
+        prompt = words[0].clone()
+    }
+    if prompt.len() == 0 && images.len() == 0 { return complain("Usage: yoke-blood [--model SEL] [--root DIR] --headless PROMPT") }
     if model.len() == 0 {
-        model = config.default_model.clone() ?? "opencode-go:deepseek-v4.1-flash"
+        model = config.default_model.clone() ?? ""
+        if model.len() == 0 {
+            for e in endpoints {
+                if ready(e, data) {
+                    model = "${e.name}:${e.default_model}"
+                    break
+                }
+            }
+        }
+        if model.len() == 0 { return complain("No ready providers. Run yoke-blood providers doctor.") }
         if config.default_effort is .Some(e) { model.push(":$e") }
     }
-    let parts = model.split(":")
-    if parts.len() < 2 || parts[0] != "opencode-go" { return complain("Only opencode-go models work so far, not $model.") }
-    let key = std.sys.Env.var("OPENCODE_API_KEY") ?? ""
-    if key.len() == 0 { return complain("Set OPENCODE_API_KEY.") }
+    let id = "headless-${std.sys.Clock.wall().ns}"
+    let provider = try { select_model(endpoints, model, id)? } catch {
+        yoke.ProviderError.Failed { message } => return complain(message), yoke.ProviderError.Cancelled => return 130,
+    }
+    for e in endpoints {
+        if e.name == provider.name && !ready(e, data) {
+            if e.name == "codex" { return complain("Run yoke-blood login codex or set YOKE_CODEX_API_KEY.") }
+            return complain("Set ${e.key}.")
+        }
+    }
     let path = std.sys.Env.var("PATH") ?? ""
     let tools = yoke.choose_tools(config, yoke.ToolContext {
-        model: parts[1].clone(),
+        model: provider.model.clone(), images: provider.images, generation: provider.name == "codex",
         rg: yoke.find_search_binary("rg", path).is_some(),
         fd: yoke.find_search_binary("fd", path).is_some(),
     })
-    let (skills, warnings) = yoke.find_skills(["$root/.yoke/skills", "$home/.yoke-blood/skills", "$home/.yoke/skills"])
-    for w in warnings { std.sys.Stdio.eprintln("Warning: $w") }
     let preamble = yoke.preamble(root, "$home/.yoke-blood", "https://github.com/dakixr/yoke-blood")
     preamble.append_move(tools.messages.clone())
     if skills.len() > 0 {
         preamble.push(yoke.skill_list(skills))
         tools.definitions.push(yoke.TOOL_SKILL.clone())
     }
-    let id = "headless-${std.sys.Clock.wall().ns}"
     let session = yoke.Session {
-        provider: yoke.Provider {
-            name: "opencode-go",
-            base_url: std.sys.Env.var("YOKE_OPENCODE_GO_BASE_URL") ?? "https://opencode.ai/zen/go/v1",
-            api_key: key,
-            model: parts[1].clone(),
-            effort: .Some(if parts.len() > 2 { parts[2].clone() } else { "high" }),
-            max_tokens: 65_536,
-            session_id: id.clone(),
-            max_retries: 5,
-        },
+        provider,
         workspace: yoke.Workspace {
             root: root.clone(),
             home: home.clone(),
@@ -81,15 +112,27 @@ fn start() -> u8 needs { yoke.TurnNeeds, std.sys.FsSys, std.sys.Signals, std.sys
         messages: [],
         skills,
     }
-    let code = interruptible(mut session, prompt)
+    let input = yoke.Message.user(prompt.clone())
+    if images.len() > 0 {
+        input.content = ""
+        if prompt.len() > 0 { input.parts.push(.Text(prompt)) }
+        for i in 0..images.len() {
+            let args = std.json.Value.parse(yoke.Obj.new().str("path", images[i]).done()) ?? return 1
+            let (_, image) = try { yoke.attach_image(session.workspace, i + 1, args)? } catch {
+                yoke.BadArgs { message } => return complain(message),
+            }
+            input.parts.append_move(image.parts)
+        }
+    }
+    let code = provide { yoke.Local } { dispatch(mut session, input) }
     yoke.close_processes(mut session.processes)
     code
 }
 
 /// Runs one turn, which SIGINT, SIGTERM and SIGHUP cancel. Commands run in sessions of their own,
 /// so a signal sent to this program does not reach them.
-fn interruptible(mut session: yoke.Session, prompt: str) -> u8
-    needs { yoke.TurnNeeds, std.sys.Signals, std.sys.Stdio } {
+fn interruptible(mut session: yoke.Session, prompt: yoke.Message) -> u8
+    needs { yoke.TurnNeeds, yoke.Extensions, yoke.Model, std.sys.Signals, std.sys.Stdio } {
     // Opened before any task starts, so that every thread leaves these signals to the watcher.
     let hold = std.sys.Signals.open([.Int, .Term, .Hup]) ?? return run(mut session, prompt)
     let code = scope {
@@ -123,9 +166,9 @@ fn wait_readable(fd: std.os.BorrowedFd) needs { std.sys.Poll, std.sys.Clock } fa
     let _ = http.poll.wait_until(mut poll, mut events, .None)?
 }
 
-fn run(mut session: yoke.Session, prompt: str) -> u8 needs { yoke.TurnNeeds, std.sys.Stdio } {
+fn run(mut session: yoke.Session, prompt: yoke.Message) -> u8 needs { yoke.TurnNeeds, yoke.Extensions, yoke.Model, std.sys.Stdio } {
     try {
-        let answer = yoke.run_turn(mut session, prompt, { e =>
+        let answer = yoke.run_message(mut session, prompt, { e =>
             if e is .ToolStart { call } { std.sys.Stdio.eprintln("• ${call.name} ${yoke.first_chars(call.arguments, 100)}") }
         })?
         say("$answer\n")
@@ -143,4 +186,27 @@ fn say(text: str) -> u8 needs { std.sys.Stdio } {
 fn complain(text: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(text)
     1
+}
+
+fn dispatch(mut session: yoke.Session, prompt: yoke.Message) -> u8
+    needs { yoke.TurnNeeds, yoke.Extensions, std.sys.Random, std.sys.Env, std.sys.Signals, std.sys.Stdio } {
+    let p = session.provider.clone()
+    try {
+        if p.name == "codex" {
+            let config = codex.Config.from_env("${session.workspace.home}/.yoke-blood", .Some(p.model.clone()), p.effort, { key => std.sys.Env.var(key) })?
+            config.session_id = .Some(p.session_id.clone())
+            let client = codex.open(config)?
+            let state = std.sync.Mutex.new<codex.Client>(move client)
+            provide { codex.Model(move state) } { interruptible(mut session, prompt) }
+        } else if p.name == "zai" {
+            let config = zai.Config.new(p.api_key, .Some(p.model.clone()), p.effort)?
+            config.base_url = p.base_url.clone()
+            provide { zai.Model(move config) } { interruptible(mut session, prompt) }
+        } else {
+            provide { yoke.Chat(move p) } { interruptible(mut session, prompt) }
+        }
+    } catch {
+        yoke.ProviderError.Failed { message } => complain(message),
+        yoke.ProviderError.Cancelled => 130,
+    }
 }

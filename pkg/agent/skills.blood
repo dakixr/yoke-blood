@@ -1,7 +1,7 @@
 /// Finds `SKILL.md` directories and activates them.
 namespace yoke
 
-pub struct Skill { name: str, description: str, file: str }
+pub struct Skill { name: str, description: str, file: str, body: str = "" }
 
 /// Skills from `dirs`; the first directory that has a name wins. Also returns a warning for
 /// each skill that could not be loaded.
@@ -21,6 +21,9 @@ pub fn find_skills(dirs: Vec<str>) -> (Vec<Skill>, Vec<str>) needs { std.sys.Fs 
                 .Err(e) => warnings.push(e),
             }
         }
+    }
+    for skill in builtins() {
+        if !found.any({ s => s.name == skill.name }) { found.push(skill.clone()) }
     }
     (found, warnings)
 }
@@ -66,6 +69,9 @@ pub fn skill_list(skills: Vec<Skill>) -> Message {
 
 /// The system message that carries one activated skill.
 pub fn skill_message(s: Skill) -> Message needs { std.sys.Fs } {
+    if s.body.len() > 0 {
+        return Message.system("Active skill:\nname: ${s.name}\ndescription: ${s.description}\nsource: ${s.file}\n\n${s.body}")
+    }
     let text = std.sys.Fs.read_text(s.file) ?? "Skill content unavailable for `${s.name}`. The original skill file `${s.file}` could not be read."
     let folder = std.path.parent(s.file) ?? "/"
     let files: Vec<str> = []
@@ -116,3 +122,40 @@ pub fn activate_skills(skills: Vec<Skill>, mut active: Vec<Skill>, args: std.jso
 }
 
 priv fn strings(v: Vec<str>) -> str { json_list(v.map({ s => json_str(s) })) }
+
+priv fn builtins() -> Vec<Skill> {
+    [
+        Skill {
+            name: "create-skill", file: "builtin:create-skill",
+            description: "Scaffold a Yoke skill with `yoke-blood skills init` and write predictable instructions.",
+            body: """
+                # Create Skill
+
+                1. Choose a lowercase kebab-case name and confirm the intended scope if unclear.
+                2. Run `yoke-blood skills init NAME` in the workspace or use `--root DIR` to choose another workspace.
+                   Append `--global` for a personal skill under ~/.yoke-blood/skills.
+                3. Edit the reported SKILL.md. Preserve the name and replace both placeholders.
+                   Write a one-line description with clear triggers, then numbered steps and concrete completion checks.
+                   Keep branch-specific reference material in linked sibling files. Remove instructions that
+                   do not change what an agent would do.
+                4. Check discovery with `yoke-blood skills show NAME` and report the path and scope.
+                """,
+        },
+        Skill {
+            name: "yoke-sessions", file: "builtin:yoke-sessions",
+            description: "Launch a separate Yoke CLI process or inspect its command output and progress.",
+            body: """
+                # Yoke sessions
+
+                Use command_exec with argv to start a separate headless turn. Pass yoke-blood, --root,
+                the workspace directory, --headless and the prompt as separate arguments. Select a model
+                with --model provider:model:effort when requested. Check readiness with yoke-blood providers doctor.
+                Assign concurrent writers separate worktrees or disjoint files.
+                A command_exec session_id identifies a child process. Read it with process_read,
+                passing each returned opaque cursor unchanged beside its session_id in sessions.
+                Keep paging after exit while has_more_output is true. Report retention gaps and the exit status.
+                A new headless invocation needs its own prompt and context.
+                """,
+        },
+    ]
+}

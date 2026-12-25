@@ -1,0 +1,124 @@
+namespace yoke
+
+/// Splits a conversation into `instructions` and input items. Leading system messages become
+/// instructions; later ones stay in place as developer messages, so the cached prefix survives.
+pub fn responses_messages(messages: Vec<Message>, codex: bool) -> (str, Vec<str>) {
+    let instructions: Vec<str> = []
+    let items: Vec<str> = []
+    for m in close_tool_batches(messages) {
+        match m.role {
+            .System => {
+                if m.content.len() == 0 { continue }
+                if codex && items.len() > 0 {
+                    items.push(text_item("developer", [m.content.clone()]))
+                } else {
+                    instructions.push(m.content.clone())
+                }
+            },
+            .Tool => {
+                let output = if m.projected.len() > 0 { m.projected.clone() } else { m.content.clone() }
+                items.push(Obj.new().str("type", "function_call_output").str("call_id", m.call_id).str("output", output).done())
+            },
+            .Assistant if m.calls.len() > 0 => {
+                if m.content.len() > 0 { items.push(text_item("assistant", [m.content.clone()], codex)) }
+                for call in m.calls { items.push(call_item(call.id, call.name, call.arguments)) }
+            },
+            _ if m.parts.len() > 0 => items.push(parts_item(m, codex)),
+            _ => items.push(text_item(m.role.name(), [m.content.clone()], codex)),
+        }
+    }
+    (std.text.join(instructions, "\n\n"), items)
+}
+
+/// A text message. Assistant items name their type: relays use it to tell a compacted history
+/// from a continuation.
+pub fn text_item(role: str, texts: Vec<str>, typed: bool = true) -> str {
+    let kind = if role == "assistant" { "output_text" } else { "input_text" }
+    let parts = texts.map({ t => Obj.new().str("type", kind).str("text", t).done() })
+    let o = Obj.new()
+    if typed && role == "assistant" { o = o.str("type", "message") }
+    o.str("role", role).raw("content", json_list(parts)).done()
+}
+
+pub fn call_item(id: str, name: str, arguments: str) -> str {
+    Obj.new().str("type", "function_call").str("call_id", id).str("name", name).str("arguments", arguments).done()
+}
+
+/// Turns Chat Completions tool definitions into Responses ones. Other tools pass through.
+pub fn responses_tools(tools: str) -> Vec<str> fails { ProviderError } {
+    if tools.trim().len() == 0 { return [] }
+    let list = std.json.Value.parse(tools) catch {
+        std.json.Bad { .. } => fail .Failed { message: "The tool definitions are not valid JSON." },
+    }
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        let .Some(tool) = list.at_view(i) else { continue }
+        let function = tool.get_view("function") ?? std.json.Value.Null
+        if (opt_str(tool, "type") ?? "") != "function" || !function.is_object() {
+            out.push(tool.encode())
+            continue
+        }
+        let parameters = match function.get_view("parameters") { .Some(p) => p.encode(), .None => "{}" }
+        out.push(Obj.new().str("type", "function").str("name", opt_str(function, "name") ?? "")
+            .str("description", opt_str(function, "description") ?? "").raw("parameters", parameters)
+            .raw("strict", "null").done())
+    }
+    out
+}
+
+priv fn input_text(text: str) -> str { Obj.new().str("type", "input_text").str("text", text).done() }
+
+priv fn parts_item(m: Message, codex: bool) -> str {
+    let parts: Vec<str> = []
+    for p in m.parts {
+        match p {
+            .Text(t) => parts.push(input_text(t)),
+            .Image { url, label } => {
+                parts.push(input_text("<image name=$label>"))
+                let item = Obj.new().str("type", "input_image").str("image_url", url)
+                if !codex { item = item.str("detail", "high") }
+                parts.push(item.done())
+                parts.push(input_text("</image>"))
+            },
+        }
+    }
+    Obj.new().str("role", m.role.name()).raw("content", json_list(parts)).done()
+}
+
+priv fn responses_api(p: Provider) -> bool { p.name == "opencode-go" && p.model == "muse-spark-1.3-contributor" }
+
+priv fn responses_body(p: Provider, messages: Vec<Message>, tools: str) -> str fails { ProviderError } {
+    let (instructions, input) = responses_messages(messages, false)
+    let o = Obj.new().str("model", p.upstream_model()).raw("input", json_list(input)).bool("store", false).bool("parallel_tool_calls", false)
+    if instructions.len() > 0 { o = o.str("instructions", instructions) }
+    let definitions = responses_tools(tools)?
+    if definitions.len() > 0 { o = o.raw("tools", json_list(definitions)).str("tool_choice", "auto") }
+    o = o.num("max_output_tokens", p.max_tokens.to_i64())
+    if p.effort is .Some(level) {
+        o = o.raw("reasoning", Obj.new().str("effort", level).str("summary", "auto").str("context", "all_turns").done())
+    }
+    o.done()
+}
+
+priv fn responses_reply(raw: str, emit: Delta -> ()) -> Reply fails { Attempt } {
+    let v = std.json.Value.parse(raw) ?? fail .Fatal { message: "opencode-go returned an invalid response payload." }
+    let output = v.get_view("output") ?? std.json.Value.Null
+    let m = Message { role: .Assistant }
+    for i in 0..output.len() {
+        let .Some(item) = output.at_view(i) else { continue }
+        let kind = opt_str(item, "type") ?? ""
+        if kind == "message" {
+            let parts = item.get_view("content") ?? std.json.Value.Null
+            for k in 0..parts.len() {
+                let .Some(part) = parts.at_view(k) else { continue }
+                if opt_str(part, "type") == .Some("output_text") { m.content.push(opt_str(part, "text") ?? "") }
+            }
+        } else if kind == "function_call" {
+            m.calls.push(ToolCall { id: opt_str(item, "call_id") ?? opt_str(item, "id") ?? "",
+                name: opt_str(item, "name") ?? "", arguments: opt_str(item, "arguments") ?? "{}" })
+        }
+    }
+    if m.content.len() == 0 && m.calls.len() == 0 { fail .Fatal { message: "opencode-go returned no response output." } }
+    if m.content.len() > 0 { emit(.Text(m.content.clone())) }
+    Reply { message: m, usage: parse_usage(v.get_view("usage") ?? std.json.Value.Null) }
+}

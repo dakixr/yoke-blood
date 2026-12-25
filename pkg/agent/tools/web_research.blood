@@ -24,8 +24,8 @@ priv const STOP_WORDS: [str; 24] = [
 /// One fetched source. `json` is what the model reads.
 struct Source { title: str, url: str, snippet: str, ok: bool, summary: str = "", evidence: str = "", json: str = "" }
 
-pub fn web_research(p: Provider, mut cache: WebCache, args: std.json.Value) -> ToolResult
-    needs { WebNeeds, std.tasks.Tasks } fails { BadArgs } {
+pub fn web_research(mut cache: WebCache, args: std.json.Value) -> ToolResult
+    needs { WebNeeds, std.tasks.Tasks, Model } fails { BadArgs } {
     let question = filled_arg(args, "question")?
     if std.tasks.scope_cancelled() { return cancelled_web() }
     let terms = std.text.join(search_terms(question), " ")
@@ -40,7 +40,7 @@ pub fn web_research(p: Provider, mut cache: WebCache, args: std.json.Value) -> T
     }
     let sources = read_sources(mut cache, found.hits)
     if std.tasks.scope_cancelled() { return cancelled_web() }
-    let brief = try synthesize(p, mut cache, research_prompt(question, query, sources))
+    let brief = try synthesize(mut cache, research_prompt(question, query, sources))
     ToolResult.of(match brief {
         .Ok(json) => json.clone(),
         .Err(e) => {
@@ -118,12 +118,12 @@ priv fn research_prompt(question: str, query: str, sources: Vec<Source>) -> str 
 }
 
 /// Runs a separate conversation whose answer is the brief as JSON.
-priv fn synthesize(p: Provider, mut cache: WebCache, prompt: str) -> str needs { WebNeeds, std.tasks.Tasks } fails { WebError } {
+priv fn synthesize(mut cache: WebCache, prompt: str) -> str needs { WebNeeds, std.tasks.Tasks, Model } fails { WebError } {
     let messages: Vec<Message> = [Message.system(RESEARCH_PROMPT.clone()), Message.user("$prompt\n\n$RESEARCH_FORMAT")]
     let tools = json_list([TOOL_WEB_FETCH.clone()])
     let attempt: u64 = 1
     while true {
-        let reply = try { complete(p, messages, tools, { _d => () })? } catch {
+        let reply = try { Model.request(messages, tools, { _d => () })? } catch {
             ProviderError.Failed { message } => fail WebError { message },
             ProviderError.Cancelled => fail WebError { message: "Request cancelled" },
         }

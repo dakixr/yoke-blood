@@ -1,0 +1,41 @@
+namespace yoke
+
+priv fn generate(s: Session, args: std.json.Value, mut context: Vec<Message>) -> ToolResult
+    needs { std.sys.Fs, Model } fails { BadArgs } {
+    let prompt = need_str(args, "prompt")?
+    let path = s.workspace.resolve(need_str(args, "output_path")?)?
+    let paths = str_list(args, "referenced_image_paths")
+    let refs: Vec<str> = []
+    if paths.len() > 5 { fail BadArgs { message: "referenced_image_paths must contain at most 5 paths" } }
+    if present(args, "num_last_images_to_include") {
+        if paths.len() > 0 { fail BadArgs { message: "provide only one of referenced_image_paths or num_last_images_to_include" } }
+        let count = opt_u64(args, "num_last_images_to_include") ?? 0
+        if count == 0 || count > 5 { fail BadArgs { message: "num_last_images_to_include must be between 1 and 5" } }
+        for m in s.messages {
+            for p in m.parts { if p is .Image { url, .. } { refs.push(url.clone()) } }
+        }
+        if refs.len() < count {
+            fail BadArgs { message: "requested the last $count conversation images, but only ${refs.len()} were available" }
+        }
+        refs = refs.slice(refs.len() - count, refs.len())
+    }
+    for raw in paths {
+        let v = std.json.Value.parse(Obj.new().str("path", raw).done()) ?? std.json.Value.Null
+        let (_, m) = attach_image(s.workspace, 1, v)?
+        for p in m.parts { if p is .Image { url, .. } { refs.push(url.clone()) } }
+    }
+    let encoded = try { Model.image(prompt, refs)? } catch {
+        ProviderError.Cancelled => return ToolResult.of("{\"ok\":false,\"cancelled\":true}"),
+        ProviderError.Failed { message } => fail BadArgs { message },
+    }
+    let bytes = std.enc.base64_decode_vec(encoded, .Standard) ?? fail BadArgs { message: "Invalid image data." }
+    let url = image_url(bytes.view_of()) ?? fail BadArgs { message: "Image could not be decoded." }
+    if std.tasks.scope_cancelled() { return ToolResult.of("{\"ok\":false,\"cancelled\":true}") }
+    if make_parent(s.workspace, path) is .Some(error) { fail BadArgs { message: error } }
+    std.sys.Fs.write_atomic(path, bytes.view_of()) ?? fail BadArgs { message: "Could not write $path" }
+    let label = image_label(std.u64.saturating_add(next_image_number(s.messages), next_image_number(context) - 1))
+    let caption = if prompt.len() > 0 { "Generated image for: $prompt" } else { "Generated image" }
+    context.push(Message { role: .User, tool_context: true, parts: [.Text(caption), .Image { url, label: label.clone() }] })
+    ToolResult.of(ok().str("path", path).str("label", label).str("prompt", prompt)
+        .num("reference_image_count", refs.len().to_i64()).num("bytes", bytes.len().to_i64()).done())
+}

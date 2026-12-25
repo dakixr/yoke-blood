@@ -1,0 +1,137 @@
+namespace yoke
+
+/// Transcript offset is the first message after this checkpoint.
+pub struct Handoff {
+    offset: u64
+    reason: str
+    instruction: Message
+    retained: Vec<Message>
+    summary: Message
+    input_tokens: u64
+}
+
+pub fn Session.context(s: Session) -> Vec<Message> {
+    let history: Vec<Message> = []
+    let offset: u64 = 0
+    if s.checkpoints.len() > 0 {
+        let checkpoint = s.checkpoints[s.checkpoints.len() - 1]
+        offset = std.num.min(checkpoint.offset, s.messages.len())
+        for i in 0..offset {
+            let m = s.messages[i]
+            if m.role == .System && m.content.starts_with("Active skill:\n") { history.push(m.clone()) }
+        }
+        history.append_move(checkpoint.retained.clone())
+        history.push(checkpoint.summary.clone())
+    }
+    history.append_move(s.messages.slice(offset, s.messages.len()))
+    let request = s.preamble.clone()
+    request.append_move(project_interruptions(history))
+    close_tool_batches(request)
+}
+
+priv fn projected(s: Session, messages: Vec<Message>) -> Vec<Message> {
+    if s.provider.images { messages.clone() } else { omit_images(messages) }
+}
+
+priv fn target_text(n: u64) -> str {
+    let digits = "$n"
+    let out: str = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// The handoff is a continuation with the same tools. Publish only a successful checkpoint.
+pub fn compact(mut s: Session, reason: str = "manual") needs { Model } fails { ProviderError } {
+    let request = s.context()
+    let retained = retain(request, s.provider)
+    let instruction = Message.user(HANDOFF_PROMPT.replace("12,000", target_text(budget(s.provider.context_window).target)))
+    let input_tokens = estimate(request, s.provider.model)
+    request.push(instruction.clone())
+    let summary = Model.request(projected(s, request), s.tools, { _ => () })?
+    if summary.message.content.trim().len() == 0 { fail .Failed { message: "Compaction provider returned an empty summary." } }
+    s.checkpoints.push(Handoff {
+        offset: s.messages.len(), reason: reason.clone(), instruction, retained, summary: summary.message, input_tokens,
+    })
+    s.last_usage = Usage {}
+}
+
+/// Call under the current provider layer before binding the replacement.
+pub fn prepare_switch(mut s: Session, target: Provider) needs { Model } fails { ProviderError } {
+    let limit = budget(target.context_window).input
+    if estimate(s.context(), target.model) <= limit { return }
+    let previous = s.last_usage
+    let count = s.checkpoints.len()
+    compact(mut s, "forced")?
+    if estimate(s.context(), target.model) > limit {
+        s.checkpoints.truncate(count)
+        s.last_usage = previous
+        fail .Failed { message: "Compacted context exceeds the target model's input budget of $limit tokens." }
+    }
+}
+
+priv fn threshold(mut s: Session) needs { Model } fails { ProviderError } {
+    let n = estimate(s.context(), s.provider.model)
+    let reported = s.last_usage.input
+    if reported >= n && reported <= std.num.max(8_000, n * 20) { n = reported }
+    if n >= budget(s.provider.context_window).input * 95 / 100 {
+        compact(mut s, "threshold") catch { _ => fail .Cancelled }
+    }
+}
+
+priv fn overflow(message: str) -> bool {
+    let text = std.text.lower(message)
+    if text.starts_with("http 413 ") { return true }
+    if text.starts_with("http ") && !text.starts_with("http 400 ") { return false }
+    for phrase in ["too many image", "more than 50img", "more than 50 img", "context_length_exceeded",
+        "exceeds the context window", "context too long", "maximum context length", "prompt token count",
+        "exceeds the limit", "token limit", "request too large", "too large"] {
+        if text.contains(phrase) { return true }
+    }
+    false
+}
+
+priv fn next_reply(mut s: Session, on_event: Event -> ()) -> Reply needs { Model } fails { ProviderError } {
+    threshold(mut s)?
+    if s.provider.name == "opencode-go" {
+        let i = s.messages.len()
+        while i > 0 {
+            i -= 1
+            let m = s.messages[i]
+            if m.role != .User || m.tool_context { continue }
+            let count: u64 = 0
+            for part in m.parts { if part is .Image { .. } { count += 1 } }
+            if count > 50 { fail .Failed { message: "Newest user message exceeds provider image limit: $count images > 50." } }
+            break
+        }
+    }
+    match move (try ask(projected(s, s.context()), s.tools, on_event)) {
+        .Ok(reply) => return reply,
+        .Err(.Cancelled) => fail .Cancelled,
+        .Err(.Failed { message }) => {
+            if !overflow(message) { fail .Failed { message } }
+            compact(mut s, "overflow_retry") catch {
+                ProviderError.Cancelled => fail .Cancelled,
+                _ => fail .Failed { message: message.clone() },
+            }
+            let i = s.messages.len()
+            while i > 0 {
+                i -= 1
+                let m = s.messages[i]
+                if m.role != .User || m.tool_context { continue }
+                let n = estimate(s.preamble, s.provider.model) + message_tokens(m, s.provider.model)
+                let limit = budget(s.provider.context_window).input
+                if n > limit { fail .Failed { message: "Newest user message exceeds remaining provider context budget: $n input tokens > $limit." } }
+                break
+            }
+            ask(projected(s, s.context()), s.tools, on_event) catch {
+                ProviderError.Cancelled => fail .Cancelled,
+                _ => fail .Failed { message: message.clone() },
+            }
+        },
+    }
+}
+
+priv const HANDOFF_PROMPT: str = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\nInclude:\n- Current progress and key decisions made\n- Important context, constraints, or user preferences\n- What remains to be done (clear next steps)\n- Any critical data, examples, or references needed to continue\n\nRules:\n- Be concise but concrete\n- Preserve important constraints exactly\n- Preserve file names, commands, APIs, config values, and decisions when relevant\n- Do not restate obvious boilerplate\n- Do not include raw logs unless essential\n- Do not call tools\n- Return only the handoff summary as response text\n- Keep the handoff below 12,000 estimated tokens\n- Assume the next model will not see prior assistant replies or tool output\n- Optimize for seamless continuation by another agent"

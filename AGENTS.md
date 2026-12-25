@@ -56,7 +56,8 @@ someone else is building.
 model and compares every request they send. Run it after any change to
 messages, tools or providers. Add a scenario when you port a tool. Scenarios
 cannot reach the internet: `pages.py` holds the web pages they see, and host
-names lead to the local test server. This needs Linux and a C compiler.
+names lead to the local test server. This needs Linux and a C compiler. Use a
+Yoke with markitdown 0.1.9 or newer; older versions convert some HTML differently.
 
 `python tests/parity/providers/run.py build/probe` does the same for the Codex
 and Z.ai providers. It needs a Python environment with Yoke installed.

@@ -68,6 +68,7 @@ pub fn complete(c: Config, messages: Vec<yoke.Message>, tools: str, on_delta: |y
                 if last { fail .Failed { message: "ZAI request timed out after ${number + 1} attempts." } }
             },
             .Err(.Status { status, detail, wait_ms }) => {
+                if status == 413 { fail .Failed { message: "HTTP 413 from zai: $detail" } }
                 let simpler = if !simplified && is_illegal_messages(detail) { simplify(history) } else { history.clone() }
                 if simpler != history {
                     simplified = true

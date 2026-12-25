@@ -1,0 +1,86 @@
+namespace app
+
+priv struct Endpoint {
+    name: str
+    url: str
+    key: str
+    models: Vec<upstream.Model>
+    default_model: str
+}
+
+priv fn go_model(id: str, efforts: str) -> upstream.Model {
+    upstream.Model { id: id.clone(), name: id.clone(), context_window: 400_000, images: true,
+        efforts: efforts.split(" "), default_effort: "high" }
+}
+
+priv fn catalog(config: yoke.Config) -> Vec<Endpoint> needs { std.sys.Env } fails { yoke.ProviderError } {
+    let endpoints: Vec<Endpoint> = [
+        Endpoint { name: "codex", url: "", key: "YOKE_CODEX_API_KEY", models: codex.models(), default_model: codex.DEFAULT_MODEL },
+        Endpoint { name: "zai", url: std.sys.Env.var("YOKE_ZAI_BASE_URL") ?? "https://api.z.ai/api/coding/paas/v4",
+            key: "ZAI_API_KEY", models: zai.models(), default_model: zai.DEFAULT_MODEL },
+        Endpoint { name: "opencode-go", url: std.sys.Env.var("YOKE_OPENCODE_GO_BASE_URL") ?? "https://opencode.ai/zen/go/v1",
+            key: "OPENCODE_API_KEY", default_model: "deepseek-v4.1-flash",
+            models: [go_model("deepseek-v4.1-flash", "low high max"), go_model("muse-spark-1.3-contributor", "minimal low medium high xhigh")] },
+    ]
+    let providers = std.json.Value.parse(config.providers) ?? std.json.Value.Null
+    let .Object { keys, values } = providers else { fail .Failed { message: "providers must be an object." } }
+    for i in 0..keys.len() {
+        let v = values[i]
+        let name = std.text.lower(keys[i].trim())
+        let url = yoke.opt_str(v, "base_url") ?? ""
+        let id = yoke.opt_str(v, "model") ?? ""
+        let key = yoke.opt_str(v, "api_key_env") ?? ""
+        let efforts = yoke.str_list(v, "efforts")
+        let window = yoke.opt_u64(v, "context_window") ?? 400_000
+        if name.len() == 0 || name.contains(":") || id.len() == 0 || id.contains(":") || window < 2 || window > 1_000_000_000 ||
+            !(url.starts_with("https://") || url.starts_with("http://")) || endpoints.any({ e => e.name == name }) {
+            fail .Failed { message: "Invalid provider '$name'. Check base_url, model and context_window." }
+        }
+        let m = upstream.Model { id: id.clone(), name: id.clone(), efforts: efforts.clone(), context_window: window,
+            default_effort: efforts.get_cloned(0) ?? "", images: yoke.flag(v, "images") }
+        endpoints.push(Endpoint { name, url, key, models: [m], default_model: id })
+    }
+    endpoints
+}
+
+priv fn ready(e: Endpoint, data: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if e.key.len() == 0 || (std.sys.Env.var(e.key) ?? "").trim().len() > 0 { return true }
+    if e.name != "codex" { return false }
+    let c = codex.Config.new(data, codex.DEFAULT_MODEL, .None) ?? return false
+    codex.ready(c)
+}
+
+priv fn select_model(endpoints: Vec<Endpoint>, selector: str, session_id: str) -> yoke.Provider
+    needs { std.sys.Env } fails { yoke.ProviderError } {
+    let parts = selector.split(":")
+    if parts.len() == 0 || parts.len() > 3 { fail .Failed { message: "Expected provider[:model[:effort]]." } }
+    let name = std.text.lower(parts[0].trim())
+    if parts.len() == 1 {
+        for e in endpoints {
+            if e.models.any({ m => m.id == name }) {
+                parts.push(name.clone())
+                name = e.name.clone()
+                break
+            }
+        }
+    }
+    let .Some(e) = endpoints.find({ x => x.name == name }) else { fail .Failed { message: "Unknown provider '$name'." } }
+    let id = (parts.get_cloned(1) ?? "").trim()
+    let level = std.text.lower((parts.get_cloned(2) ?? "").trim())
+    if id.len() == 0 && parts.len() == 3 { fail .Failed { message: "Provider reference cannot include thinking without model." } }
+    if id.len() == 0 { id = e.default_model.clone() }
+    let m = if name == "codex" { codex.find_model(id)? } else { upstream.find_model(e.models, name, id)? }
+    if parts.len() == 3 && (level.len() == 0 || !m.efforts.contains(level)) {
+        fail .Failed { message: "Unsupported effort '$level' for $name:$id. Available: ${std.text.join(m.efforts, ", ")}." }
+    }
+    if level.len() == 0 { level = m.default_effort.clone() }
+    let key = if e.key.len() == 0 { "" } else { (std.sys.Env.var(e.key) ?? "").trim() }
+    let url = e.url.clone()
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    yoke.Provider {
+        model_prefix: if name == "opencode-go" { std.sys.Env.var("YOKE_OPENCODE_GO_MODEL_PREFIX") ?? "" } else { "" },
+        name, base_url: url, api_key: key, model: id, effort: if level.len() == 0 { .None } else { .Some(level) },
+        max_tokens: std.num.min(65_536, yoke.budget(m.context_window).input), session_id: session_id.clone(),
+        max_retries: 5, context_window: m.context_window, images: m.images,
+    }
+}

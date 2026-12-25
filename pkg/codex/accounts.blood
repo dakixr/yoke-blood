@@ -221,3 +221,10 @@ priv fn replace_credentials(c: Config, rejected: str) -> Chosen
     if rejected.len() > 0 && rejected != SINGLE { std.sys.Fs.remove(account_path(c, rejected)) ?? () }
     fresh_credentials(c)?
 }
+
+/// Check local credentials without refreshing or contacting the provider.
+pub fn ready(c: Config) -> bool needs { std.sys.Fs } {
+    if c.api_key.is_some() || (read_single(c) ?? .None).is_some() { return true }
+    for a in read_accounts(c) { if (try a.credentials()).is_ok() { return true } }
+    false
+}

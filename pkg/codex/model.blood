@@ -1,0 +1,18 @@
+namespace codex
+
+pub layer Model(move state: std.sync.Mutex<Client>): yoke.Model
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    defer close_state(move state)
+    fn image(prompt: str, references: Vec<str>) -> str fails { yoke.ProviderError } {
+        match move state.with({ c => try generate_image(mut c, prompt, references) }) { .Ok(r) => r, .Err(e) => fail e }
+    }
+    fn start_turn() { state.with { c => c.start_turn() } }
+    fn keep_alive() { state.with { c => c.keep_alive() } }
+    fn request(messages: Vec<yoke.Message>, tools: str, emit: yoke.Delta -> ()) -> yoke.Reply fails { yoke.ProviderError } {
+        match move state.with({ c => try complete(mut c, messages, tools, emit) }) { .Ok(r) => r, .Err(e) => fail e }
+    }
+}
+
+priv fn close_state(move state: std.sync.Mutex<Client>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    Client.close(std.sync.Mutex.into_inner(move state))
+}

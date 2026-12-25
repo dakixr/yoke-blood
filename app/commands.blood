@@ -1,0 +1,127 @@
+namespace app
+
+priv fn manage(args: Vec<str>, endpoints: Vec<Endpoint>, config: yoke.Config, skills: Vec<yoke.Skill>, data: str, root: str) -> u8
+    needs { yoke.TurnNeeds, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let group = args.get_cloned(0) ?? ""
+    let action = args.get_cloned(1) ?? ""
+    let name: str = ""
+    for i in 2..args.len() { if !args[i].starts_with("--") { name = args[i].clone() } }
+    let local = std.path.normalize("$root/.yoke")
+    let global_only = local == std.path.normalize("${std.path.parent(data) ?? "/"}/.yoke")
+    let repo = args.contains("--repo") || args.contains("--local") || (group == "tools" && !args.contains("--global"))
+    let dir = if repo && !global_only { local.clone() } else { data.clone() }
+    let file = "$dir/config.json"
+    if group == "providers" && (action == "list" || action == "doctor") {
+        let out: str = ""
+        for e in endpoints {
+            let status = if ready(e, data) { "ready" } else if e.name == "codex" { "run yoke-blood login codex" } else { "set ${e.key}" }
+            out.push("${e.name}  $status")
+            if action == "doctor" { out.push("  ${e.models.len()} models, default ${e.default_model}") }
+            out.push("\n")
+        }
+        return say(out)
+    }
+    if group == "models" && action == "list" {
+        let out: str = ""
+        for e in endpoints {
+            if name.len() > 0 && name != e.name { continue }
+            for m in e.models {
+                out.push("${e.name}:${m.id}  ${m.context_window}  ${std.text.join(m.efforts, " ")}  default ${m.default_effort}\n")
+            }
+        }
+        if out.len() == 0 { return complain("Unknown provider '$name'.") }
+        return say(out)
+    }
+    if group == "models" && action == "set" {
+        let p = try { select_model(endpoints, name, "")? } catch {
+            yoke.ProviderError.Failed { message } => return complain(message), yoke.ProviderError.Cancelled => return 130,
+        }
+        let v = read_config(file) ?? return complain("Could not read $file")
+        let updated = replace_key(v, "default_model", .Some(.Str { value: "${p.name}:${p.model}" }))
+        let effort: Option<std.json.Value> = match p.effort { .Some(x) => .Some(.Str { value: x.clone() }), .None => .None }
+        return save_config(dir, replace_key(updated, "default_reasoning_effort", effort))
+    }
+    if group == "login" && action == "codex" {
+        try {
+            let c = codex.Config.new(data, codex.DEFAULT_MODEL, .None)?
+            let path = codex.login(c, "127.0.0.1", args.contains("--paste"), { line => std.sys.Stdio.eprintln(line) }, { =>
+                let b = std.bytes.Bytes.new()
+                let _ = std.sys.Stdio.read_in(mut b) ?? 0
+                b.to_str() ?? ""
+            })?
+            return say("Saved Codex credentials in $path\n")
+        } catch { yoke.ProviderError.Failed { message } => return complain(message), yoke.ProviderError.Cancelled => return 130 }
+    }
+    if group == "tools" {
+        if action == "list" {
+            let out: str = ""
+            for (capability, tool, allowed) in yoke.tool_policies(config) {
+                let value = if allowed { "allow" } else { "deny" }
+                out.push("$tool  $capability  $value\n")
+            }
+            out.push("skill  built-in  allow\n")
+            return say(out)
+        }
+        if (action == "activate" || action == "deactivate") && name.len() > 0 {
+            let v = read_config(file) ?? return complain("Could not read $file")
+            let field = if args.contains("--tool") { "tools" } else { "capabilities" }
+            let rows = yoke.tool_policies(config)
+            if field == "capabilities" && !rows.any({ row => row.0 == name }) {
+                return complain("Unknown capability '$name'. Use --tool for an exact tool name.")
+            }
+            let entries = v.get_view(field) ?? std.json.Value.Null
+            let value = if action == "activate" { "allow" } else { "deny" }
+            let updated = replace_key(entries, name, .Some(.Str { value }))
+            return save_config(dir, replace_key(v, field, .Some(updated)))
+        }
+    }
+    if group == "skills" {
+        if action == "list" { return say(std.text.join(skills.map({ s => "${s.name}  ${s.description}\n" }), "")) }
+        if action == "show" {
+            for s in skills { if s.name == name { return say("${yoke.skill_message(s).content}\n") } }
+            return complain("Unknown skill '$name'.")
+        }
+        if action == "init" {
+            let base = if args.contains("--global") || global_only { data.clone() } else { local.clone() }
+            return init_skill(base, name)
+        }
+    }
+    complain("Expected login codex, models list|set, providers list|doctor, tools list|activate|deactivate or skills list|show|init.")
+}
+
+priv fn init_skill(base: str, name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if name.len() == 0 || name.starts_with("-") || name.ends_with("-") || name.contains("--") { return complain("Expected a lowercase kebab-case name.") }
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return complain("Expected a lowercase kebab-case name.") }
+    }
+    let folder = "$base/skills/$name"
+    let path = "$folder/SKILL.md"
+    std.sys.Fs.make_dir_all(folder) ?? return complain("Could not create $folder")
+    let fd = std.sys.Fs.open(path, .CreateNew) ?? return complain("Could not create $path. Check whether it already exists.")
+    let result = try std.sys.Fs.write_all(fd, "---\nname: $name\ndescription: Describe when to use this skill.\n---\n\n# $name\n\nWrite the steps here.\n")
+    std.sys.Fs.close(move fd) ?? return complain("Could not close $path")
+    if result.is_err() { return complain("Could not write $path") }
+    say("$path\n")
+}
+
+priv fn read_config(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? return .None) { return .Some(std.json.object().finish()) }
+    (try std.json.Value.parse(std.sys.Fs.read_text(path) ?? return .None)).ok()
+}
+
+priv fn replace_key(v: std.json.Value, key: str, value: Option<std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != key { out.push(keys[i], values[i]) } }
+    }
+    if value is .Some(x) { out.push(key, x) }
+    out.finish()
+}
+
+priv fn save_config(dir: str, v: std.json.Value) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = "$dir/config.json"
+    std.sys.Fs.make_dir_all(dir) ?? return complain("Could not create $dir")
+    let text = std.json.format_pretty(v.encode()) ?? v.encode()
+    std.sys.Fs.write_atomic(path, "$text\n") ?? return complain("Could not write $path")
+    say("Updated $path\n")
+}

@@ -78,7 +78,7 @@ priv fn remember(mut c: Chain, r: Request, done: Finished, account_id: Option<st
         match read_item(v, "0") {
             .Message { role, texts, .. } => c.visible.push(visible_message(role, texts)),
             .Call { call_id, name, arguments, .. } =>
-                c.visible.push(call_item(call_id, name, if arguments.len() > 0 { arguments } else { "{}" })),
+                c.visible.push(yoke.call_item(call_id, name, if arguments.len() > 0 { arguments } else { "{}" })),
             .Other => {},
         }
     }
@@ -91,7 +91,7 @@ priv fn remember(mut c: Chain, r: Request, done: Finished, account_id: Option<st
 
 /// Output parts are always `output_text`, whatever the role.
 priv fn visible_message(role: str, texts: Vec<str>) -> str {
-    if role == "assistant" { return text_item(role, texts) }
+    if role == "assistant" { return yoke.text_item(role, texts) }
     let parts = texts.map({ t => yoke.Obj.new().str("type", "output_text").str("text", t).done() })
     yoke.Obj.new().str("role", role).raw("content", yoke.json_list(parts)).done()
 }
@@ -106,6 +106,6 @@ priv fn items_of(done: Finished) -> Vec<str> {
         if done.phase is .Some(p) { o = o.str("phase", p) }
         out.push(o.done())
     }
-    for call in m.calls { out.push(call_item(call.id, call.name, call.arguments)) }
+    for call in m.calls { out.push(yoke.call_item(call.id, call.name, call.arguments)) }
     out
 }

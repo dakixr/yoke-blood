@@ -1,0 +1,10 @@
+namespace zai
+
+pub layer Model(move config: Config): yoke.Model
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn start_turn() {}
+    fn keep_alive() {}
+    fn request(messages: Vec<yoke.Message>, tools: str, emit: yoke.Delta -> ()) -> yoke.Reply fails { yoke.ProviderError } {
+        complete(config, messages, tools, emit)?
+    }
+}

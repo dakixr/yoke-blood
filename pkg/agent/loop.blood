@@ -2,6 +2,7 @@
 namespace yoke
 
 pub enum Event {
+    Restart,
     Text(str),
     Reasoning(str),
     ToolStart { call: ToolCall },
@@ -11,6 +12,8 @@ pub enum Event {
 
 pub struct Session {
     provider: Provider
+    last_usage: Usage = Usage {}
+    checkpoints: Vec<Handoff> = []
     workspace: Workspace
     /// JSON array of tool definitions.
     tools: str
@@ -32,40 +35,69 @@ pub bundle TurnNeeds = {
 pub fn run_turn(mut s: Session, prompt: str, on_event: |Event| -> ()) -> str
     needs { TurnNeeds }
     fails { ProviderError } {
-    s.messages.push(Message.user(prompt.clone()))
-    let allowed = tool_names(s.tools)
-    while true {
-        if completion_notice(mut s.processes) is .Some(notice) { s.messages.push(notice) }
-        let request = s.preamble.clone()
-        request.append_move(project_interruptions(s.messages))
-        let reply = try {
-            complete(s.provider, request, s.tools, { d =>
-                match d { .Text(t) => on_event(.Text(t.clone())), .Reasoning(t) => on_event(.Reasoning(t.clone())) }
-            })?
-        } catch {
-            ProviderError.Cancelled => {
-                s.messages.push(Message.system(INTERRUPTED.clone()))
-                fail .Cancelled
-            },
-            e => fail e.clone(),
-        }
-        on_event(.Used { usage: reply.usage })
-        let calls = reply.message.calls.clone()
-        let text = reply.message.content.clone()
-        s.messages.push(reply.message)
-        if calls.len() == 0 { return text }
-        run_calls(mut s, calls, allowed, on_event)
-        if std.tasks.scope_cancelled() {
+    provide { Chat(session_config(s)) } { run_bound(mut s, prompt, on_event)? }
+}
+
+priv fn session_config(s: Session) -> Provider { s.provider.clone() }
+
+pub fn run_bound(mut s: Session, prompt: str, on_event: Event -> ()) -> str
+    needs { TurnNeeds, Model } fails { ProviderError } {
+    provide { Local } { run_interactive(mut s, prompt, on_event)? }
+}
+
+pub fn run_interactive(mut s: Session, prompt: str, on_event: Event -> ()) -> str
+    needs { TurnNeeds, Model, Extensions } fails { ProviderError } {
+    run_message(mut s, Message.user(prompt.clone()), on_event)?
+}
+
+/// Run a structured user message, including any attached images.
+pub fn run_message(mut s: Session, input: Message, on_event: Event -> ()) -> str
+    needs { TurnNeeds, Model, Extensions } fails { ProviderError } {
+    try { turn(mut s, input, on_event)? } catch {
+        ProviderError.Cancelled => {
             s.messages.push(Message.system(INTERRUPTED.clone()))
             fail .Cancelled
+        },
+        e => fail e.clone(),
+    }
+}
+
+priv fn turn(mut s: Session, input: Message, on_event: Event -> ()) -> str
+    needs { TurnNeeds, Model, Extensions } fails { ProviderError } {
+    Model.start_turn()
+    s.messages.push(input.clone())
+    let allowed = tool_names(s.tools)
+    while true {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        for m in Extensions.drain() {
+            if m.role == .User { Model.start_turn() }
+            s.messages.push(m.clone())
         }
+        if completion_notice(mut s.processes) is .Some(notice) {
+            let m = notice.clone()
+            m.tool_context = true
+            s.messages.push(m)
+        }
+        let reply = next_reply(mut s, on_event)?
+        s.last_usage = reply.usage
+        on_event(.Used { usage: reply.usage })
+        let calls = reply.message.calls.clone()
+        let text = if reply.message.phase == .Some("commentary") { "" } else { reply.message.content.clone() }
+        s.messages.push(reply.message)
+        if calls.len() == 0 {
+            if std.tasks.scope_cancelled() { fail .Cancelled }
+            return text
+        }
+        execute_batch(mut s, calls, allowed, on_event)
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        threshold(mut s)?
     }
     ""
 }
 
 /// Runs one batch of calls and adds their results in call order. Neighbouring calls that only
 /// read run together; everything else runs alone.
-priv fn run_calls(mut s: Session, calls: Vec<ToolCall>, allowed: Vec<str>, on_event: |Event| -> ()) needs { TurnNeeds } {
+priv fn run_calls(mut s: Session, calls: Vec<ToolCall>, allowed: Vec<str>, on_event: |Event| -> ()) needs { TurnNeeds, Model, Extensions } {
     // Skill text and images follow the whole batch: providers reject anything between its results.
     let context: Vec<Message> = []
     let next: u64 = 0
@@ -75,32 +107,13 @@ priv fn run_calls(mut s: Session, calls: Vec<ToolCall>, allowed: Vec<str>, on_ev
         while together && end < calls.len() && allowed.contains(calls[end].name) && runs_in_parallel(calls[end].name) { end += 1 }
         let batch = calls.slice(next, end)
         next = end
-        for call in batch { on_event(.ToolStart { call: call.clone() }) }
-        let results: Vec<ToolResult> = []
-        if std.tasks.scope_cancelled() {
-            for _call in batch {
-                results.push(ToolResult.of(Obj.new().bool("ok", false).bool("cancelled", true)
-                    .str("error", "Tool call cancelled because the turn was stopped").done()))
-            }
-        } else if batch.len() > 1 {
-            let w = s.workspace.clone()
-            results = std.tasks.par_map(batch, { call => run_tool(w, call) })
-        } else if !allowed.contains(batch[0].name) {
-            results.push(ToolResult.of(failure("'Unknown tool: ${batch[0].name}'").done()))
-        } else {
-            results.push(run_with_state(mut s, batch[0], mut context))
-        }
-        for i in 0..batch.len() {
-            let result = results[i].clone()
-            s.messages.push(Message { role: .Tool, content: result.json.clone(), projected: result.shown.clone(), call_id: batch[i].id.clone() })
-            on_event(.ToolEnd { call: batch[i].clone(), result })
-        }
+        run_group(mut s, batch, allowed, mut context, on_event)
     }
     s.messages.append_move(context)
 }
 
 /// Runs one tool that may change the session. `context` collects messages for after the batch.
-priv fn run_with_state(mut s: Session, call: ToolCall, mut context: Vec<Message>) -> ToolResult needs { TurnNeeds } {
+priv fn run_with_state(mut s: Session, call: ToolCall, mut context: Vec<Message>) -> ToolResult needs { TurnNeeds, Model, Extensions } {
     let args = match parse_arguments(call) { .Ok(a) => a, .Err(r) => return r }
     try {
         match call.name[0..call.name.len()] {
@@ -109,9 +122,11 @@ priv fn run_with_state(mut s: Session, call: ToolCall, mut context: Vec<Message>
                 context.append_move(extra)
                 ToolResult.of(json)
             },
+            "image_generation" => generate(s, args, mut context)?,
             "attach_image" => {
-                let number = next_image_number(s.messages) + next_image_number(context) - 1
+                let number = std.u64.saturating_add(next_image_number(s.messages), next_image_number(context) - 1)
                 let (result, message) = attach_image(s.workspace, number, args)?
+                message.tool_context = true
                 context.push(message)
                 result
             },
@@ -122,8 +137,59 @@ priv fn run_with_state(mut s: Session, call: ToolCall, mut context: Vec<Message>
             "process_cancel" => process_cancel(mut s.processes, args)?,
             "web_fetch" => web_fetch(mut s.web, args)?,
             "web_search" => web_search(args)?,
-            "web_research" => web_research(s.provider, mut s.web, args)?,
-            _ => run_tool(s.workspace, call),
+            "web_research" => web_research(mut s.web, args)?,
+            _ => if one_of(TOOL_NAMES, call.name) { run_tool(s.workspace, call) } else { Extensions.invoke(call) },
         }
     } catch { BadArgs { message } => ToolResult.of(failure(message).done()) }
+}
+
+priv fn ask(request: Vec<Message>, tools: str, on_event: Event -> ()) -> Reply needs { Model } fails { ProviderError } {
+    Model.request(request, tools, { d =>
+        match d { .Restart => on_event(.Restart), .Text(t) => on_event(.Text(t.clone())), .Reasoning(t) => on_event(.Reasoning(t.clone())) }
+    })?
+}
+
+priv fn execute_batch(mut s: Session, calls: Vec<ToolCall>, allowed: Vec<str>, on_event: Event -> ()) needs { TurnNeeds, Model, Extensions } {
+    scope {
+        let token = std.tasks.scope_token()
+        let ping = fork {
+            while !std.tasks.scope_cancelled() {
+                std.tasks.sleep(std.time.millis(400)) catch { std.tasks.Cancelled {} => break }
+                Model.keep_alive()
+            }
+        }
+        run_calls(mut s, calls, allowed, on_event)
+        token.cancel()
+        std.tasks.Task.join_ok(move ping)
+    }
+}
+
+priv fn run_group(mut s: Session, batch: Vec<ToolCall>, allowed: Vec<str>, mut context: Vec<Message>, on_event: Event -> ())
+    needs { TurnNeeds, Model, Extensions } {
+    for call in batch { on_event(.ToolStart { call: call.clone() }) }
+    let results = invoke_group(mut s, batch, allowed, mut context)
+    for i in 0..batch.len() {
+        let result = results[i].clone()
+        s.messages.push(Message { role: .Tool, content: result.json.clone(), projected: result.shown.clone(), call_id: batch[i].id.clone() })
+        on_event(.ToolEnd { call: batch[i].clone(), result })
+    }
+}
+
+priv fn invoke_group(mut s: Session, batch: Vec<ToolCall>, allowed: Vec<str>, mut context: Vec<Message>) -> Vec<ToolResult>
+    needs { TurnNeeds, Model, Extensions } {
+    let results: Vec<ToolResult> = []
+    if std.tasks.scope_cancelled() {
+        for _call in batch {
+            results.push(ToolResult.of(Obj.new().bool("ok", false).bool("cancelled", true)
+                .str("error", "Tool call cancelled because the turn was stopped").done()))
+        }
+    } else if batch.len() > 1 {
+        let w = s.workspace.clone()
+        results = std.tasks.par_map(batch, { call => run_tool(w, call) })
+    } else if !allowed.contains(batch[0].name) {
+        results.push(ToolResult.of(failure("'Unknown tool: ${batch[0].name}'").done()))
+    } else {
+        results.push(run_with_state(mut s, batch[0], mut context))
+    }
+    results
 }

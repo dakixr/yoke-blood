@@ -12,7 +12,7 @@ priv struct Request { fields: Vec<Field>, input: Vec<str> }
 
 priv fn build_request(c: Config, key: str, turn_state: Option<str>, messages: Vec<yoke.Message>, tools: str, wire: Wire) -> Request
     fails { yoke.ProviderError } {
-    let (instructions, input) = convert_messages(messages)
+    let (instructions, input) = yoke.responses_messages(messages, true)
     let lite = is_lite(c.model)
     let socket = wire is .WebSocket
     let reasoning = yoke.Obj.new().str("effort", c.effort).str("summary", "auto")
@@ -29,7 +29,7 @@ priv fn build_request(c: Config, key: str, turn_state: Option<str>, messages: Ve
     put(mut fields, "parallel_tool_calls", if lite { "false" } else { "true" })
     put(mut fields, "reasoning", reasoning.done())
     if instructions.len() > 0 { put(mut fields, "instructions", yoke.json_str(instructions)) }
-    let converted = convert_tools(tools)?
+    let converted = yoke.responses_tools(tools)?
     if converted.len() > 0 { put(mut fields, "tools", yoke.json_list(converted)) }
     if turn_state.is_some() || (lite && socket) {
         let metadata = yoke.Obj.new()
@@ -66,71 +66,6 @@ priv fn collect_changed(a: Request, b: Request, mut out: Vec<str>) {
         if f.name == "input" || f.name == "client_metadata" || out.contains(f.name) { continue }
         if !b.fields.any({ g => g.name == f.name && g.json == f.json }) { out.push(f.name.clone()) }
     }
-}
-
-/// Splits a conversation into `instructions` and input items. Leading system messages become
-/// instructions; later ones stay in place as developer messages, so the cached prefix survives.
-priv fn convert_messages(messages: Vec<yoke.Message>) -> (str, Vec<str>) {
-    let instructions: Vec<str> = []
-    let items: Vec<str> = []
-    for m in yoke.close_tool_batches(messages) {
-        match m.role {
-            .System => {
-                if m.content.len() == 0 { continue }
-                if items.len() > 0 {
-                    items.push(text_item("developer", [m.content.clone()]))
-                } else {
-                    instructions.push(m.content.clone())
-                }
-            },
-            .Tool => {
-                let output = if m.projected.len() > 0 { m.projected.clone() } else { m.content.clone() }
-                items.push(yoke.Obj.new().str("type", "function_call_output").str("call_id", m.call_id).str("output", output).done())
-            },
-            .Assistant if m.calls.len() > 0 => {
-                if m.content.len() > 0 { items.push(text_item("assistant", [m.content.clone()])) }
-                for call in m.calls { items.push(call_item(call.id, call.name, call.arguments)) }
-            },
-            _ => items.push(text_item(m.role.name(), [m.content.clone()])),
-        }
-    }
-    (std.text.join(instructions, "\n\n"), items)
-}
-
-/// A text message. Assistant items name their type: relays use it to tell a compacted history
-/// from a continuation.
-priv fn text_item(role: str, texts: Vec<str>) -> str {
-    let kind = if role == "assistant" { "output_text" } else { "input_text" }
-    let parts = texts.map({ t => yoke.Obj.new().str("type", kind).str("text", t).done() })
-    let o = yoke.Obj.new()
-    if role == "assistant" { o = o.str("type", "message") }
-    o.str("role", role).raw("content", yoke.json_list(parts)).done()
-}
-
-priv fn call_item(id: str, name: str, arguments: str) -> str {
-    yoke.Obj.new().str("type", "function_call").str("call_id", id).str("name", name).str("arguments", arguments).done()
-}
-
-/// Turns Chat Completions tool definitions into Responses ones. Other tools pass through.
-priv fn convert_tools(tools: str) -> Vec<str> fails { yoke.ProviderError } {
-    if tools.trim().len() == 0 { return [] }
-    let list = std.json.Value.parse(tools) catch {
-        std.json.Bad { .. } => fail .Failed { message: "The tool definitions are not valid JSON." },
-    }
-    let out: Vec<str> = []
-    for i in 0..list.len() {
-        let .Some(tool) = list.at_view(i) else { continue }
-        let function = tool.get_view("function") ?? std.json.Value.Null
-        if (yoke.opt_str(tool, "type") ?? "") != "function" || !function.is_object() {
-            out.push(tool.encode())
-            continue
-        }
-        let parameters = match function.get_view("parameters") { .Some(p) => p.encode(), .None => "{}" }
-        out.push(yoke.Obj.new().str("type", "function").str("name", yoke.opt_str(function, "name") ?? "")
-            .str("description", yoke.opt_str(function, "description") ?? "").raw("parameters", parameters)
-            .raw("strict", "null").done())
-    }
-    out
 }
 
 /// Headers shared by both transports. `session_id` keeps retries and reconnects on the same cache.
