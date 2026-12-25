@@ -17,12 +17,12 @@ yoke-blood models set codex:gpt-6.1-sol:high
 yoke-blood                          # open the terminal UI
 yoke-blood serve --open             # open the web UI
 yoke-blood resume                   # pick a saved session
-yoke-blood "fix the failing test"   # print the answer and exit
-yoke-blood --prompt "review this"   # start an interactive session
+yoke-blood "fix the failing test"   # send the prompt and stay interactive
+yoke-blood --headless "review this" # print the answer and exit
 ```
 
-A positional prompt is equivalent to `--headless "prompt"`. Use `--headless`
-without a prompt to read from a pipe.
+A positional prompt works like `--prompt "prompt"`. Use `--headless` or `-p`
+for a single turn. Omit the prompt in headless mode to read from a pipe.
 
 ## Models and configuration
 

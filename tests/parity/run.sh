@@ -22,7 +22,7 @@ for s in scenarios/*.json; do
         sed 's/"view_img"/"attach_image"/g' "$s" >"$ref"
     fi
     slot; reference "$ref" "../../build/py-$n" "$1" --model "$py" --headless "Fix the notes" &
-    slot; ./record.sh "$s" "../../build/blood-$n" "$2" --model "$blood" "Fix the notes" &
+    slot; ./record.sh "$s" "../../build/blood-$n" "$2" --model "$blood" --headless "Fix the notes" &
 done
 wait
 for s in scenarios/*.json; do
