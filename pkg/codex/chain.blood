@@ -1,0 +1,111 @@
+/// What the last response left behind, so the next request can continue it.
+///
+/// While the connection lives, a request names the previous response and sends only new items.
+/// After a reconnect it replays the retained items, including encrypted reasoning. When the
+/// conversation no longer extends what was retained, it sends the visible history.
+namespace codex
+
+@derive(Copy) priv enum Mode { Visible, Previous, Replay }
+
+pub fn Mode.name(m: Mode) -> str {
+    match m { .Visible => "visible_input", .Previous => "previous_response_id", .Replay => "encrypted_replay" }
+}
+
+priv struct Chain {
+    response_id: Option<str> = .None
+    account_id: Option<str> = .None
+    profile: Option<str> = .None
+    request: Option<Request> = .None
+    /// Everything sent and received, as the API returned it.
+    raw: Vec<str> = []
+    /// The same history as the conversation shows it.
+    visible: Vec<str> = []
+    sent: Vec<str> = []
+    mode: Mode = .Visible
+    /// Why the request could not continue the last response. For logs; never holds content.
+    reason: Option<str> = .None
+}
+
+/// Chooses the input for `r` and returns the encoded request.
+priv fn prepare(mut c: Chain, r: Request, account_id: Option<str>, profile: Option<str>, selected: Option<str>) -> str {
+    c.mode = .Visible
+    c.reason = blocker(c, r, account_id, profile, selected)
+    if c.reason.is_some() {
+        c.sent = r.input.clone()
+        return encode_request(r, c.sent, .None)
+    }
+    let fresh = r.input.slice(c.visible.len(), r.input.len())
+    if c.response_id is .Some(id) {
+        c.mode = .Previous
+        c.sent = fresh
+        return encode_request(r, c.sent, .Some(id.clone()))
+    }
+    c.reason = .Some("no_response_anchor")
+    c.mode = .Replay
+    c.sent = c.raw.clone()
+    c.sent.append_move(fresh)
+    encode_request(r, c.sent, .None)
+}
+
+priv fn blocker(c: Chain, r: Request, account_id: Option<str>, profile: Option<str>, selected: Option<str>) -> Option<str> {
+    let .Some(before) = c.request else { return .Some("no_retained_state") }
+    if c.raw.len() == 0 { return .Some("no_retained_state") }
+    if c.account_id != account_id { return .Some("account_changed") }
+    if c.profile != profile { return .Some("auth_profile_changed") }
+    if selected.is_some() && c.profile != selected { return .Some("selected_auth_profile_changed") }
+    let changed = changed_fields(before, r)
+    if changed.len() > 0 { return .Some("request_changed:${std.text.join(changed, ",")}") }
+    let kept = c.visible.len()
+    if kept > r.input.len() { return .Some("history_shorter:${r.input.len()}<$kept") }
+    for i in 0..kept {
+        if c.visible[i] != r.input[i] {
+            let item = std.json.Value.parse(r.input[i]) ?? std.json.Value.Null
+            let kind = yoke.opt_str(item, "type") ?? yoke.opt_str(item, "role") ?? "unknown"
+            return .Some("history_diverged:$i/$kept:$kind")
+        }
+    }
+    .None
+}
+
+/// Records a finished response.
+priv fn remember(mut c: Chain, r: Request, done: Finished, account_id: Option<str>, profile: Option<str>) {
+    let output = if done.output.len() > 0 { done.output.clone() } else { items_of(done) }
+    if !(c.mode is .Previous) { c.raw = [] }
+    c.raw.append_move(std.mem.take(mut c.sent))
+    c.visible = r.input.clone()
+    for item in output {
+        let v = std.json.Value.parse(item) ?? std.json.Value.Null
+        match read_item(v, "0") {
+            .Message { role, texts, .. } => c.visible.push(visible_message(role, texts)),
+            .Call { call_id, name, arguments, .. } =>
+                c.visible.push(call_item(call_id, name, if arguments.len() > 0 { arguments } else { "{}" })),
+            .Other => {},
+        }
+    }
+    c.raw.append_move(output)
+    c.request = .Some(r.clone())
+    c.response_id = done.response_id.clone()
+    c.account_id = account_id.clone()
+    c.profile = profile.clone()
+}
+
+/// Output parts are always `output_text`, whatever the role.
+priv fn visible_message(role: str, texts: Vec<str>) -> str {
+    if role == "assistant" { return text_item(role, texts) }
+    let parts = texts.map({ t => yoke.Obj.new().str("type", "output_text").str("text", t).done() })
+    yoke.Obj.new().str("role", role).raw("content", yoke.json_list(parts)).done()
+}
+
+/// Rebuilds output items when the stream carried none.
+priv fn items_of(done: Finished) -> Vec<str> {
+    let m = done.reply.message.clone()
+    let out: Vec<str> = []
+    if m.content.len() > 0 {
+        let part = yoke.Obj.new().str("type", "output_text").str("text", m.content).done()
+        let o = yoke.Obj.new().str("type", "message").str("role", "assistant").raw("content", "[$part]")
+        if done.phase is .Some(p) { o = o.str("phase", p) }
+        out.push(o.done())
+    }
+    for call in m.calls { out.push(call_item(call.id, call.name, call.arguments)) }
+    out
+}

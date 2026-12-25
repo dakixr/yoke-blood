@@ -1,0 +1,265 @@
+/// Reads the events of one Responses stream.
+namespace codex
+
+priv enum Fault {
+    Cancelled,
+    /// No event arrived in time.
+    Timeout,
+    /// The connection ended before the response did.
+    Closed,
+    RateLimited { message: str, wait_ms: Option<u64> },
+    Server { message: str },
+    /// The server no longer has the response this request continues.
+    NoPrevious { message: str },
+    /// Not worth repeating.
+    Rejected { message: str, status: Option<u16> },
+    /// The transport misbehaved in some other way.
+    Broken { message: str },
+}
+
+priv enum Item {
+    Message { role: str, texts: Vec<str>, phase: Option<str> },
+    Call { item_id: str, call_id: str, name: str, arguments: str },
+    Other,
+}
+
+priv struct Call { item_id: str, call_id: str = "", name: str = "", arguments: str = "" }
+
+priv struct Stream {
+    wire: Wire
+    text: str = ""
+    has_text: bool = false
+    /// Text of finished message items, used when no deltas arrived.
+    snapshot: str = ""
+    calls: Vec<Call> = []
+    completed: Option<std.json.Value> = .None
+    response_id: Option<str> = .None
+    usage: Option<std.json.Value> = .None
+    phase: Option<str> = .None
+    output: Vec<str> = []
+}
+
+priv struct Finished {
+    reply: yoke.Reply
+    phase: Option<str>
+    response_id: Option<str>
+    /// Output items exactly as received, for replay.
+    output: Vec<str>
+}
+
+priv fn full(s: Option<str>) -> Option<str> { if (s ?? "").len() > 0 { s } else { .None } }
+
+/// The routing token of a `response.metadata` event.
+priv fn turn_state_of(event: std.json.Value) -> Option<str> {
+    if (yoke.opt_str(event, "type") ?? "") != "response.metadata" { return .None }
+    let headers = event.get_view("headers") ?? std.json.Value.Null
+    if headers is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if std.text.lower(keys[i]) == TURN_STATE { return full(.Some((values[i].as_str() ?? "").trim())) }
+        }
+    }
+    .None
+}
+
+/// Applies one event. Returns `true` when the response is complete.
+priv fn accept(mut s: Stream, event: std.json.Value, on_delta: |yoke.Delta| -> ()) -> bool fails { Fault } {
+    if event.get_view("usage") is .Some(u) { if u.is_object() { s.usage = .Some(u.to_owned()) } }
+    let kind = yoke.opt_str(event, "type") ?? ""
+    let response = event.get_view("response") ?? std.json.Value.Null
+    match kind[0..] {
+        "error" | "response.failed" => fail classify(event, s.wire),
+        "response.created" => {
+            if full(yoke.opt_str(response, "id")) is .Some(id) { s.response_id = .Some(id) }
+        },
+        "response.output_text.delta" => {
+            if yoke.opt_str(event, "delta") is .Some(t) {
+                s.has_text = true
+                s.text.push(t)
+                if t.len() > 0 { on_delta(.Text(t)) }
+            }
+        },
+        "response.reasoning_summary_text.delta" => {
+            if full(yoke.opt_str(event, "delta")) is .Some(t) { on_delta(.Reasoning(t)) }
+        },
+        "response.function_call_arguments.delta" => {
+            let index = yoke.opt_u64(event, "output_index") ?? 0
+            let id = full(yoke.opt_str(event, "item_id")) ?? (if index > 0 { "$index" } else { "" })
+            if id.len() > 0 {
+                let at = slot(mut s.calls, id)
+                s.calls[at].arguments.push(yoke.opt_str(event, "delta") ?? "")
+            }
+        },
+        "response.output_item.done" => {
+            if event.get_view("item") is .Some(item) {
+                if item.is_object() {
+                    s.output.push(item.encode())
+                    finish_item(mut s, read_item(item, "${s.calls.len()}"))
+                }
+            }
+        },
+        "response.completed" | "response.done" => {
+            if response.is_object() { complete_with(mut s, response) }
+            return true
+        },
+        _ => {},
+    }
+    false
+}
+
+priv fn slot(mut calls: Vec<Call>, item_id: str) -> u64 {
+    for i in 0..calls.len() { if calls[i].item_id == item_id { return i } }
+    calls.push(Call { item_id: item_id.clone() })
+    calls.len() - 1
+}
+
+priv fn finish_item(mut s: Stream, item: Item) {
+    match item {
+        .Call { item_id, call_id, name, arguments } => store_call(mut s.calls, item_id, call_id, name, arguments),
+        .Message { texts, phase, .. } => {
+            if !(s.wire is .WebSocket) { return }
+            if (phase ?? "") == "final_answer" || (phase.is_some() && !s.phase.is_some()) { s.phase = phase.clone() }
+            for t in texts { s.snapshot.push(t) }
+        },
+        .Other => {},
+    }
+}
+
+priv fn store_call(mut calls: Vec<Call>, item_id: str, call_id: str, name: str, arguments: str) {
+    let at = slot(mut calls, item_id)
+    calls[at].call_id = call_id.clone()
+    calls[at].name = name.clone()
+    if arguments.len() > 0 { calls[at].arguments = arguments.clone() }
+}
+
+priv fn complete_with(mut s: Stream, response: std.json.Value) {
+    if s.output.len() == 0 {
+        if response.get_view("output") is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(item) { if item.is_object() { s.output.push(item.encode()) } }
+            }
+        }
+    }
+    if full(yoke.opt_str(response, "id")) is .Some(id) { s.response_id = .Some(id) }
+    if response.get_view("usage") is .Some(u) { if u.is_object() { s.usage = .Some(u.to_owned()) } }
+    s.completed = .Some(response.clone())
+}
+
+/// `fallback` names a call that carries no ID.
+priv fn read_item(v: std.json.Value, fallback: str) -> Item {
+    match (yoke.opt_str(v, "type") ?? "")[0..] {
+        "function_call" => {
+            let call_id = full(yoke.opt_str(v, "call_id"))
+            let item_id = full(yoke.opt_str(v, "id")) ?? call_id.clone() ?? fallback.clone()
+            .Call {
+                call_id: call_id ?? item_id.clone(), item_id,
+                name: yoke.opt_str(v, "name") ?? "", arguments: yoke.opt_str(v, "arguments") ?? "",
+            }
+        },
+        "message" => {
+            let texts: Vec<str> = []
+            if v.get_view("content") is .Some(parts) {
+                for i in 0..parts.len() {
+                    let .Some(part) = parts.at_view(i) else { continue }
+                    let kind = yoke.opt_str(part, "type") ?? ""
+                    if kind != "output_text" && kind != "text" { continue }
+                    if yoke.opt_str(part, "text") is .Some(t) { texts.push(t) }
+                }
+            }
+            .Message { role: full(yoke.opt_str(v, "role")) ?? "assistant", texts, phase: read_phase(v) }
+        },
+        _ => .Other,
+    }
+}
+
+priv fn read_phase(v: std.json.Value) -> Option<str> {
+    match std.text.lower((yoke.opt_str(v, "phase") ?? "").trim()).replace("-", "_")[0..] {
+        "commentary" | "preamble" => .Some("commentary"),
+        "final_answer" | "final" => .Some("final_answer"),
+        _ => .None,
+    }
+}
+
+/// Builds the assistant message from everything the stream delivered.
+priv fn finish(move s: Stream) -> Finished {
+    let text = if s.has_text || !(s.wire is .WebSocket) { s.text.clone() } else { s.snapshot.clone() }
+    let phase = s.phase.clone()
+    if s.completed is .Some(response) {
+        let seen = text.clone()
+        let last: Option<str> = .None
+        let list = response.get_view("output") ?? std.json.Value.Null
+        for i in 0..list.len() {
+            let .Some(raw) = list.at_view(i) else { continue }
+            match read_item(raw, "$i") {
+                .Message { texts, phase: p, .. } => {
+                    for t in texts { if !seen.contains(t) { text.push(t) } }
+                    if p.is_some() && (last ?? "") != "final_answer" { last = p }
+                },
+                .Call { item_id, call_id, name, arguments } => store_call(mut s.calls, item_id, call_id, name, arguments),
+                .Other => {},
+            }
+        }
+        if last.is_some() { phase = last }
+    }
+    let calls: Vec<yoke.ToolCall> = []
+    for c in s.calls {
+        if c.name.len() == 0 { continue }
+        calls.push(yoke.ToolCall {
+            id: if c.call_id.len() > 0 { c.call_id.clone() } else { c.item_id.clone() },
+            name: c.name.clone(),
+            arguments: if c.arguments.len() > 0 { c.arguments.clone() } else { "{}" },
+        })
+    }
+    let usage = match s.usage { .Some(u) => upstream.usage(u), .None => yoke.Usage {} }
+    Finished {
+        reply: yoke.Reply { message: yoke.Message { role: .Assistant, content: text, calls }, usage },
+        phase, response_id: s.response_id.clone(), output: s.output.clone(),
+    }
+}
+
+priv fn has_any(text: str, markers: [str]) -> bool {
+    for m in markers { if text.contains(m) { return true } }
+    false
+}
+
+priv fn is_transient(text: str) -> bool {
+    has_any(text, ["server_error", "service_unavailable", "internal_error", "overloaded", "timeout", "bad_gateway",
+        "temporarily unavailable", "try again later"])
+}
+
+/// Sorts an `error` or `response.failed` event into what to do about it.
+priv fn classify(event: std.json.Value, wire: Wire) -> Fault {
+    let shown = event.encode()
+    let response = event.get_view("response") ?? std.json.Value.Null
+    let error = event.get_view("error") ?? std.json.Value.Null
+    if wire is .WebSocket && !error.is_object() { error = response.get_view("error") ?? std.json.Value.Null }
+    let words: Vec<str> = []
+    for key in ["type", "code", "message"] { words.push(std.text.lower(yoke.opt_str(error, key) ?? "")) }
+    let text = std.text.join(words, " ")
+    if !(wire is .WebSocket) {
+        if is_transient(text) { return .Server { message: "Codex stream failed: $shown" } }
+        if text.contains("rate_limit") { return .RateLimited { message: "Codex stream rate limited: $shown", wait_ms: .None } }
+        return .Rejected { message: "Codex stream failed: $shown", status: .None }
+    }
+    let status = status_of(event) ?? status_of(response) ?? 0
+    if text.contains("websocket_connection_limit_reached") {
+        return .Server { message: "Codex WebSocket connection limit reached: $shown" }
+    }
+    let previous = has_any(text, ["previous_response_not_found", "previous_response_stale", "previous_response_id",
+        "previous response anchor expired"]) || (text.contains("previous") && text.contains("not found"))
+        || (text.contains("prev") && text.contains("msg"))
+    if previous { return .NoPrevious { message: "Codex WebSocket previous response was not found: $shown" } }
+    if text.contains("rate_limit") || status == 429 {
+        return .RateLimited { message: "Codex WebSocket rate limited: $shown", wait_ms: .None }
+    }
+    if status == 500 || (status >= 502 && status <= 504) || is_transient(text) {
+        return .Server { message: "Codex WebSocket stream failed: $shown" }
+    }
+    .Rejected { message: "Codex WebSocket stream failed: $shown", status: if status > 0 { .Some(status) } else { .None } }
+}
+
+priv fn status_of(v: std.json.Value) -> Option<u16> {
+    for key in ["status", "status_code"] {
+        if yoke.opt_u64(v, key) is .Some(n) { if n > 0 && n < 65_536 { return .Some(n.to_u16()) } }
+    }
+    .None
+}

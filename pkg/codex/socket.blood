@@ -1,0 +1,315 @@
+/// A WebSocket over `http.Tls`, or over plain TCP for a local server.
+///
+/// `http.WsClient` does the handshake and framing without I/O. `http.WsConn` would add the I/O,
+/// but it uses Blood's own TLS.
+namespace codex
+
+priv enum Link { Down, Plain(std.os.Fd), Secure(http.TlsStream) }
+
+/// Must be closed. A socket that is down holds nothing and can be reopened.
+priv linear struct Socket {
+    link: Link
+    ws: http.WsClient
+    /// Messages received and not yet read, newest first.
+    inbox: Vec<str>
+    timeout_ms: u64
+}
+
+/// Large enough for a response that carries an image.
+priv const MAX_MESSAGE: u64 = 134_217_728
+
+pub fn Socket.new(timeout_ms: u64) -> Socket {
+    Socket { link: .Down, ws: http.WsClient.closed(), inbox: [], timeout_ms }
+}
+
+pub fn Socket.is_up(s: Socket) -> bool { !(s.link is .Down) }
+
+/// Connects and upgrades. The socket must be down.
+pub fn Socket.open(mut s: Socket, url: str, headers: Vec<upstream.Header>)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Fault } {
+    s.drop()
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(s.timeout_ms, 1_000_000))
+    let u = http.ws_parse_url(url) catch { _ => fail connect_failed("the URL is not valid: $url") }
+    let bare = http.default_port(u.scheme) == u.port
+    let host = if bare { u.host.clone() } else { "${u.host}:${u.port}" }
+    let nonce: [u8; 16] = [0; 16]
+    let raw = std.sys.Random.bytes(16) catch { _ => fail connect_failed("no random bytes") }
+    for i in 0..std.num.min(raw.len(), 16) { nonce[i] = raw[i] }
+    let pairs = headers.map({ h => (h.name.clone(), h.value.clone()) })
+    let limits = http.WsClientConfig { max_frame_bytes: MAX_MESSAGE, max_message_bytes: MAX_MESSAGE }
+    s.ws = http.WsClient.connect(host, u.target, nonce, pairs, .None, limits) catch { e => fail connect_failed("$e") }
+    s.inbox = []
+    let old = std.mem.replace(mut s.link, dial(u, deadline)?)
+    drop_link(move old)
+    let done = try upgrade(mut s, deadline)
+    if done is .Err(e) {
+        s.drop()
+        fail e.clone()
+    }
+}
+
+priv fn connect_failed(why: str) -> Fault {
+    .Rejected { message: "Codex WebSocket connection failed: $why", status: .None }
+}
+
+priv fn dial(u: http.Url, deadline: u64) -> Link from {}
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
+    let addresses = http.HostLookup.resolve(u.host) catch { _ => fail connect_failed("could not resolve ${u.host}") }
+    let why: str = "no address for ${u.host}"
+    for a in addresses {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        let addr = std.sys.SocketAddr.parse_ip(a, u.port) ?? continue
+        let left = std.num.min(std.u64.saturating_sub(deadline, std.sys.Clock.now()) / 1_000_000_000 + 1, 30)
+        let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: left.to_i64(), nsec: 0 })) catch {
+            e => {
+                why = "$e"
+                continue
+            },
+        }
+        if !(u.scheme is .Https) {
+            if (try std.sys.Net.set_nonblocking(fd, true)).is_ok() { return .Plain(fd) }
+            std.sys.Net.close_quiet(move fd)
+            fail connect_failed("could not configure the socket")
+        }
+        let number = std.os.into_raw(move fd)
+        let config = http.TlsConnectConfig { server_name: unbracket(u.host), alpn_h2: false, timeout_ms: std.num.min(left * 1000, 30_000) }
+        let opened = http.Tls.connect(number.to_u64(), config) catch {
+            e => {
+                std.sys.Net.close_quiet(std.os.from_raw(number))
+                if std.tasks.scope_cancelled() { fail .Cancelled }
+                fail connect_failed(e.describe())
+            },
+        }
+        let http.TlsOpened { stream, .. } = move opened
+        return .Secure(stream)
+    }
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    fail connect_failed(why)
+}
+
+priv fn unbracket(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+}
+
+/// Sends the upgrade request and reads the answer. A refusal is reported with its status.
+priv fn upgrade(mut s: Socket, deadline: u64)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault } {
+    s.flush(deadline) catch {
+        Fault.Timeout => fail connect_failed("timed out during opening handshake"),
+        Fault.Closed => fail connect_failed("did not receive a valid HTTP response"),
+        e => fail e,
+    }
+    let head = std.bytes.Bytes.new()
+    while !(std.text.from_utf8_lossy(head.view_of())).contains("\r\n\r\n") {
+        if head.len() > 65_536 { fail connect_failed("the response head is too long") }
+        let more = read_link(mut s.link, .Some(deadline)) catch {
+            Fault.Closed => fail connect_failed("did not receive a valid HTTP response"),
+            e => fail e,
+        }
+        match more {
+            .Some(bytes) => {
+                if bytes.len() == 0 { fail connect_failed("did not receive a valid HTTP response") }
+                head.push_bytes(bytes)
+            },
+            .None => fail connect_failed("timed out during opening handshake"),
+        }
+    }
+    let lines = std.text.from_utf8_lossy(head.view_of()).split("\r\n")
+    let words = lines[0].split(" ")
+    let status = if words.len() > 1 { std.num.parse_u64(words[1]) ?? 0 } else { 0 }
+    if status != 101 {
+        let message = "Codex WebSocket handshake failed: server rejected WebSocket connection: HTTP $status"
+        if status == 429 {
+            let wait_ms: Option<u64> = .None
+            for line in lines {
+                if line.len() == 0 { break }
+                if std.text.lower(line).starts_with("retry-after:") { wait_ms = upstream.retry_after_ms(line[12..].clone()) }
+            }
+            fail .RateLimited { message, wait_ms }
+        }
+        if status == 500 || (status >= 502 && status <= 504) { fail .Server { message } }
+        fail .Rejected { message, status: if status > 0 && status < 1000 { .Some(status.to_u16()) } else { .None } }
+    }
+    s.feed(head.view_of()) catch { _ => fail connect_failed("the server's upgrade response is not valid") }
+}
+
+/// Hands received bytes to the protocol and files the messages.
+priv fn Socket.feed(mut s: Socket, data: [u8]) fails { Fault } {
+    let events: Vec<http.WsEvent> = []
+    let result = try s.ws.receive(data, mut events)
+    let texts: Vec<str> = []
+    let closed = result.is_err()
+    for e in events {
+        match e {
+            .Message(.Text(t)) => texts.push(t.clone()),
+            .Message(.Binary(b)) => texts.push(std.text.from_utf8_lossy(b)),
+            .Closed(_) => { closed = true },
+            _ => {},
+        }
+    }
+    if texts.len() > 0 {
+        texts.reverse()
+        texts.append_move(std.mem.take(mut s.inbox))
+        s.inbox = texts
+    }
+    if closed && s.inbox.len() == 0 { fail .Closed }
+}
+
+/// Writes everything queued, including replies to pings.
+priv fn Socket.flush(mut s: Socket, deadline: u64)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault } {
+    while s.ws.has_pending_reply() {
+        let _ = s.ws.encode_next_reply(mask()?)
+    }
+    while s.ws.has_tx() {
+        let n = write_link(mut s.link, s.ws.tx_view(), deadline)?
+        s.ws.consume_tx(n)
+    }
+}
+
+priv fn mask() -> [u8; 4] needs { std.sys.Random } fails { Fault } {
+    let raw = std.sys.Random.bytes(4) ?? []
+    if raw.len() < 4 { fail .Broken { message: "no random bytes" } }
+    [raw[0], raw[1], raw[2], raw[3]]
+}
+
+pub fn Socket.send(mut s: Socket, text: str)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault } {
+    s.ws.send_text(text, mask()?) catch { _ => fail .Closed }
+    s.flush(std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(s.timeout_ms, 1_000_000)))?
+}
+
+/// The next message, waiting up to the timeout.
+pub fn Socket.receive(mut s: Socket) -> str
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(s.timeout_ms, 1_000_000))
+    while true {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        if (try s.inbox.pop()).ok() is .Some(text) { return text }
+        match read_link(mut s.link, .Some(deadline))? {
+            .Some(bytes) => {
+                if bytes.len() == 0 { fail .Closed }
+                s.feed(bytes)?
+                s.flush(deadline)?
+            },
+            .None => fail .Timeout,
+        }
+    }
+    fail .Closed
+}
+
+/// Answers pings and notices a closed connection without waiting. Returns whether it is still up.
+pub fn Socket.poll(mut s: Socket) -> bool
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if !s.is_up() { return false }
+    let alive = try {
+        while true {
+            let .Some(bytes) = read_link(mut s.link, .Some(0))? else { break }
+            if bytes.len() == 0 { fail Fault.Closed }
+            s.feed(bytes)?
+        }
+        s.flush(std.u64.saturating_add(std.sys.Clock.now(), 5_000_000_000))?
+        !(s.ws.phase() is .Closed)
+    } catch { _ => false }
+    if !alive { s.drop() }
+    alive
+}
+
+/// Closes the connection, telling the server if that takes no waiting.
+pub fn Socket.drop(mut s: Socket) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if !s.is_up() { return }
+    try {
+        s.ws.close(http.WsClose.normal(), mask()?)?
+        s.flush(std.u64.saturating_add(std.sys.Clock.now(), 100_000_000))?
+    } catch {
+        // The connection is already gone.
+        _ => {},
+    }
+    s.ws = http.WsClient.closed()
+    s.inbox = []
+    let old = std.mem.replace(mut s.link, .Down)
+    drop_link(move old)
+}
+
+pub fn Socket.close(move s: Socket) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    s.drop()
+    let Socket { link, .. } = move s
+    drop_link(move link)
+}
+
+priv fn drop_link(move link: Link) needs { http.Tls, std.sys.Net } {
+    match move link {
+        .Down => {},
+        .Plain(fd) => std.sys.Net.close_quiet(move fd),
+        .Secure(stream) => http.Tls.close(move stream),
+    }
+}
+
+priv fn left_ns(deadline: u64) -> u64 needs { std.sys.Clock } { std.u64.saturating_sub(deadline, std.sys.Clock.now()) }
+
+/// Reads what is available. Nothing at the deadline, and no bytes at the end of the stream.
+priv fn read_link(mut link: Link, deadline: Option<u64>) -> Option<Vec<u8>> from {}
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    match link {
+        .Down => fail .Closed,
+        .Secure(stream) => {
+            let limit: Option<u64> = match deadline { .Some(d) => .Some(left_ns(d)), .None => .None }
+            http.Tls.read_within(stream, 16_384, limit) catch {
+                _ => { if std.tasks.scope_cancelled() { fail .Cancelled } else { fail .Closed } },
+            }
+        },
+        .Plain(fd) => {
+            let buf = std.bytes.Bytes.new()
+            while true {
+                match try std.sys.Net.recv_upto(fd, mut buf, 65_536) {
+                    .Ok(_) => return .Some(std.bytes.Bytes.into_vec(move buf)),
+                    .Err(e) => { if !(e.kind is .WouldBlock) { fail .Closed } },
+                }
+                if !wait_ready(fd, .Readable, deadline)? { return .None }
+            }
+            .None
+        },
+    }
+}
+
+priv fn write_link(mut link: Link, data: [u8], deadline: u64) -> u64
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    match link {
+        .Down => fail .Closed,
+        .Secure(stream) => {
+            let sent = http.Tls.write_some_within(stream, data, .Some(left_ns(deadline))) catch {
+                _ => { if std.tasks.scope_cancelled() { fail .Cancelled } else { fail .Closed } },
+            }
+            sent ?? fail .Timeout
+        },
+        .Plain(fd) => {
+            while true {
+                match try std.sys.Net.send_vectored2(fd, data, b"") {
+                    .Ok(n) => return n,
+                    .Err(e) => { if !(e.kind is .WouldBlock) { fail .Closed } },
+                }
+                if !wait_ready(fd, .Writable, .Some(deadline))? { fail .Timeout }
+            }
+            0
+        },
+    }
+}
+
+/// Waits for a descriptor. Returns `false` at the deadline.
+priv fn wait_ready(fd: std.os.Fd, want: std.sys.InterestFlag, deadline: Option<u64>) -> bool
+    needs { std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let result = try {
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(want))?
+        let events: Vec<std.sys.PollEvent> = []
+        http.poll.wait_until(mut poll, mut events, deadline)?
+    }
+    match result {
+        .Ok(.Ready) => true,
+        .Ok(.TimedOut) => false,
+        .Ok(.Cancelled) => fail .Cancelled,
+        .Err(_) => fail .Closed,
+    }
+}

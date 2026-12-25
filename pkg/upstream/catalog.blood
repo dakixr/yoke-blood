@@ -1,0 +1,27 @@
+/// Model metadata.
+namespace upstream
+
+pub struct Model {
+    pub id: str
+    pub name: str
+    pub context_window: u64
+    /// Thinking efforts the model accepts.
+    pub efforts: Vec<str>
+    pub default_effort: str
+    pub images: bool
+}
+
+/// The requested effort if the model supports it, otherwise the model's default.
+pub fn Model.effort(m: Model, requested: Option<str>) -> str {
+    let wanted = std.text.lower((requested ?? "").trim())
+    if m.efforts.contains(wanted) { wanted } else { m.default_effort.clone() }
+}
+
+/// Finds a model by ID.
+pub fn find_model(models: Vec<Model>, provider: str, id: str) -> Model fails { yoke.ProviderError } {
+    let wanted = id.trim()
+    for m in models { if m.id == wanted { return m.clone() } }
+    let ids = models.map({ m => m.id.clone() })
+    ids.sort()
+    fail .Failed { message: "Unknown model '$wanted' for provider '$provider'. Available: ${std.text.join(ids, ", ")}." }
+}

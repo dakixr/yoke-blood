@@ -1,0 +1,163 @@
+/// Codex models, settings and endpoints.
+namespace codex
+
+pub const NAME: str = "codex"
+pub const DEFAULT_MODEL: str = "gpt-6.1-sol"
+
+priv fn model(id: str, name: str, efforts: str) -> upstream.Model {
+    upstream.Model {
+        id: id.clone(), name: name.clone(), context_window: 400_000,
+        efforts: efforts.split(" "), default_effort: "medium", images: true,
+    }
+}
+
+priv const SOL: str = "low medium high xhigh max"
+priv const FULL: str = "none low medium high xhigh max"
+
+/// Models offered for selection.
+pub fn models() -> Vec<upstream.Model> {
+    [
+        model("gpt-6.2-sol", "GPT-6.2 Sol", SOL),
+        model("gpt-6.1-sol", "GPT-6.1 Sol", SOL),
+        model("gpt-6.1-terra", "GPT-6.1 Terra", FULL),
+        model("gpt-6-luna", "GPT-6 Luna", FULL),
+    ]
+}
+
+/// Finds a model, including older ones that lists leave out but saved sessions still use.
+pub fn find_model(id: str) -> upstream.Model fails { yoke.ProviderError } {
+    let all = models()
+    all.push(model("gpt-6-sol", "GPT-6 Sol", FULL))
+    all.push(model("gpt-5.6-sol", "GPT-5.6 Sol", FULL))
+    all.push(model("gpt-5.6-terra", "GPT-5.6 Terra", FULL))
+    all.push(model("gpt-5.6-luna", "GPT-5.6 Luna", FULL))
+    upstream.find_model(all, NAME, id)?
+}
+
+/// Models that need the Responses Lite request contract.
+priv fn is_lite(model: str) -> bool { model == "gpt-5.6-luna" }
+
+pub struct Config {
+    pub model: str
+    pub effort: str
+    /// Names the prompt cache. Without one, every client gets its own.
+    pub session_id: Option<str> = .None
+    pub base_url: str = "https://chatgpt.com/backend-api"
+    /// Used instead of the subscription sign-in.
+    pub api_key: Option<str> = .None
+    pub originator: str = "yoke"
+    pub verbosity: str = "medium"
+    pub timeout_ms: u64 = 900_000
+    pub max_retries: u64 = 5
+    pub backoff_ms: u64 = 1000
+    pub max_backoff_ms: u64 = 15_000
+    /// Holds `auth.json`, `selection.json` and `accounts/NAME/auth.json`.
+    pub auth_dir: str
+    pub selection_ttl_ms: u64 = 1_800_000
+    pub logs_dir: str
+    pub token_url: str = "https://auth.openai.com/oauth/token"
+    pub usage_url: str = "https://chatgpt.com/backend-api/wham/usage"
+}
+
+/// Default settings for one model. `data_dir` is `~/.yoke-blood`.
+pub fn Config.new(data_dir: str, model_id: str, effort: Option<str>) -> Config fails { yoke.ProviderError } {
+    let m = find_model(model_id)?
+    Config {
+        model: m.id.clone(), effort: m.effort(effort),
+        auth_dir: "$data_dir/providers/codex-auth", logs_dir: "$data_dir/providers/logs",
+    }
+}
+
+/// Settings from the `YOKE_CODEX_*` variables, which `env` looks up.
+pub fn Config.from_env(data_dir: str, model_id: Option<str>, effort: Option<str>, env: |str| -> Option<str>) -> Config
+    fails { yoke.ProviderError } {
+    let id = model_id.clone() ?? first(env, "YOKE_CODEX_MODEL", "YOKE_CODEX_WEBSOCKETS_MODEL") ?? DEFAULT_MODEL
+    let level = effort.clone() ?? first(env, "YOKE_CODEX_REASONING_EFFORT", "YOKE_CODEX_WEBSOCKETS_REASONING_EFFORT") ?? "medium"
+    let c = Config.new(data_dir, id, .Some(level))?
+    if first(env, "YOKE_CODEX_DOMAIN", "") is .Some(domain) {
+        c.base_url = base_url_for_domain(domain)?
+    } else if first(env, "YOKE_CODEX_BASE_URL", "YOKE_CODEX_WEBSOCKETS_BASE_URL") is .Some(url) {
+        c.base_url = url
+    }
+    c.api_key = first(env, "YOKE_CODEX_API_KEY", "")
+    c.originator = first(env, "YOKE_CODEX_ORIGINATOR", "") ?? "yoke"
+    c.verbosity = first(env, "YOKE_CODEX_TEXT_VERBOSITY", "YOKE_CODEX_WEBSOCKETS_TEXT_VERBOSITY") ?? "medium"
+    if first(env, "YOKE_CODEX_TIMEOUT_SECONDS", "YOKE_CODEX_WEBSOCKETS_TIMEOUT_SECONDS") is .Some(t) {
+        c.timeout_ms = (number(t, "YOKE_CODEX_TIMEOUT_SECONDS")? * 1000.0).to_u64()
+    }
+    if first(env, "YOKE_CODEX_MAX_RETRIES", "YOKE_CODEX_WEBSOCKETS_MAX_RETRIES") is .Some(n) {
+        c.max_retries = number(n, "YOKE_CODEX_MAX_RETRIES")?.to_u64()
+    }
+    if first(env, "YOKE_CODEX_SELECTION_TTL_SECONDS", "") is .Some(t) {
+        c.selection_ttl_ms = (number(t, "YOKE_CODEX_SELECTION_TTL_SECONDS")? * 1000.0).to_u64()
+    }
+    c.logs_dir = first(env, "YOKE_CODEX_LOGS_DIR", "YOKE_CODEX_WEBSOCKETS_LOGS_DIR")
+        ?? first(env, "YOKE_PROVIDER_LOGS_DIR", "") ?? c.logs_dir
+    c
+}
+
+/// The first of two variables that is set and not empty.
+priv fn first(env: |str| -> Option<str>, a: str, b: str) -> Option<str> {
+    for name in [a.clone(), b.clone()] {
+        if name.len() == 0 { continue }
+        if env(name) is .Some(v) { if v.len() > 0 { return .Some(v) } }
+    }
+    .None
+}
+
+priv fn number(text: str, name: str) -> f64 fails { yoke.ProviderError } {
+    let n = (try std.num.parse_f64(text.trim())).ok() ?? -1.0
+    if n.is_nan() || n < 0.0 { fail .Failed { message: "$name must be a number, not '$text'." } }
+    n
+}
+
+pub fn base_url_for_domain(domain: str) -> str fails { yoke.ProviderError } {
+    let url = trim_slashes(domain.trim())
+    if url.len() == 0 { fail .Failed { message: "Codex domain must be a non-empty URL." } }
+    if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("ws://") || url.starts_with("wss://")) {
+        fail .Failed { message: "Codex domain must include http://, https://, ws://, or wss://." }
+    }
+    for end in ["/backend-api", "/backend-api/codex", "/v1", "/backend-api/codex/responses", "/v1/responses"] {
+        if url.ends_with(end) { return url }
+    }
+    "$url/backend-api"
+}
+
+priv fn trim_slashes(url: str) -> str {
+    let n = url.len()
+    while n > 0 && url.byte(n - 1) == '/' { n -= 1 }
+    url[0..n].clone()
+}
+
+/// The `ws://` or `wss://` address of the Responses endpoint.
+pub fn websocket_url(base_url: str) -> str {
+    let base = trim_slashes(base_url)
+    let mark = base.find("?") ?? base.len()
+    let query = base[mark..].clone()
+    let path = trim_slashes(base[0..mark])
+    let full = if path.ends_with("/responses") {
+        path
+    } else if path.ends_with("/codex") || path.ends_with("/v1") {
+        "$path/responses"
+    } else {
+        "$path/codex/responses"
+    }
+    let url = if full.starts_with("http://") {
+        "ws://${full[7..]}"
+    } else if full.starts_with("https://") {
+        "wss://${full[8..]}"
+    } else {
+        full
+    }
+    "$url$query"
+}
+
+/// The HTTP address of the Responses endpoint, for the SSE fallback.
+pub fn sse_url(base_url: str) -> str {
+    let base = trim_slashes(base_url)
+    if base.ends_with("/codex/responses") { return base }
+    if base.ends_with("/codex") { "$base/responses" } else { "$base/codex/responses" }
+}
+
+/// The cache scope Codex sees for a session. It never changes for the same session.
+pub fn cache_key(session_id: str) -> str { std.enc.hex_str(std.crypto.sha256("yoke-session\0$session_id")) }

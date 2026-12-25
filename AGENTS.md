@@ -25,8 +25,12 @@ porting a feature, and match its behavior and its provider-visible text.
 | --- | --- | --- |
 | `pkg/ossl` | `ossl` | TLS over the system OpenSSL |
 | `pkg/agent` | `yoke` | Messages, tools, providers, agent loop |
+| `pkg/upstream` | `upstream` | Retry delays, error text and usage parsing shared by providers |
+| `pkg/codex` | `codex` | ChatGPT Codex: WebSocket transport, sign-in, accounts, quota |
+| `pkg/zai` | `zai` | Z.ai Coding Plan |
 | `app` | `app` | Command line |
 | `tools/fetch` | `fetch` | TLS test program |
+| `tools/probe` | `probe` | Provider test program |
 
 ## Build and test
 
@@ -44,5 +48,8 @@ someone else is building.
 `tests/parity/run.sh YOKE YOKE_BLOOD` runs both programs against a scripted
 model and compares every request they send. Run it after any change to
 messages, tools or providers. Add a scenario when you port a tool.
+
+`python tests/parity/providers/run.py build/probe` does the same for the Codex
+and Z.ai providers. It needs a Python environment with Yoke installed.
 
 `scripts/test_tls.sh build/fetch` checks certificate handling.

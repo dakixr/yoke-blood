@@ -1,0 +1,155 @@
+/// The Z.ai Coding Plan over streaming Chat Completions.
+namespace zai
+
+pub const NAME: str = "zai"
+pub const DEFAULT_MODEL: str = "glm-5.3-flash"
+
+pub fn models() -> Vec<upstream.Model> { [model("glm-5.4", "GLM-5.4"), model("glm-5.3-flash", "GLM-5.3-Flash")] }
+
+priv fn model(id: str, name: str) -> upstream.Model {
+    upstream.Model {
+        id: id.clone(), name: name.clone(), context_window: 400_000,
+        efforts: ["low", "high", "max"], default_effort: "max", images: true,
+    }
+}
+
+pub struct Config {
+    pub api_key: str
+    pub model: str
+    pub effort: str
+    /// Keys for this plan are refused by the regular `/api/paas` address.
+    pub base_url: str = "https://api.z.ai/api/coding/paas/v4"
+    pub max_retries: u64 = 5
+    pub backoff_ms: u64 = 1000
+    pub max_backoff_ms: u64 = 32_000
+    pub connect_ms: u64 = 10_000
+    pub idle_ms: u64 = 900_000
+}
+
+pub fn Config.new(api_key: str, model_id: Option<str>, effort: Option<str>) -> Config fails { yoke.ProviderError } {
+    if api_key.len() == 0 { fail .Failed { message: "zai provider requires ZAI_API_KEY." } }
+    let m = upstream.find_model(models(), NAME, model_id ?? DEFAULT_MODEL)?
+    Config { api_key: api_key.clone(), model: m.id.clone(), effort: m.effort(effort) }
+}
+
+priv fn request_body(c: Config, messages: Vec<yoke.Message>, tools: str) -> str {
+    let list = messages.map({ m => m.to_chat_json() })
+    let o = yoke.Obj.new().str("model", c.model).raw("messages", yoke.json_list(list)).bool("stream", true)
+        .raw("thinking", "{\"type\":\"enabled\",\"clear_thinking\":true}").str("reasoning_effort", c.effort)
+    if tools.len() > 0 && tools != "[]" { o = o.raw("tools", tools).str("tool_choice", "auto") }
+    o.done()
+}
+
+/// Sends one request and streams the answer. Retries only before any output arrives.
+pub fn complete(c: Config, messages: Vec<yoke.Message>, tools: str, on_delta: |yoke.Delta| -> ()) -> yoke.Reply
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { yoke.ProviderError } {
+    let history = prepare(messages)
+    let body = request_body(c, history, tools)
+    let simplified = false
+    let number: u64 = 0
+    while true {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        let started = false
+        let last = number >= c.max_retries
+        let wait: Option<u64> = .None
+        match move (try stream_once(c, body, mut started, on_delta)) {
+            .Ok(reply) => {
+                let m = reply.message.clone()
+                if m.content.len() == 0 && !m.reasoning.is_some() && m.calls.len() == 0 {
+                    fail .Failed { message: "ZAI returned an empty streaming completion." }
+                }
+                return reply
+            },
+            .Err(.Cancelled) => fail .Cancelled,
+            .Err(.Broken { message }) => fail .Failed { message: "ZAI request failed: $message" },
+            .Err(.Timeout) => {
+                if started { fail .Failed { message: "ZAI stream interrupted after response bytes were received." } }
+                if last { fail .Failed { message: "ZAI request timed out after ${number + 1} attempts." } }
+            },
+            .Err(.Status { status, detail, wait_ms }) => {
+                let simpler = if !simplified && is_illegal_messages(detail) { simplify(history) } else { history.clone() }
+                if simpler != history {
+                    simplified = true
+                    body = request_body(c, simpler, tools)
+                    number += 1
+                    continue
+                }
+                if status != 429 && !(status >= 500 && status < 600) { fail .Failed { message: "ZAI request failed: $detail" } }
+                if last { fail .Failed { message: "ZAI request failed after ${number + 1} attempts: $detail" } }
+                wait = wait_ms
+            },
+        }
+        if !upstream.pause(wait ?? upstream.backoff_ms(number, c.backoff_ms, c.max_backoff_ms)) { fail .Cancelled }
+        number += 1
+    }
+    fail .Cancelled
+}
+
+priv struct Slot { index: u64, call: yoke.ToolCall }
+
+priv fn stream_once(c: Config, body: str, mut started: bool, on_delta: |yoke.Delta| -> ()) -> yoke.Reply
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { upstream.Fault } {
+    let headers = [
+        upstream.Header { name: "Authorization", value: "Bearer ${c.api_key}" },
+        upstream.Header { name: "Content-Type", value: "application/json" },
+    ]
+    let limits = upstream.Timeouts { connect_ms: c.connect_ms, idle_ms: c.idle_ms }
+    let response = upstream.post("${c.base_url}/chat/completions", headers, body, limits)?
+    defer http.HttpStream.close(move response)
+    let lines = upstream.Lines.new()
+    let text: str = ""
+    let reasoning: str = ""
+    let slots: Vec<Slot> = []
+    let usage = yoke.Usage {}
+    while true {
+        let line = lines.next(mut response) catch {
+            e => {
+                started = lines.started
+                fail e.clone()
+            },
+        }
+        let .Some(raw) = line else { break }
+        if !raw.starts_with("data:") { continue }
+        let data = raw[5..].trim()
+        if data == "[DONE]" { break }
+        // Z.ai sends stray lines that are not JSON; they carry nothing.
+        let v = std.json.Value.parse(data) ?? continue
+        if v.get_view("usage") is .Some(u) { if u.is_object() { usage = upstream.usage(u) } }
+        let choices = v.get_view("choices") ?? std.json.Value.Null
+        let choice = choices.at_view(0) ?? std.json.Value.Null
+        let delta = choice.get_view("delta") ?? std.json.Value.Null
+        let piece = yoke.opt_str(delta, "content") ?? ""
+        if piece.len() > 0 {
+            text.push(piece)
+            on_delta(.Text(piece))
+        }
+        let thought = yoke.opt_str(delta, "reasoning_content") ?? ""
+        if thought.len() > 0 {
+            reasoning.push(thought)
+            on_delta(.Reasoning(thought))
+        }
+        let calls = delta.get_view("tool_calls") ?? std.json.Value.Null
+        if calls.is_array() {
+            for i in 0..calls.len() { if calls.at_view(i) is .Some(x) { if x.is_object() { merge(mut slots, x) } } }
+        }
+    }
+    slots.sort_by { a, b => a.index.cmp(b.index) }
+    let calls: Vec<yoke.ToolCall> = []
+    for s in slots { if s.call.id.len() > 0 && s.call.name.len() > 0 { calls.push(s.call.clone()) } }
+    let thinking: Option<str> = if reasoning.len() > 0 { .Some(reasoning) } else { .None }
+    yoke.Reply { message: yoke.Message { role: .Assistant, content: text, reasoning: thinking, calls }, usage }
+}
+
+priv fn merge(mut slots: Vec<Slot>, x: std.json.Value) {
+    let index = yoke.opt_u64(x, "index") ?? 0
+    let at = slots.len()
+    for i in 0..slots.len() { if slots[i].index == index { at = i } }
+    if at == slots.len() { slots.push(Slot { index, call: yoke.ToolCall { id: "", name: "", arguments: "" } }) }
+    let id = yoke.opt_str(x, "id") ?? ""
+    if id.len() > 0 { slots[at].call.id = id }
+    let f = x.get_view("function") ?? std.json.Value.Null
+    slots[at].call.name.push(yoke.opt_str(f, "name") ?? "")
+    slots[at].call.arguments.push(yoke.opt_str(f, "arguments") ?? "")
+}

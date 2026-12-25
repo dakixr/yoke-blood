@@ -1,0 +1,13 @@
+/// Drives the codex and zai providers from a scenario file, for tests/parity/providers.
+Package {
+    name: "probe"
+    entry: "probe.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "yoke", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "codex", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "zai", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ossl", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

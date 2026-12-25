@@ -1,0 +1,302 @@
+/// The Codex provider: one WebSocket and the state that lets a session continue on it.
+namespace codex
+
+/// Close it when done. Use one per session: it remembers the last response.
+pub linear struct Client {
+    priv config: Config
+    priv key: str
+    /// Routing token of the current user turn.
+    priv turn_state: Option<str>
+    priv chain: Chain
+    priv socket: Socket
+    /// What the open connection signed in with.
+    priv credentials: Option<Credentials>
+    priv profile: Option<str>
+    /// The account chosen last, for logs and for replacing a rejected sign-in.
+    priv account: str
+    /// The account in use before the current attempt, or its own once connected.
+    priv proven: str
+    /// Whether the current attempt received anything.
+    priv started: bool
+    priv phase: Option<str>
+}
+
+priv fn key_for(session_id: Option<str>) -> str needs { std.sys.Random } fails { yoke.ProviderError } {
+    match session_id { .Some(id) => cache_key(id), .None => std.enc.hex_str(random(32)?) }
+}
+
+/// Creates a client. It connects on the first request.
+pub fn open(config: Config) -> Client from {} needs { std.sys.Random } fails { yoke.ProviderError } {
+    let key = key_for(config.session_id)?
+    Client {
+        config: config.clone(), key, turn_state: .None, chain: Chain {}, socket: Socket.new(config.timeout_ms),
+        credentials: .None, profile: .None, account: "", proven: "", started: false, phase: .None,
+    }
+}
+
+/// A client for a parallel request on the same cache. It has its own connection and replays the
+/// history instead of naming the parent's last response.
+pub fn Client.fork(c: Client) -> Client from {} needs { std.sys.Random } fails { yoke.ProviderError } {
+    let out = open(c.config)?
+    out.key = c.key.clone()
+    out.chain = c.chain.clone()
+    out.chain.response_id = .None
+    out
+}
+
+pub fn Client.close(move c: Client) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let Client { socket, .. } = move c
+    Socket.close(move socket)
+}
+
+pub fn Client.config(c: Client) -> Config { c.config.clone() }
+
+/// `commentary` or `final_answer`, when the last response said which it was.
+pub fn Client.phase(c: Client) -> Option<str> { c.phase.clone() }
+
+/// Call this when the user sends a new message, before the first request of the turn.
+pub fn Client.start_turn(mut c: Client) { c.turn_state = .None }
+
+pub fn Client.set_model(mut c: Client, id: str, effort: Option<str>) fails { yoke.ProviderError } {
+    let m = find_model(id)?
+    c.config.model = m.id.clone()
+    c.config.effort = m.effort(effort)
+}
+
+/// Moves to another session's cache scope and forgets the last response.
+pub fn Client.set_session(mut c: Client, session_id: str)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let key = cache_key(session_id)
+    c.config.session_id = .Some(session_id.clone())
+    c.turn_state = .None
+    if key == c.key { return }
+    c.key = key
+    disconnect(mut c, true)
+    c.chain = Chain {}
+}
+
+/// Answers the server's pings. The connection has no reader of its own, so call this now and
+/// then while tools run. Without it the server may hang up, which costs a reconnect.
+pub fn Client.keep_alive(mut c: Client) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if Socket.is_up(c.socket) && !Socket.poll(mut c.socket) { c.chain.response_id = .None }
+}
+
+/// Drops the connection and, with it, the server's memory of the last response.
+priv fn disconnect(mut c: Client, forget_account: bool)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    Socket.drop(mut c.socket)
+    c.chain.response_id = .None
+    if forget_account {
+        c.credentials = .None
+        c.profile = .None
+        c.turn_state = .None
+    }
+}
+
+/// Sends one request over the WebSocket and streams the answer.
+///
+/// A connection that closes mid-answer is retried, so `on_delta` can see text again from the
+/// start. The returned message is always the complete one.
+pub fn complete(mut c: Client, messages: Vec<yoke.Message>, tools: str, on_delta: |yoke.Delta| -> ()) -> yoke.Reply
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { yoke.ProviderError } {
+    let r = build_request(c.config, c.key, c.turn_state, messages, tools, .WebSocket)?
+    let trace = start_trace(messages.len(), r, "websocket")?
+    let number: u64 = 0
+    while true {
+        match move (try attempt(mut c, r, on_delta)) {
+            .Ok(done) => {
+                let mode = Mode.name(c.chain.mode)
+                let extra = trace_fields(c, trace, number).str("continuity_mode", mode)
+                    .bool("used_previous_response_id", mode == "previous_response_id")
+                    .str("prompt_cache_key_prefix", c.key[0..12].clone())
+                if c.chain.reason is .Some(why) { extra = extra.str("continuity_reason", why) }
+                log_reply(c, "request_ok", move extra, trace, done.reply)
+                c.phase = done.phase.clone()
+                return done.reply
+            },
+            .Err(fault) => {
+                let wait = recover(mut c, fault, number, trace)?
+                if !upstream.pause(wait) { fail .Cancelled }
+            },
+        }
+        number += 1
+    }
+    fail .Cancelled
+}
+
+priv fn attempt(mut c: Client, r: Request, on_delta: |yoke.Delta| -> ()) -> Finished
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { Fault } {
+    c.started = false
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    c.proven = c.account.clone()
+    connect(mut c)?
+    c.proven = c.account.clone()
+    let account_id: Option<str> = match c.credentials { .Some(x) => .Some(x.account_id.clone()), .None => .None }
+    let selected: Option<str> = if c.config.api_key.is_some() { .None } else { selected_account(c.config) }
+    let body = prepare(mut c.chain, r, account_id, c.profile, selected)
+    Socket.send(mut c.socket, body)?
+    let s = Stream { wire: .WebSocket }
+    while true {
+        let raw = Socket.receive(mut c.socket)?
+        if raw.len() > 0 { c.started = true }
+        let event = std.json.Value.parse(raw) ?? continue
+        if !event.is_object() { continue }
+        if turn_state_of(event) is .Some(state) { c.turn_state = .Some(state) }
+        if accept(mut s, event, on_delta)? { break }
+    }
+    let done = finish(move s)
+    remember(mut c.chain, r, done, account_id, c.profile)
+    done
+}
+
+priv fn connect(mut c: Client)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { Fault } {
+    if Socket.poll(mut c.socket) { return }
+    c.chain.response_id = .None
+    if !can_reuse_credentials(c) { sign_in(mut c)? }
+    let .Some(credentials) = c.credentials else { fail .Rejected { message: SIGN_IN, status: .None } }
+    let headers = try { request_headers(c.config, c.key, c.turn_state, credentials, .WebSocket)? } catch { e => fail auth_fault(e) }
+    Socket.open(mut c.socket, websocket_url(c.config.base_url), headers)?
+}
+
+priv fn auth_fault(e: yoke.ProviderError) -> Fault {
+    match e { .Cancelled => .Cancelled, .Failed { message } => .Rejected { message: message.clone(), status: .None } }
+}
+
+priv fn can_reuse_credentials(c: Client) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(known) = c.credentials else { return false }
+    if !c.config.api_key.is_some() && has_accounts(c.config) {
+        let selected = selected_account(c.config)
+        if !selected.is_some() || selected != c.profile { return false }
+    }
+    is_fresh(known)
+}
+
+priv fn sign_in(mut c: Client)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { Fault } {
+    let chosen = try { fresh_credentials(c.config)? } catch { e => fail auth_fault(e) }
+    use_account(mut c, move chosen)
+}
+
+priv fn use_account(mut c: Client, move chosen: Chosen) needs { std.sys.Fs, std.sys.Clock } {
+    if c.account != chosen.name {
+        log_event(c.config, "auth_profile_changed", yoke.Obj.new().str("auth_profile", chosen.name))
+    }
+    c.account = chosen.name.clone()
+    c.profile = .Some(chosen.name)
+    c.credentials = .Some(chosen.credentials)
+}
+
+/// Prepares the next attempt and returns how long to wait, or fails when there will be none.
+priv fn recover(mut c: Client, fault: Fault, number: u64, trace: Trace) -> u64
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { yoke.ProviderError } {
+    match fault {
+        .Cancelled => {
+            disconnect(mut c, false)
+            log_event(c.config, "request_cancelled", trace_fields(c, trace, number))
+            fail .Cancelled
+        },
+        .Timeout => {
+            disconnect(mut c, false)
+            if c.started { fail .Failed { message: "Codex WebSocket timed out after response bytes were received." } }
+            retry(c, trace, number, "websocket_timeout", "Codex WebSocket timed out waiting for response.", .None)?
+        },
+        .Closed => {
+            disconnect(mut c, false)
+            retry(c, trace, number, "websocket_closed", "Codex WebSocket closed before response.completed.", .None)?
+        },
+        .NoPrevious { message } => {
+            disconnect(mut c, false)
+            retry(c, trace, number, "previous_response_not_found", message, .Some(0))?
+        },
+        .RateLimited { message, wait_ms } => {
+            disconnect(mut c, true)
+            let wait = retry(c, trace, number, "websocket_rate_limited", message, wait_ms)?
+            rotate(mut c, "rate_limit")
+            wait
+        },
+        .Server { message } => {
+            disconnect(mut c, true)
+            retry(c, trace, number, "websocket_server_error", message, .None)?
+        },
+        .Broken { message } => {
+            disconnect(mut c, true)
+            let full_message = "Codex WebSocket request failed: $message"
+            if c.started { fail .Failed { message: full_message } }
+            retry(c, trace, number, "websocket_failed", full_message, .None)?
+        },
+        .Rejected { message, status } => {
+            disconnect(mut c, true)
+            if (status ?? 0) == 401 || is_invalid_token(message) {
+                replace_account(mut c, message)?
+                if number < c.config.max_retries { return 0 }
+            }
+            log_error(c, trace, number, message)
+            fail .Failed { message: message.clone() }
+        },
+    }
+}
+
+/// Forgets the chosen account so the next connection picks one again.
+priv fn rotate(mut c: Client, reason: str) needs { std.sys.Fs, std.sys.Clock } {
+    c.turn_state = .None
+    forget_selection(c.config)
+    log_event(c.config, "account_rotation", yoke.Obj.new().str("reason", reason))
+}
+
+priv fn replace_account(mut c: Client, detail: str)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { yoke.ProviderError } {
+    log_event(c.config, "auth_invalidated", yoke.Obj.new().str("auth_profile", c.account).str("detail", yoke.first_chars(detail, 300)))
+    c.turn_state = .None
+    use_account(mut c, replace_credentials(c.config, c.proven)?)
+}
+
+/// The wait before the next attempt. Fails with `message` when none are left.
+priv fn retry(c: Client, trace: Trace, number: u64, reason: str, message: str, wait_ms: Option<u64>) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { yoke.ProviderError } {
+    if number >= c.config.max_retries { fail .Failed { message: message.clone() } }
+    let wait = wait_ms ?? upstream.backoff_ms(number, c.config.backoff_ms, c.config.max_backoff_ms)
+    log_event(c.config, "request_retry", trace_fields(c, trace, number).str("reason", reason)
+        .raw("wait_seconds", std.text.show(wait.to_f64() / 1000.0)))
+    wait
+}
+
+/// What log lines about one request share.
+priv struct Trace { id: str, began: u64, messages: u64, tools: u64, transport: str }
+
+priv fn start_trace(messages: u64, r: Request, transport: str) -> Trace
+    needs { std.sys.Clock, std.sys.Random } fails { yoke.ProviderError } {
+    let tools: u64 = 0
+    for f in r.fields { if f.name == "tools" { tools = (std.json.Value.parse(f.json) ?? std.json.Value.Null).len() } }
+    Trace { id: std.enc.hex_str(random(8)?), began: std.sys.Clock.now(), messages, tools, transport: transport.clone() }
+}
+
+priv fn trace_fields(c: Client, t: Trace, number: u64) -> yoke.Obj {
+    yoke.Obj.new().str("request_id", t.id).num("attempt", number.to_i64()).str("transport", t.transport)
+        .str("auth_profile", c.account).str("model", c.config.model).str("reasoning_effort", c.config.effort)
+        .num("message_count", t.messages.to_i64()).num("tool_count", t.tools.to_i64())
+        .num("max_retries", c.config.max_retries.to_i64())
+}
+
+priv fn seconds_since(t: Trace) -> str needs { std.sys.Clock } {
+    std.text.show((left_since(t.began) / 1_000_000).to_f64() / 1000.0)
+}
+
+priv fn left_since(began: u64) -> u64 needs { std.sys.Clock } { std.u64.saturating_sub(std.sys.Clock.now(), began) }
+
+priv fn log_error(c: Client, t: Trace, number: u64, message: str) needs { std.sys.Fs, std.sys.Clock } {
+    log_event(c.config, "request_error", trace_fields(c, t, number).raw("duration_seconds", seconds_since(t))
+        .str("error", yoke.first_chars(message, 220)))
+}
+
+priv fn log_reply(c: Client, event: str, move fields: yoke.Obj, t: Trace, reply: yoke.Reply) needs { std.sys.Fs, std.sys.Clock } {
+    log_event(c.config, event, fields.raw("duration_seconds", seconds_since(t))
+        .num("tool_call_count", reply.message.calls.len().to_i64()).num("input_tokens", reply.usage.input.to_i64())
+        .num("output_tokens", reply.usage.output.to_i64()).num("cached_input_tokens", reply.usage.cached.to_i64()))
+}

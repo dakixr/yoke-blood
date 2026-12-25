@@ -1,0 +1,184 @@
+/// Codex over plain HTTP, for networks that block WebSockets, and hosted image generation.
+/// Nothing is remembered between requests: each one sends the visible history.
+namespace codex
+
+/// Sends one request over HTTP and streams the answer.
+pub fn complete_sse(mut c: Client, messages: Vec<yoke.Message>, tools: str, on_delta: |yoke.Delta| -> ()) -> yoke.Reply
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { yoke.ProviderError } {
+    use_account(mut c, fresh_credentials(c.config)?)
+    c.proven = c.account.clone()
+    let r = build_request(c.config, c.key, c.turn_state, messages, tools, .Sse)?
+    let body = encode_request(r, r.input, .None)
+    let trace = start_trace(messages.len(), r, "sse")?
+    let number: u64 = 0
+    while true {
+        match move (try sse_attempt(mut c, body, on_delta)) {
+            .Ok(done) => {
+                log_reply(c, "request_success", trace_fields(c, trace, number), trace, done.reply)
+                c.phase = done.phase.clone()
+                return done.reply
+            },
+            .Err(fault) => {
+                let wait = sse_recover(mut c, fault, number, trace)?
+                if !upstream.pause(wait) { fail .Cancelled }
+            },
+        }
+        number += 1
+    }
+    fail .Cancelled
+}
+
+priv fn sse_attempt(mut c: Client, body: str, on_delta: |yoke.Delta| -> ()) -> Finished
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { Fault } {
+    c.started = false
+    let .Some(credentials) = c.credentials else { fail .Rejected { message: SIGN_IN, status: .None } }
+    let headers = try { request_headers(c.config, c.key, c.turn_state, credentials, .Sse)? } catch { e => fail auth_fault(e) }
+    let limits = upstream.Timeouts { connect_ms: c.config.timeout_ms, idle_ms: c.config.timeout_ms }
+    let response = try { upstream.post(sse_url(c.config.base_url), headers, body, limits)? } catch { e => fail sse_fault(e) }
+    defer http.HttpStream.close(move response)
+    let lines = upstream.Lines.new()
+    let s = Stream { wire: .Sse }
+    while true {
+        let event = try { next_event(mut lines, mut response)? } catch {
+            e => {
+                c.started = lines.started
+                fail sse_fault(e)
+            },
+        }
+        let .Some(v) = event else { break }
+        if turn_state_of(v) is .Some(state) { c.turn_state = .Some(state) }
+        if accept(mut s, v, on_delta)? { break }
+    }
+    finish(move s)
+}
+
+/// The next JSON object in the stream, skipping anything else.
+priv fn next_event(mut lines: upstream.Lines, mut response: http.HttpStream) -> Option<std.json.Value>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { upstream.Fault } {
+    let data: Vec<str> = []
+    while true {
+        let line = lines.next(mut response)?
+        if line is .Some(text) {
+            if text.len() > 0 {
+                if text.starts_with("data:") { data.push(text[5..].trim()) }
+                continue
+            }
+        }
+        let v = std.json.Value.parse(std.text.join(data, "\n")) ?? std.json.Value.Null
+        if v.is_object() { return .Some(v) }
+        if !line.is_some() { return .None }
+        data.clear()
+    }
+    .None
+}
+
+priv fn sse_fault(e: upstream.Fault) -> Fault {
+    match e {
+        .Cancelled => .Cancelled,
+        .Timeout => .Timeout,
+        .Broken { message } => .Broken { message: message.clone() },
+        .Status { status, detail, wait_ms } => {
+            if status == 429 {
+                .RateLimited { message: "Codex request was rate limited: $detail", wait_ms }
+            } else if status >= 500 && status < 600 {
+                .Server { message: "Codex server error: $detail" }
+            } else {
+                .Rejected { message: "Codex request failed: $detail", status: .Some(status) }
+            }
+        },
+    }
+}
+
+priv fn sse_recover(mut c: Client, fault: Fault, number: u64, trace: Trace) -> u64
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { yoke.ProviderError } {
+    match fault {
+        .Cancelled => {
+            log_event(c.config, "request_cancelled", trace_fields(c, trace, number))
+            fail .Cancelled
+        },
+        .Timeout => {
+            if c.started { fail .Failed { message: "Codex stream interrupted after response bytes were received." } }
+            retry(c, trace, number, "timeout", "Codex request timed out.", .None)?
+        },
+        .RateLimited { message, wait_ms } => {
+            let wait = retry(c, trace, number, "rate_limited", message, wait_ms)?
+            rotate(mut c, "rate_limit")
+            use_account(mut c, fresh_credentials(c.config)?)
+            wait
+        },
+        .Server { message } => retry(c, trace, number, "server_error", message, .None)?,
+        .Rejected { message, status } => {
+            if status.is_some() && is_invalid_token(message) {
+                replace_account(mut c, message)?
+                if number < c.config.max_retries { return 0 }
+            }
+            log_error(c, trace, number, message)
+            fail .Failed { message: message.clone() }
+        },
+        .Broken { message } => {
+            log_error(c, trace, number, message)
+            fail .Failed { message: "Codex request failed: $message" }
+        },
+        .Closed | .NoPrevious { .. } => fail .Failed { message: "Codex stream ended early." },
+    }
+}
+
+/// Generates a PNG and returns it in base64. `references` are image URLs or data URLs to edit from.
+pub fn generate_image(mut c: Client, prompt: str, references: Vec<str>) -> str
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { yoke.ProviderError } {
+    use_account(mut c, fresh_credentials(c.config)?)
+    let .Some(credentials) = c.credentials else { fail .Failed { message: SIGN_IN } }
+    let headers = request_headers(c.config, c.key, c.turn_state, credentials, .WebSocket)?
+    // The same endpoint as the WebSocket, over HTTP.
+    let url = "http${websocket_url(c.config.base_url)[2..]}"
+    let limits = upstream.Timeouts { connect_ms: c.config.timeout_ms, idle_ms: c.config.timeout_ms }
+    let what = if references.len() > 0 { "Codex image edit failed" } else { "Codex image generation failed" }
+    let response = try { upstream.post(url, headers, image_body(c, prompt, references), limits)? } catch { e => fail explain(e, what) }
+    defer http.HttpStream.close(move response)
+    let lines = upstream.Lines.new()
+    let latest: str = ""
+    while true {
+        let event = try { next_event(mut lines, mut response)? } catch { e => fail explain(e, what) }
+        let .Some(v) = event else { break }
+        let kind = yoke.opt_str(v, "type") ?? ""
+        if kind == "error" || kind == "response.failed" { fail .Failed { message: "Codex image generation failed: ${v.encode()}" } }
+        if full(image_in(kind, v)) is .Some(image) { latest = image }
+    }
+    if latest.len() == 0 { fail .Failed { message: "Codex image generation did not return image data." } }
+    latest
+}
+
+priv fn image_in(kind: str, v: std.json.Value) -> Option<str> {
+    if kind == "response.image_generation_call.partial_image" { return yoke.opt_str(v, "partial_image_b64") }
+    if kind == "response.output_item.done" { return image_result(v.get_view("item") ?? std.json.Value.Null) }
+    if kind == "response.completed" || kind == "response.done" {
+        let response = v.get_view("response") ?? std.json.Value.Null
+        let output = response.get_view("output") ?? std.json.Value.Null
+        for i in 0..output.len() {
+            let .Some(item) = output.at_view(i) else { continue }
+            if full(image_result(item)) is .Some(image) { return .Some(image) }
+        }
+    }
+    .None
+}
+
+priv fn image_result(item: std.json.Value) -> Option<str> {
+    if (yoke.opt_str(item, "type") ?? "") == "image_generation_call" { yoke.opt_str(item, "result") } else { .None }
+}
+
+priv fn image_body(c: Client, prompt: str, references: Vec<str>) -> str {
+    let parts: Vec<str> = [yoke.Obj.new().str("type", "input_text").str("text", prompt).done()]
+    for url in references { parts.push(yoke.Obj.new().str("type", "input_image").str("image_url", url).done()) }
+    let message = yoke.Obj.new().str("role", "user").raw("content", yoke.json_list(parts)).done()
+    yoke.Obj.new().str("model", c.config.model).bool("store", false).bool("stream", true)
+        .str("instructions", "Use the hosted image_generation tool to generate exactly one PNG image for the user's prompt.")
+        .raw("input", "[$message]").raw("tools", "[{\"type\":\"image_generation\",\"output_format\":\"png\"}]")
+        .str("tool_choice", "auto").bool("parallel_tool_calls", true)
+        .raw("reasoning", yoke.Obj.new().str("effort", c.config.effort).str("summary", "auto").done())
+        .raw("text", yoke.Obj.new().str("verbosity", c.config.verbosity).done())
+        .raw("include", "[\"reasoning.encrypted_content\"]").str("prompt_cache_key", c.key).done()
+}

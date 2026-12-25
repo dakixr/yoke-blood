@@ -1,0 +1,125 @@
+/// One streaming POST to a provider, and what can go wrong with it.
+namespace upstream
+
+pub enum Fault {
+    Cancelled,
+    Timeout,
+    /// The connection failed or broke.
+    Broken { message: str },
+    /// The server answered with an error status.
+    Status { status: u16, detail: str, wait_ms: Option<u64> },
+}
+
+pub struct Header { pub name: str, pub value: str }
+
+@derive(Copy) pub struct Timeouts { pub connect_ms: u64, pub idle_ms: u64 }
+
+pub fn fault_of(e: http.ClientError) -> Fault {
+    match e {
+        .Request { kind: .Cancelled, .. } => .Cancelled,
+        .Request { kind: .Timeout { .. }, .. } => .Timeout,
+        _ => .Broken { message: e.describe() },
+    }
+}
+
+/// Sends a request and returns the open response, which the caller closes. Fails on an error status.
+pub fn post(url: str, headers: [Header], body: str, timeouts: Timeouts) -> http.HttpStream from {}
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { Fault } {
+    let req = http.ClientRequest.post(url).with_bytes_body(std.bytes.of_str(body))
+    send(move req, headers, timeouts)?
+}
+
+pub fn get(url: str, headers: [Header], timeouts: Timeouts) -> http.HttpStream from {}
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { Fault } {
+    send(http.ClientRequest.get(url), headers, timeouts)?
+}
+
+priv fn send(move req: http.ClientRequest, headers: [Header], timeouts: Timeouts) -> http.HttpStream from {}
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { Fault } {
+    let config = http.StreamConfig { allow_http: req.url.starts_with("http://"), allow_private_ips: true }
+    let r = req.with_timeout(http.ClientTimeout {
+        connect_ms: timeouts.connect_ms, headers_ms: timeouts.idle_ms, total_ms: 0, idle_ms: timeouts.idle_ms,
+    })
+    for h in headers {
+        r = try { r.with_header(h.name, h.value)? } catch {
+            _ => fail .Broken { message: "The ${h.name} header contains characters a header cannot carry." },
+        }
+    }
+    let stream = try { http.HttpStream.open(r, config)? } catch { e => fail fault_of(e) }
+    if stream.is_ok() { return stream }
+    defer http.HttpStream.close(move stream)
+    let status = stream.status()
+    let wait_ms: Option<u64> = match stream.header("retry-after") { .Some(v) => retry_after_ms(v), .None => .None }
+    let raw = stream.read_all_bytes() ?? []
+    fail .Status { status, detail: error_detail(status, std.text.from_utf8_lossy(raw)), wait_ms }
+}
+
+/// The error message inside a JSON error body, or the start of a plain one.
+pub fn error_detail(status: u16, body: str) -> str {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    if v.is_object() {
+        for key in ["error", "message", "detail"] {
+            let .Some(x) = v.get_view(key) else { continue }
+            let text = x.as_str() ?? yoke.opt_str(x, "message") ?? yoke.opt_str(x, "detail") ?? ""
+            if text.trim().len() > 0 { return text.trim() }
+        }
+    }
+    let text = body.trim()
+    if looks_like_html(text) {
+        let reason = http.reason(status)
+        return if reason.len() > 0 { reason } else { "HTTP $status" }
+    }
+    if text.len() == 0 { "HTTP $status" } else { yoke.first_chars(text, 500) }
+}
+
+priv fn looks_like_html(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() {
+        if b[i] != '<' { continue }
+        let at = if i + 1 < b.len() && b[i + 1] == '/' { i + 2 } else { i + 1 }
+        if at >= b.len() { return false }
+        let c = std.text.ascii_lower(b[at])
+        if c >= 'a' && c <= 'z' && std.bytes.find_byte(b, at, b.len(), '>') < b.len() { return true }
+    }
+    false
+}
+
+/// Splits a response body into lines as it arrives.
+pub struct Lines {
+    priv buf: std.bytes.Bytes
+    priv scanned: u64
+    priv ended: bool
+    /// Whether any body bytes arrived. A request that got this far must not be sent again.
+    pub started: bool
+}
+
+pub fn Lines.new() -> Lines { Lines { buf: std.bytes.Bytes.new(), scanned: 0, ended: false, started: false } }
+
+pub fn Lines.next(mut l: Lines, mut s: http.HttpStream) -> Option<str>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    while true {
+        let len = l.buf.len()
+        let end = std.bytes.find_byte(l.buf.view_of(), l.scanned, len, '\n')
+        if end < len || (l.ended && len > 0) {
+            let stop = if end > 0 && l.buf.view_of()[end - 1] == '\r' { end - 1 } else { end }
+            let line = std.text.from_utf8_lossy(l.buf.view_of()[0..stop])
+            l.buf.consume(if end < len { end + 1 } else { len })
+            l.scanned = 0
+            return .Some(line)
+        }
+        if l.ended { return .None }
+        l.scanned = len
+        let chunk = try { s.next_chunk()? } catch { e => fail fault_of(e) }
+        match chunk {
+            .Some(bytes) => {
+                if bytes.len() > 0 { l.started = true }
+                l.buf.push_bytes(bytes)
+            },
+            .None => { l.ended = true },
+        }
+    }
+    .None
+}

@@ -1,0 +1,164 @@
+/// Browser sign-in for a ChatGPT subscription (OAuth with PKCE).
+namespace codex
+
+priv const REDIRECT: str = "http://localhost:1455/auth/callback"
+priv const CALLBACK_PATH: str = "/auth/callback"
+pub const CALLBACK_PORT: u16 = 1455
+
+/// One sign-in in progress. The verifier and state must not be logged.
+pub struct Login { pub url: str, priv verifier: str, priv state: str }
+
+priv fn url_token(n: u64) -> str needs { std.sys.Random } fails { yoke.ProviderError } {
+    std.enc.base64_str(random(n)?, .UrlNoPad)
+}
+
+pub fn Login.begin(originator: str) -> Login needs { std.sys.Random } fails { yoke.ProviderError } {
+    let state = url_token(32)?
+    let verifier = url_token(64)?
+    let query = form([
+        ("response_type", "code"), ("client_id", CLIENT_ID), ("redirect_uri", REDIRECT),
+        ("scope", "openid profile email offline_access"),
+        ("code_challenge", std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)), ("code_challenge_method", "S256"),
+        ("state", state.clone()), ("id_token_add_organizations", "true"), ("codex_cli_simplified_flow", "true"),
+        ("originator", originator.clone()),
+    ])
+    Login { url: "https://auth.openai.com/oauth/authorize?$query", verifier, state }
+}
+
+priv fn Login.check(l: Login, code: Option<str>, state: Option<str>) -> str fails { yoke.ProviderError } {
+    let found = full(code) ?? fail .Failed { message: "Authorization input did not include a code." }
+    if state is .Some(s) {
+        if !std.crypto.ct_eq(s, l.state) { fail .Failed { message: "OAuth state mismatch." } }
+    }
+    found
+}
+
+/// Reads the authorization code from a pasted redirect URL, query, `code#state` or bare code.
+pub fn Login.parse(l: Login, input: str) -> str fails { yoke.ProviderError } {
+    let text = input.trim()
+    if text.len() == 0 { fail .Failed { message: "Authorization input was empty." } }
+    if text.starts_with("http://") || text.starts_with("https://") {
+        let mark = text.find("?") ?? fail .Failed { message: "Authorization input did not include a code." }
+        let end = text.find_from("#", mark) ?? text.len()
+        let query = text[mark + 1..end].clone()
+        return l.check(param(query, "code"), param(query, "state"))?
+    }
+    if text.starts_with("code=") || text.contains("&code=") { return l.check(param(text, "code"), param(text, "state"))? }
+    let mark = text.find("#") ?? text.len()
+    if mark < text.len() {
+        return l.check(.Some(text[0..mark].trim()), .Some(text[mark + 1..].trim()))?
+    }
+    l.check(.Some(text), .None)?
+}
+
+priv fn param(query: str, key: str) -> Option<str> { full((try std.url.query_param(query, key)).ok()) }
+
+/// Waits for the browser to come back with the code. Returns nothing if the port is taken.
+pub fn Login.wait(l: Login, host: str, port: u16) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { yoke.ProviderError } {
+    let address = std.sys.SocketAddr.parse_ip(if host == "localhost" { "127.0.0.1" } else { host.clone() }, port) ?? return .None
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {}) ?? return .None
+    defer std.sys.Net.close_quiet(move listener)
+    while true {
+        let ready = wait_ready(listener, .Readable, .None) catch {
+            Fault.Cancelled => fail .Cancelled,
+            _ => fail .Failed { message: "The sign-in callback server failed." },
+        }
+        if !ready { continue }
+        let peer = std.sys.Net.accept_nonblocking(listener) ?? continue
+        defer std.sys.Net.close_quiet(move peer)
+        let path = read_request(peer)
+        let mark = path.find("?") ?? path.len()
+        if path[0..mark] != CALLBACK_PATH {
+            answer(peer, "404 Not Found", "Not found.")
+            continue
+        }
+        let query = if mark < path.len() { path[mark + 1..].clone() } else { "" }
+        let code = param(query, "code")
+        if !code.is_some() {
+            answer(peer, "400 Bad Request", "Codex login failed. Missing code.")
+            fail .Failed { message: "OAuth callback missed code." }
+        }
+        let found = l.check(code, .Some(param(query, "state") ?? "")) catch {
+            e => {
+                answer(peer, "400 Bad Request", "Codex login failed. State mismatch.")
+                fail e.clone()
+            },
+        }
+        answer(peer, "200 OK", "Codex login complete. You can close this tab.")
+        return .Some(found)
+    }
+    .None
+}
+
+/// The target of a GET request, or nothing if none arrives within two seconds. Browsers open
+/// spare connections and leave them idle.
+priv fn read_request(peer: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 65_536 {
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        if text.contains("\r\n\r\n") {
+            let words = text.lines()[0].split(" ")
+            return if words.len() > 1 && words[0] == "GET" { words[1].clone() } else { "" }
+        }
+        match try std.sys.Net.recv_upto(peer, mut buf, 16_384) {
+            .Ok(n) => { if n == 0 { return "" } },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return "" }
+                if !(wait_ready(peer, .Readable, .Some(deadline)) ?? false) { return "" }
+            },
+        }
+    }
+    ""
+}
+
+priv fn answer(peer: std.os.Fd, status: str, message: str) needs { std.sys.Net } {
+    let body = "<!doctype html><html><body><p>$message</p></body></html>"
+    let head = "HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(peer, "$head$body") ?? ()
+    std.sys.Net.shutdown_write(peer) ?? ()
+}
+
+/// Trades the code for tokens and stores them.
+pub fn Login.finish(l: Login, c: Config, code: str)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { yoke.ProviderError } {
+    let new = token_request(c, [
+        ("grant_type", "authorization_code"), ("client_id", CLIENT_ID), ("code", code.clone()),
+        ("code_verifier", l.verifier.clone()), ("redirect_uri", REDIRECT),
+    ])?
+    let held = lock("${auth_path(c)}.lock")?
+    defer { std.sys.Fs.close(move held) ?? () }
+    write_single(c, new)?
+}
+
+/// Signs in and returns the path of the stored credentials. `show` prints a line. `ask` prompts
+/// for a pasted address; it is used when `paste` is set or the callback port is taken.
+pub fn login(c: Config, callback_host: str, paste: bool, show: |str| -> (), ask: || -> str) -> str
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { yoke.ProviderError } {
+    let l = Login.begin(c.originator)?
+    show("Open this URL to sign in with your ChatGPT Codex subscription:")
+    show(l.url)
+    let code: Option<str> = .None
+    if !paste {
+        open_browser(l.url)
+        code = l.wait(callback_host, CALLBACK_PORT)?
+    }
+    if !code.is_some() {
+        show("Paste the full redirect URL or authorization code below.")
+        code = .Some(l.parse(ask())?)
+    }
+    l.finish(c, code ?? "")?
+    auth_path(c)
+}
+
+/// Opens the browser if there is one. The printed address works either way.
+priv fn open_browser(url: str) needs { std.sys.Process } {
+    let opener = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+    let cmd = std.sys.command("/bin/sh")
+    // In the background: the opener can live as long as the browser it starts.
+    cmd.args = ["-c", "$opener \"$$1\" >/dev/null 2>&1 </dev/null &", "sh", url.clone()]
+    let _ = std.sys.Process.run(cmd) ?? return
+}

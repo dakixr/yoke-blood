@@ -1,0 +1,35 @@
+namespace upstream
+
+test "error bodies give one readable line" {
+    assert error_detail(400, "{\"error\":{\"message\":\" bad \"}}") == "bad"
+    assert error_detail(400, "{\"error\":\"plain\"}") == "plain"
+    assert error_detail(400, "{\"error\":{},\"detail\":\"later\"}") == "later"
+    assert error_detail(502, "<html><b>x</b></html>") == "Bad Gateway"
+    assert error_detail(500, "a < b") == "a < b"
+    assert error_detail(500, "") == "HTTP 500"
+}
+
+test "Retry-After accepts seconds and dates" {
+    provide { std.sys.Clock.Fixed } {
+        assert retry_after_ms("1.5") == .Some(1500)
+        assert retry_after_ms("-3") == .Some(0)
+        assert retry_after_ms("1e300") == .Some(MAX_WAIT_MS)
+        assert retry_after_ms("nan") == .None
+        assert retry_after_ms("soon") == .None
+        assert retry_after_ms("Thu, 01 Jan 1970 00:00:07 GMT") == .Some(7000)
+    }
+}
+
+test "backoff grows to its limit" {
+    provide { std.sys.Random.Live } {
+        let first = backoff_ms(0, 1000, 15_000)
+        assert first >= 1000 && first < 1100
+        assert backoff_ms(4, 1000, 15_000) == 15_000
+        assert backoff_ms(std.u64.MAX, std.u64.MAX, 15_000) == 15_000
+    }
+}
+
+test "hostile token counts do not trap" {
+    let u = usage(std.json.Value.parse("{\"input_tokens\":18446744073709551615,\"cache_read_input_tokens\":9,\"output_tokens\":-1}")?)
+    assert u.input == std.u64.MAX && u.cached == 9 && u.output == 0
+}

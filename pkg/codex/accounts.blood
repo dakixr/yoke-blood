@@ -1,0 +1,223 @@
+/// Where sign-ins live and which account the next request uses.
+///
+/// `accounts/NAME/auth.json` holds one account in the Codex CLI's format. With several, the one
+/// with the most quota left is chosen and kept for half an hour. Without any, `auth.json` is used.
+namespace codex
+
+priv const SINGLE: str = "auth_path"
+priv const STORED_AS: str = "openai-codex"
+
+priv struct Account { name: str, auth: std.json.Value }
+
+priv struct Chosen { credentials: Credentials, name: str }
+
+priv fn accounts_dir(c: Config) -> str { "${c.auth_dir}/accounts" }
+priv fn account_path(c: Config, name: str) -> str { "${c.auth_dir}/accounts/$name/auth.json" }
+priv fn auth_path(c: Config) -> str { "${c.auth_dir}/auth.json" }
+priv fn selection_path(c: Config) -> str { "${c.auth_dir}/selection.json" }
+
+priv fn has_accounts(c: Config) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(accounts_dir(c)) ?? false }
+
+/// Copies an object with one key replaced or added.
+priv fn with_key(v: std.json.Value, key: str, move value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let found = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                found = true
+                out.push(key, value.clone())
+            } else {
+                out.push(keys[i], values[i])
+            }
+        }
+    }
+    if !found { out.push(key, value) }
+    out.finish()
+}
+
+priv fn json_text(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+priv fn Account.credentials(a: Account) -> Credentials fails { yoke.ProviderError } {
+    let tokens = a.auth.get_view("tokens") ?? std.json.Value.Null
+    let access = full(yoke.opt_str(tokens, "access_token"))
+        ?? fail .Failed { message: "Codex profile '${a.name}' is missing tokens.access_token." }
+    let refresh = full(yoke.opt_str(tokens, "refresh_token"))
+        ?? fail .Failed { message: "Codex profile '${a.name}' is missing tokens.refresh_token." }
+    let account_id = match full(yoke.opt_str(tokens, "account_id")) { .Some(id) => id, .None => account_of(access)? }
+    let expires_ms = expiry_of(access)?
+    Credentials { access, refresh, expires_ms, account_id }
+}
+
+/// Refreshes an account's token if it is about to expire, and saves the new one.
+priv fn Account.renew(mut a: Account, c: Config) -> Credentials
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random }
+    fails { yoke.ProviderError } {
+    let old = a.credentials()?
+    if is_fresh(old) { return old }
+    let new = refresh_token(c, old)?
+    let tokens = a.auth.get_view("tokens") ?? std.json.Value.Null
+    let updated = with_key(with_key(with_key(tokens, "access_token", json_text(new.access)), "refresh_token",
+        json_text(new.refresh)), "account_id", json_text(new.account_id))
+    let day = std.time.utc(std.time.Timestamp { ns: std.sys.Clock.wall().ns / 1_000_000_000 * 1_000_000_000 })
+    a.auth = with_key(with_key(a.auth, "tokens", updated), "last_refresh", json_text(std.time.format_datetime_utc(day)))
+    write_private(account_path(c, a.name), a.auth)?
+    new
+}
+
+priv fn read_accounts(c: Config) -> Vec<Account> needs { std.sys.Fs } {
+    let names = (std.sys.Fs.list(accounts_dir(c)) ?? []).map({ e => e.name.clone() })
+    names.sort()
+    let out: Vec<Account> = []
+    for name in names {
+        let .Some(auth) = read_json(account_path(c, name)) else { continue }
+        if (auth.get_view("tokens") ?? std.json.Value.Null).is_object() { out.push(Account { name: name.clone(), auth }) }
+    }
+    out
+}
+
+/// The account chosen earlier, whether or not that choice has expired.
+priv fn last_selection(c: Config) -> Option<(str, u64)> needs { std.sys.Fs } {
+    let .Some(v) = read_json(selection_path(c)) else { return .None }
+    let .Some(name) = yoke.opt_str(v, "selected_profile") else { return .None }
+    let .Some(at) = (v.get_view("selected_at") ?? std.json.Value.Null).as_f64() else { return .None }
+    .Some((name, (at * 1000.0).to_u64()))
+}
+
+priv fn selected_account(c: Config) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if !has_accounts(c) { return .None }
+    let .Some((name, at)) = last_selection(c) else { return .None }
+    if now_ms() > std.u64.saturating_add(at, c.selection_ttl_ms) { .None } else { .Some(name) }
+}
+
+priv fn forget_selection(c: Config) needs { std.sys.Fs } { std.sys.Fs.remove(selection_path(c)) ?? () }
+
+priv fn choose_account(c: Config) -> Chosen
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random }
+    fails { yoke.ProviderError } {
+    let held = lock("${selection_path(c)}.lock")?
+    defer { std.sys.Fs.close(move held) ?? () }
+    let all = read_accounts(c)
+    if selected_account(c) is .Some(name) {
+        for a in mut all {
+            if a.name == name { return Chosen { credentials: a.renew(c)?, name: a.name.clone() } }
+        }
+    }
+    let at = best_account(c, mut all)?
+    let choice = std.json.object()
+    choice.push("selected_profile", json_text(all[at].name))
+    choice.push("selected_at", std.json.Value.from_f64(now_ms().to_f64() / 1000.0))
+    write_private(selection_path(c), choice.finish())?
+    let credentials = all[at].renew(c)?
+    Chosen { credentials, name: all[at].name.clone() }
+}
+
+/// Picks the account with the lowest score. When quotas cannot be read, keeps the last one
+/// chosen, then falls back to any with a live token.
+priv fn best_account(c: Config, mut all: Vec<Account>) -> u64
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random }
+    fails { yoke.ProviderError } {
+    let best: Option<u64> = .None
+    let lowest: f64 = 0.0
+    let failures: Vec<str> = []
+    for i in 0..all.len() {
+        let result = try {
+            let credentials = all[i].renew(c)?
+            score(fetch_quota(c, credentials)?, now_ms().to_f64() / 1000.0)
+        }
+        match result {
+            .Ok(.Some(points)) => {
+                if !best.is_some() || points < lowest {
+                    best = .Some(i)
+                    lowest = points
+                }
+            },
+            .Ok(.None) => {},
+            .Err(.Failed { message }) => failures.push("${all[i].name}: $message"),
+            .Err(.Cancelled) => fail .Cancelled,
+        }
+    }
+    if best is .Some(i) { return i }
+    if last_selection(c) is .Some((name, _)) {
+        for i in 0..all.len() { if all[i].name == name { return i } }
+    }
+    for i in 0..all.len() {
+        if (try all[i].credentials()).ok() is .Some(found) { if is_fresh(found) { return i } }
+    }
+    let details = if failures.len() > 0 { std.text.join(failures, "; ") } else { "no profiles configured" }
+    fail .Failed { message: "No usable Codex profile found: $details" }
+}
+
+priv fn read_single(c: Config) -> Option<Credentials> needs { std.sys.Fs } fails { yoke.ProviderError } {
+    let path = auth_path(c)
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let .Some(all) = read_json(path) else { fail .Failed { message: "Unable to parse Codex auth file $path." } }
+    let v = all.get_view(STORED_AS) ?? std.json.Value.Null
+    if (yoke.opt_str(v, "type") ?? "") != "oauth" { return .None }
+    let access = full(yoke.opt_str(v, "access")) ?? fail .Failed { message: "Stored Codex auth is missing an access token." }
+    let refresh = full(yoke.opt_str(v, "refresh")) ?? fail .Failed { message: "Stored Codex auth is missing a refresh token." }
+    let .Some(expires) = (v.get_view("expires") ?? std.json.Value.Null).as_f64() else {
+        fail .Failed { message: "Stored Codex auth is missing expiry metadata." }
+    }
+    let account_id = match full(yoke.opt_str(v, "accountId")) { .Some(id) => id, .None => account_of(access)? }
+    .Some(Credentials { access, refresh, expires_ms: expires.to_u64(), account_id })
+}
+
+priv fn write_single(c: Config, new: Credentials) needs { std.sys.Fs, std.sys.Random } fails { yoke.ProviderError } {
+    let entry = std.json.object()
+    entry.push("type", json_text("oauth"))
+    entry.push("access", json_text(new.access))
+    entry.push("refresh", json_text(new.refresh))
+    entry.push("expires", std.json.Value.from_u64(new.expires_ms))
+    entry.push("accountId", json_text(new.account_id))
+    let path = auth_path(c)
+    write_private(path, with_key(read_json(path) ?? std.json.object().finish(), STORED_AS, entry.finish()))?
+}
+
+priv fn single_account(c: Config) -> Chosen
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random }
+    fails { yoke.ProviderError } {
+    let .Some(known) = read_single(c)? else { fail .Failed { message: SIGN_IN } }
+    if is_fresh(known) { return Chosen { credentials: known, name: SINGLE } }
+    let held = lock("${auth_path(c)}.lock")?
+    defer { std.sys.Fs.close(move held) ?? () }
+    // Another process may have refreshed it while this one waited.
+    let .Some(current) = read_single(c)? else { fail .Failed { message: SIGN_IN } }
+    if is_fresh(current) { return Chosen { credentials: current, name: SINGLE } }
+    let new = refresh_token(c, current)?
+    write_single(c, new)?
+    Chosen { credentials: new, name: SINGLE }
+}
+
+/// Credentials for the next connection, refreshed if needed.
+priv fn fresh_credentials(c: Config) -> Chosen
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random }
+    fails { yoke.ProviderError } {
+    if c.api_key is .Some(key) {
+        return Chosen {
+            credentials: Credentials { access: key.clone(), refresh: "", expires_ms: std.u64.MAX, account_id: "api-key" }, name: "api-key",
+        }
+    }
+    if has_accounts(c) {
+        match try choose_account(c) {
+            .Ok(chosen) => return chosen,
+            .Err(.Cancelled) => fail .Cancelled,
+            .Err(.Failed { message }) => log_event(c, "auth_fallback", yoke.Obj.new().str("from_source", "accounts_dir")
+                .str("to_source", SINGLE).str("reason", yoke.first_chars(message, 220))),
+        }
+    }
+    single_account(c)?
+}
+
+/// Drops the account the server rejected and returns another sign-in, if there is one. `auth.json`
+/// is kept, because nothing could replace it without the user. `rejected` is empty when the
+/// account had not been used before; it then gets a second chance.
+priv fn replace_credentials(c: Config, rejected: str) -> Chosen
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random }
+    fails { yoke.ProviderError } {
+    if c.api_key.is_some() { fail .Failed { message: "Codex API key was rejected. Check YOKE_CODEX_API_KEY." } }
+    forget_selection(c)
+    if !has_accounts(c) { fail .Failed { message: "Codex rejected the stored sign-in. Run `yoke-blood login codex` again." } }
+    if rejected.len() > 0 && rejected != SINGLE { std.sys.Fs.remove(account_path(c, rejected)) ?? () }
+    fresh_credentials(c)?
+}

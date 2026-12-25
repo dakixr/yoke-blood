@@ -1,0 +1,67 @@
+namespace codex
+
+test "the WebSocket address follows the base URL" {
+    assert websocket_url("https://chatgpt.com/backend-api") == "wss://chatgpt.com/backend-api/codex/responses"
+    assert websocket_url("https://a.b/v1/") == "wss://a.b/v1/responses"
+    assert websocket_url("http://h:1/x/codex") == "ws://h:1/x/codex/responses"
+    assert websocket_url("https://a/v1/responses") == "wss://a/v1/responses"
+    assert websocket_url("https://a/p?q=1") == "wss://a/p/codex/responses?q=1"
+    assert websocket_url("ws://h") == "ws://h/codex/responses"
+}
+
+test "a domain becomes a base URL" {
+    assert base_url_for_domain(" https://proxy.example/ ")? == "https://proxy.example/backend-api"
+    assert base_url_for_domain("https://proxy.example/v1")? == "https://proxy.example/v1"
+    assert (try base_url_for_domain("proxy.example")).is_err()
+}
+
+test "variables override the defaults" {
+    let c = Config.from_env("/d", .None, .None, { k =>
+        match k[0..] {
+            "YOKE_CODEX_WEBSOCKETS_MODEL" => .Some("gpt-6.1-terra"),
+            "YOKE_CODEX_REASONING_EFFORT" => .Some("none"),
+            "YOKE_CODEX_TIMEOUT_SECONDS" => .Some("1.5"),
+            "YOKE_CODEX_API_KEY" => .Some(""),
+            _ => .None,
+        }
+    })?
+    assert c.model == "gpt-6.1-terra" && c.effort == "none" && c.timeout_ms == 1500 && !c.api_key.is_some()
+    assert c.auth_dir == "/d/providers/codex-auth"
+    assert (try Config.from_env("/d", .Some("nope"), .None, { _ => .None })).is_err()
+    assert (try Config.from_env("/d", .None, .None, { k => if k == "YOKE_CODEX_MAX_RETRIES" { .Some("many") } else { .None } })).is_err()
+}
+
+priv fn window(used: u64, resets_at: u64, minutes: u64) -> Option<Window> {
+    .Some(Window { used_percent: .Some(used), resets_at: .Some(resets_at), minutes: .Some(minutes) })
+}
+
+// Expected scores come from Python Yoke's `score_quota_snapshot` at the same clock reading.
+priv fn points(primary: Option<Window>, secondary: Option<Window>) -> i64 {
+    match score(sort_windows(primary, secondary), 1_000_000.0) { .Some(x) => (x * 100.0).to_i64(), .None => -1 }
+}
+
+test "accounts are scored by use and pace" {
+    let five_hours = window(50, 1_009_000, 300)
+    let week = window(20, 1_300_000, 10_080)
+    assert points(five_hours, week) == 5960
+    assert points(week, five_hours) == 5960
+    assert points(window(30, 1_300_000, 10_080), .None) == 103_860
+    assert points(.None, .None) == 299_700
+    assert points(window(99, 1_000_500, 300), week) > 0
+    assert points(window(99, 1_009_000, 300), week) == -1
+    assert points(window(10, 1_009_000, 300), window(98, 1_300_000, 10_080)) == -1
+}
+
+test "a pasted address, query or code signs in" {
+    let l = Login { url: "", verifier: "v", state: "st" }
+    for text in ["http://localhost:1455/auth/callback?code=a%2Fb&state=st", "code=a%2Fb&state=st", "a/b#st", " a/b "] {
+        assert l.parse(text)? == "a/b"
+    }
+    for text in ["", "http://localhost:1455/auth/callback?state=st", "code=x&state=other", "x#other"] {
+        assert (try l.parse(text)).is_err()
+    }
+}
+
+test "malformed tokens are errors" {
+    for text in ["", "a", "a.b.c", "a.!!!.c", "e30.e30.x"] { assert (try account_of(text)).is_err() && (try expiry_of(text)).is_err() }
+}

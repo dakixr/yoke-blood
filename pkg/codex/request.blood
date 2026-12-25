@@ -1,0 +1,166 @@
+/// Builds Responses requests.
+namespace codex
+
+priv const TURN_STATE: str = "x-codex-turn-state"
+
+priv struct Field { name: str, json: str }
+
+/// One request before the transport decides which input items to send.
+priv struct Request { fields: Vec<Field>, input: Vec<str> }
+
+@derive(Copy) priv enum Wire { WebSocket, Sse }
+
+priv fn build_request(c: Config, key: str, turn_state: Option<str>, messages: Vec<yoke.Message>, tools: str, wire: Wire) -> Request
+    fails { yoke.ProviderError } {
+    let (instructions, input) = convert_messages(messages)
+    let lite = is_lite(c.model)
+    let socket = wire is .WebSocket
+    let reasoning = yoke.Obj.new().str("effort", c.effort).str("summary", "auto")
+    if lite || socket { reasoning = reasoning.str("context", "all_turns") }
+    let fields: Vec<Field> = []
+    put(mut fields, "model", yoke.json_str(c.model))
+    put(mut fields, "store", "false")
+    put(mut fields, "stream", "true")
+    put(mut fields, "input", "")
+    put(mut fields, "text", yoke.Obj.new().str("verbosity", c.verbosity).done())
+    put(mut fields, "include", "[\"reasoning.encrypted_content\"]")
+    put(mut fields, "prompt_cache_key", yoke.json_str(key))
+    put(mut fields, "tool_choice", "\"auto\"")
+    put(mut fields, "parallel_tool_calls", if lite { "false" } else { "true" })
+    put(mut fields, "reasoning", reasoning.done())
+    if instructions.len() > 0 { put(mut fields, "instructions", yoke.json_str(instructions)) }
+    let converted = convert_tools(tools)?
+    if converted.len() > 0 { put(mut fields, "tools", yoke.json_list(converted)) }
+    if turn_state.is_some() || (lite && socket) {
+        let metadata = yoke.Obj.new()
+        if turn_state is .Some(state) { metadata = metadata.str(TURN_STATE, state) }
+        if lite && socket {
+            metadata = metadata.str("ws_request_header_x_openai_internal_codex_responses_lite", "true")
+        }
+        put(mut fields, "client_metadata", metadata.done())
+    }
+    if socket { put(mut fields, "type", "\"response.create\"") }
+    Request { fields, input }
+}
+
+priv fn put(mut fields: Vec<Field>, name: str, move json: str) { fields.push(Field { name: name.clone(), json }) }
+
+priv fn encode_request(r: Request, input: Vec<str>, previous: Option<str>) -> str {
+    let o = yoke.Obj.new()
+    for f in r.fields { o = o.raw(f.name, if f.name == "input" { yoke.json_list(input) } else { f.json.clone() }) }
+    if previous is .Some(id) { o = o.str("previous_response_id", id) }
+    o.done()
+}
+
+/// Keys whose values differ between two requests, apart from the ones that change every time.
+priv fn changed_fields(before: Request, now: Request) -> Vec<str> {
+    let out: Vec<str> = []
+    collect_changed(before, now, mut out)
+    collect_changed(now, before, mut out)
+    out.sort()
+    out
+}
+
+priv fn collect_changed(a: Request, b: Request, mut out: Vec<str>) {
+    for f in a.fields {
+        if f.name == "input" || f.name == "client_metadata" || out.contains(f.name) { continue }
+        if !b.fields.any({ g => g.name == f.name && g.json == f.json }) { out.push(f.name.clone()) }
+    }
+}
+
+/// Splits a conversation into `instructions` and input items. Leading system messages become
+/// instructions; later ones stay in place as developer messages, so the cached prefix survives.
+priv fn convert_messages(messages: Vec<yoke.Message>) -> (str, Vec<str>) {
+    let instructions: Vec<str> = []
+    let items: Vec<str> = []
+    for m in yoke.close_tool_batches(messages) {
+        match m.role {
+            .System => {
+                if m.content.len() == 0 { continue }
+                if items.len() > 0 {
+                    items.push(text_item("developer", [m.content.clone()]))
+                } else {
+                    instructions.push(m.content.clone())
+                }
+            },
+            .Tool => {
+                let output = if m.projected.len() > 0 { m.projected.clone() } else { m.content.clone() }
+                items.push(yoke.Obj.new().str("type", "function_call_output").str("call_id", m.call_id).str("output", output).done())
+            },
+            .Assistant if m.calls.len() > 0 => {
+                if m.content.len() > 0 { items.push(text_item("assistant", [m.content.clone()])) }
+                for call in m.calls { items.push(call_item(call.id, call.name, call.arguments)) }
+            },
+            _ => items.push(text_item(m.role.name(), [m.content.clone()])),
+        }
+    }
+    (std.text.join(instructions, "\n\n"), items)
+}
+
+/// A text message. Assistant items name their type: relays use it to tell a compacted history
+/// from a continuation.
+priv fn text_item(role: str, texts: Vec<str>) -> str {
+    let kind = if role == "assistant" { "output_text" } else { "input_text" }
+    let parts = texts.map({ t => yoke.Obj.new().str("type", kind).str("text", t).done() })
+    let o = yoke.Obj.new()
+    if role == "assistant" { o = o.str("type", "message") }
+    o.str("role", role).raw("content", yoke.json_list(parts)).done()
+}
+
+priv fn call_item(id: str, name: str, arguments: str) -> str {
+    yoke.Obj.new().str("type", "function_call").str("call_id", id).str("name", name).str("arguments", arguments).done()
+}
+
+/// Turns Chat Completions tool definitions into Responses ones. Other tools pass through.
+priv fn convert_tools(tools: str) -> Vec<str> fails { yoke.ProviderError } {
+    if tools.trim().len() == 0 { return [] }
+    let list = std.json.Value.parse(tools) catch {
+        std.json.Bad { .. } => fail .Failed { message: "The tool definitions are not valid JSON." },
+    }
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        let .Some(tool) = list.at_view(i) else { continue }
+        let function = tool.get_view("function") ?? std.json.Value.Null
+        if (yoke.opt_str(tool, "type") ?? "") != "function" || !function.is_object() {
+            out.push(tool.encode())
+            continue
+        }
+        let parameters = match function.get_view("parameters") { .Some(p) => p.encode(), .None => "{}" }
+        out.push(yoke.Obj.new().str("type", "function").str("name", yoke.opt_str(function, "name") ?? "")
+            .str("description", yoke.opt_str(function, "description") ?? "").raw("parameters", parameters)
+            .raw("strict", "null").done())
+    }
+    out
+}
+
+/// Headers shared by both transports. `session_id` keeps retries and reconnects on the same cache.
+priv fn request_headers(c: Config, key: str, turn_state: Option<str>, credentials: Credentials, wire: Wire) -> Vec<upstream.Header>
+    needs { std.sys.Random } fails { yoke.ProviderError } {
+    let lite = is_lite(c.model)
+    let originator = if lite && c.originator == "yoke" { "codex_cli_rs" } else { c.originator.clone() }
+    let socket = wire is .WebSocket
+    let out: Vec<upstream.Header> = [
+        header("Authorization", "Bearer ${credentials.access}"),
+        header("originator", originator),
+        header("User-Agent", user_agent()),
+        header("OpenAI-Beta", if socket { "responses_websockets=2026-02-06" } else { "responses=experimental" }),
+        header("Content-Type", "application/json"),
+        header("session_id", key),
+        header("x-client-request-id", std.enc.hex_str(random(16)?)),
+    ]
+    if !c.api_key.is_some() { out.push(header("chatgpt-account-id", credentials.account_id)) }
+    if !socket { out.push(header("Accept", "text/event-stream")) }
+    if turn_state is .Some(state) { out.push(header(TURN_STATE, state)) }
+    if !socket && lite { out.push(header("x-openai-internal-codex-responses-lite", "true")) }
+    out
+}
+
+priv fn header(name: str, value: str) -> upstream.Header { upstream.Header { name: name.clone(), value: value.clone() } }
+
+priv fn user_agent() -> str {
+    if std.os.target() is .MacOs { "yoke (darwin; arm64)" } else { "yoke (linux; x86_64)" }
+}
+
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { yoke.ProviderError } {
+    std.sys.Random.bytes(n) catch { _ => fail .Failed { message: "The system could not supply random bytes." } }
+}

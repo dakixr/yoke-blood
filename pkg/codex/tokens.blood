@@ -1,0 +1,95 @@
+/// OAuth tokens.
+namespace codex
+
+pub const SIGN_IN: str = "Codex is not signed in. Run `yoke-blood login codex`."
+priv const CLIENT_ID: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+
+pub struct Credentials { pub access: str, pub refresh: str, pub expires_ms: u64, pub account_id: str }
+
+priv fn is_fresh(c: Credentials) -> bool needs { std.sys.Clock } { c.expires_ms > now_ms() + 60_000 }
+
+/// The claims of a token. The server checks the signature, not this program.
+priv fn claims(token: str) -> std.json.Value fails { yoke.ProviderError } {
+    let parts = token.split(".")
+    if parts.len() > 1 {
+        let body = parts[1]
+        let n = body.len()
+        while n > 0 && body.byte(n - 1) == '=' { n -= 1 }
+        let raw = std.enc.base64_decode_vec(body[0..n], .UrlNoPad) ?? []
+        let v = std.json.Value.parse_bytes(raw) ?? std.json.Value.Null
+        if v.is_object() { return v }
+    }
+    fail .Failed { message: "Unable to decode Codex access token." }
+}
+
+priv fn account_of(token: str) -> str fails { yoke.ProviderError } {
+    let auth = claims(token)?.get("https://api.openai.com/auth") ?? std.json.Value.Null
+    full(yoke.opt_str(auth, "chatgpt_account_id"))
+        ?? fail .Failed { message: "Codex access token does not include an account ID." }
+}
+
+priv fn expiry_of(token: str) -> u64 fails { yoke.ProviderError } {
+    let exp = claims(token)?.get("exp") ?? std.json.Value.Null
+    let .Some(seconds) = exp.as_f64() else {
+        fail .Failed { message: "Codex access token does not include expiry metadata." }
+    }
+    (seconds * 1000.0).to_u64()
+}
+
+priv fn refresh_token(c: Config, old: Credentials) -> Credentials
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { yoke.ProviderError } {
+    token_request(c, [("grant_type", "refresh_token"), ("refresh_token", old.refresh.clone()), ("client_id", CLIENT_ID)])?
+}
+
+priv fn form(pairs: [(str, str)]) -> str {
+    let out: str = ""
+    for (k, v) in pairs {
+        if out.len() > 0 { out.push("&") }
+        std.url.encode_form(mut out, k)
+        out.push("=")
+        std.url.encode_form(mut out, v)
+    }
+    out
+}
+
+priv fn token_request(c: Config, pairs: [(str, str)]) -> Credentials
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { yoke.ProviderError } {
+    let v = try {
+        let s = upstream.post(c.token_url, [header("Content-Type", "application/x-www-form-urlencoded")], form(pairs),
+            upstream.Timeouts { connect_ms: 60_000, idle_ms: 60_000 })?
+        defer http.HttpStream.close(move s)
+        read_body(mut s)?
+    } catch { e => fail explain(e, "Codex token request failed") }
+    if !v.is_object() { fail .Failed { message: "Codex token endpoint returned invalid JSON." } }
+    let access = full(yoke.opt_str(v, "access_token")) ?? fail .Failed { message: "Codex token endpoint missed access_token." }
+    let refresh = full(yoke.opt_str(v, "refresh_token")) ?? fail .Failed { message: "Codex token endpoint missed refresh_token." }
+    let .Some(life) = (v.get_view("expires_in") ?? std.json.Value.Null).as_f64() else {
+        fail .Failed { message: "Codex token endpoint missed expires_in." }
+    }
+    let account_id = account_of(access)?
+    Credentials { access, refresh, expires_ms: std.u64.saturating_add(now_ms(), (life * 1000.0).to_u64()), account_id }
+}
+
+/// Reads a JSON response, or null when it is not JSON.
+priv fn read_body(mut s: http.HttpStream) -> std.json.Value
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { upstream.Fault } {
+    let raw = try { s.read_all_bytes()? } catch { e => fail upstream.fault_of(e) }
+    std.json.Value.parse_bytes(raw) ?? std.json.Value.Null
+}
+
+priv fn explain(e: upstream.Fault, what: str) -> yoke.ProviderError {
+    match e {
+        .Cancelled => .Cancelled,
+        .Timeout => .Failed { message: "$what: timed out" },
+        .Broken { message } => .Failed { message: "$what: $message" },
+        .Status { detail, .. } => .Failed { message: "$what: $detail" },
+    }
+}
+
+/// Whether a server message says the token itself is no longer valid.
+priv fn is_invalid_token(message: str) -> bool {
+    let m = std.text.lower(message)
+    m.contains("oauth token") && (m.contains("invalid") || m.contains("revoked"))
+}

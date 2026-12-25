@@ -1,0 +1,86 @@
+/// Subscription quota, used to choose between accounts.
+namespace codex
+
+@derive(Copy) pub struct Window { pub used_percent: Option<u64>, pub resets_at: Option<u64>, pub minutes: Option<u64> }
+
+/// The five-hour and weekly limits.
+pub struct Quota { pub session: Option<Window>, pub weekly: Option<Window> }
+
+/// Reads the quota of one account.
+pub fn fetch_quota(c: Config, credentials: Credentials) -> Quota
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { yoke.ProviderError } {
+    let headers = [
+        header("Authorization", "Bearer ${credentials.access}"), header("ChatGPT-Account-Id", credentials.account_id),
+        header("User-Agent", "yoke"), header("Accept", "application/json"),
+    ]
+    let v = try {
+        let s = upstream.get(c.usage_url, headers, upstream.Timeouts { connect_ms: 30_000, idle_ms: 30_000 })?
+        defer http.HttpStream.close(move s)
+        read_body(mut s)?
+    } catch { e => fail explain(e, "Codex OAuth usage request failed") }
+    if !v.is_object() { fail .Failed { message: "Codex OAuth usage endpoint returned invalid JSON." } }
+    let limit = v.get_view("rate_limit") ?? std.json.Value.Null
+    sort_windows(read_window(limit, "primary_window"), read_window(limit, "secondary_window"))
+}
+
+priv fn read_window(limit: std.json.Value, key: str) -> Option<Window> {
+    let .Some(w) = limit.get_view(key) else { return .None }
+    if !w.is_object() { return .None }
+    let minutes: Option<u64> = match yoke.opt_u64(w, "limit_window_seconds") { .Some(s) => .Some(s / 60), .None => .None }
+    .Some(Window { used_percent: yoke.opt_u64(w, "used_percent"), resets_at: yoke.opt_u64(w, "reset_at"), minutes })
+}
+
+priv fn is_weekly(w: Window) -> bool { (w.minutes ?? 0) == 10_080 }
+
+/// The server may send a lone weekly window first, or the two swapped.
+priv fn sort_windows(primary: Option<Window>, secondary: Option<Window>) -> Quota {
+    if primary is .Some(p) {
+        if secondary is .Some(s) {
+            if is_weekly(p) && !is_weekly(s) { return Quota { session: secondary.clone(), weekly: primary.clone() } }
+        } else if is_weekly(p) {
+            return Quota { session: .None, weekly: primary.clone() }
+        }
+    } else if secondary is .Some(s) {
+        if !is_weekly(s) { return Quota { session: secondary.clone(), weekly: .None } }
+    }
+    Quota { session: primary.clone(), weekly: secondary.clone() }
+}
+
+/// Lower is better. Returns nothing for an account that is used up.
+priv fn score(q: Quota, now: f64) -> Option<f64> {
+    let session_used = used(q.session)
+    let weekly_used = used(q.weekly)
+    if weekly_used is .Some(n) { if n >= 98.0 { return .None } }
+    let session_pace = pace(q.session, 300, now)
+    let weekly_pace = pace(q.weekly, 10_080, now)
+    if session_used is .Some(n) {
+        let soon = if session_pace is .Some((_, left)) { left <= 600.0 } else { false }
+        if n >= 98.0 && !soon { return .None }
+    }
+    .Some((session_used ?? 999.0) + (weekly_used ?? 999.0) * 2.0 + pressure(session_pace, 1.5, 0.5) + pressure(weekly_pace, 3.0, 1.0))
+}
+
+priv fn used(w: Option<Window>) -> Option<f64> {
+    let .Some(x) = w else { return .None }
+    match x.used_percent { .Some(n) => .Some(n.to_f64()), .None => .None }
+}
+
+/// How far use runs ahead of the clock, in percent, and the seconds until the window resets.
+priv fn pace(w: Option<Window>, default_minutes: u64, now: f64) -> Option<(f64, f64)> {
+    let .Some(x) = w else { return .None }
+    let .Some(percent) = x.used_percent else { return .None }
+    let .Some(resets) = x.resets_at else { return .None }
+    let minutes = x.minutes ?? default_minutes
+    if minutes == 0 { return .None }
+    let length = minutes.to_f64() * 60.0
+    let left = resets.to_f64() - now
+    if left <= 0.0 || left > length { return .None }
+    let actual = if percent > 100 { 100.0 } else { percent.to_f64() }
+    .Some((actual - (length - left) / length * 100.0, left))
+}
+
+priv fn pressure(p: Option<(f64, f64)>, ahead: f64, behind: f64) -> f64 {
+    let .Some((delta, _)) = p else { return 0.0 }
+    if delta > 0.0 { delta * ahead } else { delta * behind }
+}

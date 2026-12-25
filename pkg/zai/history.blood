@@ -1,0 +1,86 @@
+/// Shapes the conversation the way Z.ai accepts it.
+namespace zai
+
+priv const CONTINUE: str = "Continue from the prior context and answer the latest request using the tool results already gathered."
+
+priv fn shown(m: yoke.Message) -> str { if m.projected.len() > 0 { m.projected.trim() } else { m.content.trim() } }
+
+/// Joins leading system messages and drops empty assistant ones. Earlier reasoning is left out:
+/// Z.ai requires it complete and unmodified, which compaction cannot promise.
+priv fn prepare(messages: Vec<yoke.Message>) -> Vec<yoke.Message> {
+    let out: Vec<yoke.Message> = []
+    for m in merge_leading(yoke.close_tool_batches(messages)) {
+        if m.role == .Assistant && m.calls.len() == 0 && shown(m).len() == 0 { continue }
+        let copy = m.clone()
+        copy.reasoning = .None
+        out.push(copy)
+    }
+    out
+}
+
+priv fn merge_leading(messages: Vec<yoke.Message>) -> Vec<yoke.Message> {
+    let n: u64 = 0
+    while n < messages.len() && messages[n].role == .System { n += 1 }
+    if n <= 1 { return messages.clone() }
+    let texts: Vec<str> = []
+    for i in 0..n { if shown(messages[i]).len() > 0 { texts.push(shown(messages[i])) } }
+    let out = [yoke.Message.system(std.text.join(texts, "\n\n"))]
+    out.append_move(messages.slice(n, messages.len()))
+    out
+}
+
+priv fn is_illegal_messages(detail: str) -> bool { std.text.lower(detail).contains("messages parameter") }
+
+/// Rewrites a history Z.ai refused as plain alternating text, with tool calls spelled out.
+priv fn simplify(messages: Vec<yoke.Message>) -> Vec<yoke.Message> {
+    let n: u64 = 0
+    while n < messages.len() && messages[n].role == .System { n += 1 }
+    let out = merge_leading(messages.slice(0, n))
+    let head = out.len()
+    let i = n
+    while i < messages.len() {
+        let m = messages[i].clone()
+        i += 1
+        let text = if m.role == .Assistant && m.calls.len() > 0 {
+            let results: Vec<str> = []
+            while i < messages.len() && messages[i].role == .Tool && m.calls.any({ c => c.id == messages[i].call_id }) {
+                if shown(messages[i]).len() > 0 { results.push("[Tool result] ${shorten(shown(messages[i]))}") }
+                i += 1
+            }
+            spell_out(m, results)
+        } else if m.role == .User || m.role == .Assistant {
+            shown(m)
+        } else {
+            ""
+        }
+        if text.len() == 0 { continue }
+        let last = out.len()
+        if last > head && out[last - 1].role == m.role {
+            out[last - 1].content = "${out[last - 1].content}\n\n$text"
+        } else {
+            out.push(yoke.Message { role: m.role, content: text })
+        }
+    }
+    if out.len() == head || out[out.len() - 1].role != .User { out.push(yoke.Message.user(CONTINUE.clone())) }
+    out
+}
+
+priv fn spell_out(m: yoke.Message, results: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    if shown(m).len() > 0 { parts.push(shown(m)) }
+    let calls = m.calls.map({ c => "${c.name}(${c.arguments})" })
+    parts.push("[Assistant tool calls] ${std.text.join(calls, "; ")}")
+    parts.append_move(results.clone())
+    std.text.join(parts, "\n").trim()
+}
+
+/// Collapses whitespace and keeps at most 1,200 characters.
+priv fn shorten(text: str) -> str {
+    let words: Vec<str> = []
+    for line in text.lines() {
+        for word in line.replace("\t", " ").split(" ") { if word.trim().len() > 0 { words.push(word.trim()) } }
+    }
+    let flat = std.text.join(words, " ")
+    if yoke.first_chars(flat, 1200) == flat { return flat }
+    "${std.text.trim_end(yoke.first_chars(flat, 1197))}..."
+}
