@@ -1,0 +1,295 @@
+/// The durable prompt queue of each session.
+///
+/// Each function is one transaction, so a crash leaves an input in the queue, promoted or
+/// settled, and never in two places. `revision` guards edits; `input_revision` counts phases.
+namespace store
+
+pub struct Queue {
+    revision: u64
+    input_revision: u64
+    /// Why nothing runs until someone resumes the queue.
+    held: Option<str>
+    /// A JSON array.
+    pending_images: str
+    /// Waiting inputs, in order.
+    items: Vec<Input>
+}
+
+pub struct NewInput {
+    id: Option<str> = .None
+    prompt: str
+    attachments: str = "[]"
+    continuation: bool = false
+    skill: Option<str> = .None
+    delivery: Delivery = .Queue
+    client_id: Option<str> = .None
+}
+
+pub enum QueueEdit {
+    Update { id: str, prompt: str, attachments: str, skill: Option<str> },
+    Deliver { id: str, delivery: Delivery },
+    Pause { id: str, paused: bool },
+    Remove { id: str },
+    MoveBefore { id: str, other: str },
+    MoveAfter { id: str, other: str },
+    MoveToStart { id: str },
+}
+
+priv fn read_queue(mut db: bsqlite.Database, session: str) -> Queue needs { std.sys.Fs } fails { Error } {
+    let items = read_inputs(mut db, session, "phase IN ('queued', 'paused') ORDER BY position, seq")?
+    match first(mut db, "SELECT revision, input_revision, held_reason, pending_images FROM queues WHERE session_id = ?", [text(session)])? {
+        .Some(r) => Queue {
+            revision: row_int(r, 0)?, input_revision: row_int(r, 1)?, held: row_opt_text(r, 2)?, pending_images: row_text(r, 3)?, items,
+        },
+        .None => Queue { revision: 0, input_revision: 0, held: .None, pending_images: "[]", items },
+    }
+}
+
+/// Writes the queue's own row, and the position of each item that moved.
+priv fn write_queue(mut db: bsqlite.Database, session: str, mut q: Queue) needs { std.sys.Fs } fails { Error } {
+    for i in 0..q.items.len() {
+        if q.items[i].position == i { continue }
+        q.items[i].position = i
+        let _ = run(mut db, "UPDATE inputs SET position = ? WHERE session_id = ? AND id = ?", [int(i), text(session), text(q.items[i].id)])?
+    }
+    let _ = run(mut db, """
+        INSERT INTO queues (session_id, revision, input_revision, held_reason, pending_images) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (session_id) DO UPDATE SET revision = excluded.revision, input_revision = excluded.input_revision,
+        held_reason = excluded.held_reason, pending_images = excluded.pending_images
+        """, [text(session), int(q.revision), int(q.input_revision), opt_text(q.held), text(q.pending_images)])?
+}
+
+priv fn need_session(mut db: bsqlite.Database, session: str) needs { std.sys.Fs } fails { Error } {
+    if !has_session(mut db, session)? { fail Error.SessionNotFound { id: session.clone() } }
+}
+
+pub fn Store.queue(mut s: Store, session: str) -> Queue needs { std.sys.Fs } fails { Error } {
+    read(mut s.db, { mut db => read_queue(mut db, session)? })?
+}
+
+/// Inputs that are not settled or removed, in order of admission.
+pub fn Store.live_inputs(mut s: Store, session: str) -> Vec<Input> needs { std.sys.Fs } fails { Error } {
+    read_inputs(mut s.db, session, "phase NOT IN ('settled', 'removed') ORDER BY seq")?
+}
+
+pub fn Store.input(mut s: Store, session: str, id: str) -> Option<Input> needs { std.sys.Fs } fails { Error } {
+    find_input(mut s.db, session, id)?
+}
+
+/// Accepts a prompt at the end of the queue. The same ID and content again changes nothing
+/// and returns the first input, so a client can retry. `resume` also lifts a hold.
+pub fn Store.admit(mut s: Store, session: str, n: NewInput, resume: bool = false) -> Input
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let id = n.id.clone() ?? "inp_${random_hex(12)?}"
+    let at = now()
+    let _ = parse_json(n.attachments, "The attachment list")?
+    write(mut s.db, { mut db =>
+        need_session(mut db, session)?
+        let q = read_queue(mut db, session)?
+        if resume { q.held = .None }
+        if find_input(mut db, session, id)? is .Some(old) {
+            if old.prompt != n.prompt || old.attachments != n.attachments || old.continuation != n.continuation || old.skill != n.skill || old.delivery != n.delivery {
+                fail Error.InputConflict { id: id.clone() }
+            }
+            if resume { write_queue(mut db, session, mut q)? }
+            return old
+        }
+        let seq = number(mut db, "SELECT max(seq) FROM inputs WHERE session_id = ?", [text(session)])? + 1
+        let input = Input {
+            id: id.clone(), seq, prompt: n.prompt.clone(), attachments: n.attachments.clone(), continuation: n.continuation,
+            skill: n.skill.clone(), delivery: n.delivery, client_id: n.client_id.clone(), created_at: at.clone(), phase: .Queued,
+            position: q.items.len(),
+        }
+        write_input(mut db, session, input)?
+        q.items.push(input.clone())
+        q.revision += 1
+        q.input_revision += 1
+        write_queue(mut db, session, mut q)?
+        let _ = run(mut db, "UPDATE sessions SET archived_at = NULL, rev = rev + 1 WHERE id = ? AND archived_at IS NOT NULL", [text(session)])?
+        input
+    })?
+}
+
+/// Applies `edits` together. Fails with `QueueConflict` when the queue is not at `expected`.
+/// `resume` lifts a hold; `pending_images` replaces the JSON array of that name.
+pub fn Store.edit_queue(mut s: Store, session: str, expected: u64, edits: Vec<QueueEdit>, resume: bool = false,
+    pending_images: Option<str> = .None) -> Queue needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    write(mut s.db, { mut db =>
+        need_session(mut db, session)?
+        let q = read_queue(mut db, session)?
+        if q.revision != expected { fail Error.QueueConflict { expected, actual: q.revision } }
+        if resume { q.held = .None }
+        if pending_images is .Some(images) {
+            let _ = parse_json(images, "The image list")?
+            q.pending_images = images.clone()
+        }
+        for e in edits { apply_edit(mut db, session, mut q, e)? }
+        q.revision += 1
+        q.input_revision += edits.len()
+        write_queue(mut db, session, mut q)?
+        q
+    })?
+}
+
+priv fn index_in(q: Queue, id: str) -> u64 fails { Error } {
+    q.items.find_index({ i => i.id == id }) ?? fail invalid("Queue item $id was not found.")
+}
+
+priv fn apply_edit(mut db: bsqlite.Database, session: str, mut q: Queue, e: QueueEdit) needs { std.sys.Fs } fails { Error } {
+    match e {
+        .Update { id, prompt, attachments, skill } => {
+            let _ = parse_json(attachments, "The attachment list")?
+            let i = index_in(q, id)?
+            q.items[i].prompt = prompt.clone()
+            q.items[i].attachments = attachments.clone()
+            q.items[i].skill = skill.clone()
+            write_input(mut db, session, q.items[i])?
+        },
+        .Deliver { id, delivery } => {
+            let i = index_in(q, id)?
+            q.items[i].delivery = delivery
+            write_input(mut db, session, q.items[i])?
+        },
+        .Pause { id, paused } => {
+            let i = index_in(q, id)?
+            q.items[i].phase = if paused { .Paused { cause: .User } } else { .Queued }
+            write_input(mut db, session, q.items[i])?
+        },
+        .Remove(id) => {
+            let i = index_in(q, id)?
+            q.items[i].phase = .Removed
+            write_input(mut db, session, q.items[i])?
+            q.items.retain({ item => item.id != id })
+        },
+        .MoveToStart(id) => move_item(mut q, index_in(q, id)?, 0),
+        .MoveBefore { id, other } => {
+            let (from, to) = (index_in(q, id)?, index_in(q, other)?)
+            move_item(mut q, from, if from < to { to - 1 } else { to })
+        },
+        .MoveAfter { id, other } => {
+            let (from, to) = (index_in(q, id)?, index_in(q, other)?)
+            if from != to { move_item(mut q, from, if from < to { to } else { to + 1 }) }
+        },
+    }
+}
+
+/// `to` is the index the item ends up at.
+priv fn move_item(mut q: Queue, from: u64, to: u64) {
+    let item = q.items[from].clone()
+    let rest: Vec<Input> = []
+    for i in 0..q.items.len() { if i != from { rest.push(q.items[i].clone()) } }
+    q.items = []
+    for i in 0..rest.len() {
+        if i == to { q.items.push(item.clone()) }
+        q.items.push(rest[i].clone())
+    }
+    if to >= rest.len() { q.items.push(item) }
+}
+
+/// Takes the next input for a turn: steering first, then the queue when `allow_queue`.
+/// `None` when nothing can run or the queue is held. Only steering may join an active input.
+pub fn Store.promote_next(mut s: Store, session: str, allow_queue: bool) -> Option<Input> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    write(mut s.db, { mut db =>
+        need_session(mut db, session)?
+        let q = read_queue(mut db, session)?
+        if q.held.is_some() { return Option<Input>.None }
+        let steer = q.items.find_index({ i => i.phase is .Queued && i.delivery == .Steer })
+        let pick = if steer.is_some() || !allow_queue { steer } else { q.items.find_index({ i => i.phase is .Queued }) }
+        let .Some(at) = pick else { return Option<Input>.None }
+        if allow_queue && read_inputs(mut db, session, "phase IN ('promoted', 'running')")?.len() > 0 {
+            fail invalid("Another input already owns this session.")
+        }
+        let input = q.items[at].clone()
+        input.phase = .Promoted
+        write_input(mut db, session, input)?
+        q.items.retain({ i => i.id != input.id })
+        q.revision += 1
+        q.input_revision += 1
+        write_queue(mut db, session, mut q)?
+        .Some(input)
+    })?
+}
+
+/// Moves one input to `phase` when `allowed` says its current phase may go there.
+priv fn advance(mut s: Store, session: str, id: str, phase: Phase, allowed: |Phase| -> bool) -> Input needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    write(mut s.db, { mut db =>
+        let input = find_input(mut db, session, id)? ?? fail invalid("Input $id was not found.")
+        if !allowed(input.phase) { fail invalid("Input $id is ${input.phase.name()} and cannot become ${phase.name()}.") }
+        let q = read_queue(mut db, session)?
+        input.phase = phase.clone()
+        if phase is .Running(_) { q.held = .None }
+        if phase is .Paused(_) {
+            q.held = .Some("workspace_unavailable")
+            q.revision += 1
+            let at = std.num.min(input.position, q.items.len())
+            q.items.push(input.clone())
+            move_item(mut q, q.items.len() - 1, at)
+        }
+        write_input(mut db, session, input)?
+        q.input_revision += 1
+        write_queue(mut db, session, mut q)?
+        input
+    })?
+}
+
+pub fn Store.start_input(mut s: Store, session: str, id: str, turn_id: u64) -> Input needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    advance(mut s, session, id, .Running { turn_id }, { p => p is .Promoted })?
+}
+
+pub fn Store.settle_input(mut s: Store, session: str, id: str, outcome: Outcome) -> Input
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    advance(mut s, session, id, .Settled { outcome, at: now() }, { p => p.is_active() })?
+}
+
+/// Makes an input that a crashed process was running ready to start again.
+pub fn Store.recover_input(mut s: Store, session: str, id: str) -> Input needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    advance(mut s, session, id, .Promoted, { p => p.is_active() })?
+}
+
+/// Puts an input back in the queue, paused, because its directory is gone. Holds the queue.
+pub fn Store.block_input(mut s: Store, session: str, id: str) -> Input needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    advance(mut s, session, id, .Paused { cause: .Workspace }, { p => p.is_active() })?
+}
+
+/// The oldest input that was promoted and never settled. After a restart, nobody owns it.
+pub fn Store.unsettled_input(mut s: Store, session: str) -> Option<Input> needs { std.sys.Fs } fails { Error } {
+    let found = read_inputs(mut s.db, session, "phase IN ('promoted', 'running') ORDER BY seq LIMIT 1")?
+    if found.len() == 0 { .None } else { .Some(found[0].clone()) }
+}
+
+/// Holds the queue for `reason`, or releases it.
+pub fn Store.set_hold(mut s: Store, session: str, reason: Option<str>) -> Queue needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    write(mut s.db, { mut db =>
+        need_session(mut db, session)?
+        let q = read_queue(mut db, session)?
+        if q.held != reason {
+            q.held = reason.clone()
+            write_queue(mut db, session, mut q)?
+        }
+        q
+    })?
+}
+
+/// Holds every queue that could run. A daemon calls this when it starts, so that work left
+/// by the last one waits for the user. Returns the session IDs.
+pub fn Store.hold_stranded(mut s: Store) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    write(mut s.db, { mut db =>
+        let ids: Vec<str> = []
+        for r in rows(mut db, RUNNABLE)? { ids.push(row_text(r, 0)?) }
+        for id in ids {
+            let q = read_queue(mut db, id)?
+            q.held = .Some("daemon_restart")
+            write_queue(mut db, id, mut q)?
+        }
+        ids
+    })?
+}
+
+priv const RUNNABLE: str = "SELECT DISTINCT i.session_id FROM inputs i JOIN sessions s ON s.id = i.session_id LEFT JOIN queues q ON q.session_id = i.session_id WHERE i.phase = 'queued' AND q.held_reason IS NULL ORDER BY i.session_id"
+
+/// Sessions with an input that can run now.
+pub fn Store.runnable_sessions(mut s: Store) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<str> = []
+    for r in rows(mut s.db, RUNNABLE)? { ids.push(row_text(r, 0)?) }
+    ids
+}

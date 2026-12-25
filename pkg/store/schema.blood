@@ -1,0 +1,163 @@
+/// The database schema. Python Yoke's `yoke.db` differs; `import_python` reads that.
+namespace store
+
+/// "YKBD": tells this database from Python Yoke's, which leaves the field at zero.
+priv const APPLICATION_ID: u64 = 0x594b_4244
+priv const SCHEMA_VERSION: u64 = 1
+
+priv const SEARCH_TABLE: str = "CREATE VIRTUAL TABLE session_search USING fts5(title, text, tokenize = 'unicode61')"
+
+priv const SCHEMA: str = """
+    CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        origin TEXT NOT NULL,
+        workspace TEXT,
+        title TEXT,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        archived_at TEXT,
+        provider TEXT,
+        model TEXT,
+        effort TEXT,
+        context_window INTEGER,
+        leaf_id TEXT,
+        tree_rev INTEGER NOT NULL DEFAULT 0,
+        rev INTEGER NOT NULL DEFAULT 1,
+        entry_seq INTEGER NOT NULL DEFAULT 0,
+        entry_count INTEGER NOT NULL DEFAULT 0,
+        message_bytes INTEGER NOT NULL DEFAULT 0,
+        context_usage TEXT,
+        active_skills TEXT NOT NULL DEFAULT '[]',
+        skill_dirs TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_user_at TEXT,
+        import_hold INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX sessions_by_activity ON sessions (updated_at);
+    CREATE INDEX sessions_by_workspace ON sessions (workspace, updated_at);
+
+    CREATE TABLE blobs (
+        sha256 TEXT PRIMARY KEY NOT NULL,
+        data BLOB NOT NULL,
+        size INTEGER NOT NULL,
+        images TEXT
+    );
+    CREATE TABLE blob_refs (
+        parent TEXT NOT NULL REFERENCES blobs (sha256) ON DELETE CASCADE,
+        child TEXT NOT NULL REFERENCES blobs (sha256),
+        PRIMARY KEY (parent, child)
+    ) WITHOUT ROWID;
+    CREATE INDEX blob_refs_by_child ON blob_refs (child);
+
+    CREATE TABLE entries (
+        session_id TEXT NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        id TEXT NOT NULL,
+        parent_id TEXT,
+        kind TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        body TEXT NOT NULL REFERENCES blobs (sha256),
+        metadata TEXT REFERENCES blobs (sha256),
+        rev INTEGER NOT NULL,
+        PRIMARY KEY (session_id, seq)
+    ) WITHOUT ROWID;
+    CREATE UNIQUE INDEX entries_by_id ON entries (session_id, id);
+    CREATE INDEX entries_by_body ON entries (body);
+    CREATE INDEX entries_by_metadata ON entries (metadata);
+
+    CREATE TABLE search_docs (
+        rowid INTEGER PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        entry_id TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX search_docs_by_entry ON search_docs (session_id, entry_id);
+
+    CREATE TABLE inputs (
+        session_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        prompt TEXT NOT NULL,
+        attachments TEXT NOT NULL DEFAULT '[]',
+        continuation INTEGER NOT NULL DEFAULT 0,
+        skill TEXT,
+        delivery TEXT NOT NULL,
+        client_id TEXT,
+        created_at TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        position INTEGER,
+        pause_cause TEXT,
+        turn_id INTEGER,
+        outcome TEXT,
+        settled_at TEXT,
+        PRIMARY KEY (session_id, id)
+    ) WITHOUT ROWID;
+    CREATE INDEX inputs_by_phase ON inputs (session_id, phase);
+    CREATE TABLE queues (
+        session_id TEXT PRIMARY KEY,
+        revision INTEGER NOT NULL DEFAULT 0,
+        input_revision INTEGER NOT NULL DEFAULT 0,
+        held_reason TEXT,
+        pending_images TEXT NOT NULL DEFAULT '[]'
+    );
+
+    CREATE TABLE uploads (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        name TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        sha256 TEXT NOT NULL REFERENCES blobs (sha256),
+        expires_at TEXT NOT NULL,
+        durable INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX uploads_by_blob ON uploads (sha256);
+
+    CREATE TABLE usage_events (
+        event_id TEXT PRIMARY KEY,
+        completed_at TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT,
+        surface TEXT,
+        session_id TEXT,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        cached_tokens INTEGER,
+        data TEXT NOT NULL
+    );
+    CREATE INDEX usage_by_time ON usage_events (completed_at);
+    CREATE INDEX usage_by_session ON usage_events (session_id, completed_at);
+    """
+
+/// Creates the schema in an empty database, or checks that this release can use it.
+priv fn prepare_schema(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if is_empty(mut db)? {
+        // Two processes may get here together; the write lock picks one.
+        write(mut db, { mut db =>
+            if is_empty(mut db)? {
+                exec(mut db, SCHEMA)?
+                exec(mut db, SEARCH_TABLE)?
+                exec(mut db, "PRAGMA application_id = $APPLICATION_ID")?
+                exec(mut db, "PRAGMA user_version = $SCHEMA_VERSION")?
+            }
+        })?
+    }
+    check_schema(mut db)?
+}
+
+priv fn is_empty(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { Error } {
+    number(mut db, "SELECT count(*) FROM sqlite_master")? == 0
+}
+
+priv fn check_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    let version = number(mut db, "PRAGMA user_version")?
+    if number(mut db, "PRAGMA application_id")? != APPLICATION_ID {
+        fail not_ours()
+    }
+    if version != SCHEMA_VERSION {
+        fail .WrongSchema { message: "The database uses schema version $version, but this release supports $SCHEMA_VERSION." }
+    }
+}
+
+priv fn not_ours() -> Error {
+    Error.WrongSchema { message: "This is not a yoke-blood session database. Import a Python Yoke database instead of opening it." }
+}

@@ -1,0 +1,106 @@
+/// Token usage records and uploaded files.
+namespace store
+
+/// One finished model request. Deleting the session keeps it.
+pub struct UsageRecord {
+    provider: str
+    model: Option<str> = .None
+    /// `None` when the provider reported nothing.
+    usage: Option<yoke.Usage> = .None
+    surface: Option<str> = .None
+    session_id: Option<str> = .None
+    /// Extra text members for the record, such as `call_kind`.
+    details: Vec<(str, str)> = []
+}
+
+pub struct UsageEvent {
+    event_id: str
+    completed_at: str
+    provider: str
+    model: Option<str>
+    session_id: Option<str>
+    input_tokens: Option<u64>
+    output_tokens: Option<u64>
+    cached_tokens: Option<u64>
+    /// The whole record as a JSON object.
+    data: str
+}
+
+pub fn Store.record_usage(mut s: Store, u: UsageRecord) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let id = random_hex(16)?
+    let at = now()
+    let o = yoke.Obj.new().num("schema_version", 1).str("event_id", id).str("completed_at", at)
+    if u.surface is .Some(x) { o = o.str("surface", x) }
+    if u.session_id is .Some(x) { o = o.str("session_id", x) }
+    for d in u.details { o = o.str(d.0, d.1) }
+    o = opt_field(o.str("provider", u.provider), "model", u.model).bool("usage_reported", u.usage.is_some())
+    let data = o.raw("usage", match u.usage { .Some(x) => usage_json(x), .None => "{}" }).done()
+    write(mut s.db, { mut db =>
+        insert_usage(mut db, UsageEvent {
+            event_id: id.clone(), completed_at: at.clone(), provider: u.provider.clone(), model: u.model.clone(), session_id: u.session_id.clone(),
+            input_tokens: match u.usage { .Some(x) => .Some(x.input), .None => .None },
+            output_tokens: match u.usage { .Some(x) => .Some(x.output), .None => .None },
+            cached_tokens: match u.usage { .Some(x) => .Some(x.cached), .None => .None }, data: data.clone(),
+        }, u.surface)?
+    })?
+}
+
+priv fn insert_usage(mut db: bsqlite.Database, e: UsageEvent, surface: Option<str>) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut db, "INSERT OR IGNORE INTO usage_events (event_id, completed_at, provider, model, surface, session_id, input_tokens, output_tokens, cached_tokens, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        text(e.event_id), text(e.completed_at), text(e.provider), opt_text(e.model), opt_text(surface), opt_text(e.session_id),
+        opt_int(e.input_tokens), opt_int(e.output_tokens), opt_int(e.cached_tokens), text(e.data),
+    ])?
+}
+
+pub struct UsageFilter {
+    provider: Option<str> = .None
+    session: Option<str> = .None
+    /// A timestamp.
+    since: Option<str> = .None
+}
+
+/// Usage records, oldest first.
+pub fn Store.usage(mut s: Store, f: UsageFilter = UsageFilter {}) -> Vec<UsageEvent> needs { std.sys.Fs } fails { Error } {
+    let where: Vec<str> = []
+    let values: Vec<bsqlite.OwnedVal> = []
+    for c in [("provider = ?", f.provider.clone()), ("session_id = ?", f.session.clone()), ("completed_at >= ?", f.since.clone())] {
+        if c.1 is .Some(v) {
+            where.push(c.0.clone())
+            values.push(text(v))
+        }
+    }
+    let out: Vec<UsageEvent> = []
+    each<Error>(mut s.db, "SELECT event_id, completed_at, provider, model, session_id, input_tokens, output_tokens, cached_tokens, data FROM usage_events${where_clause(where)} ORDER BY completed_at, event_id", values, { r =>
+        out.push(UsageEvent {
+            event_id: row_text(r, 0)?, completed_at: row_text(r, 1)?, provider: row_text(r, 2)?, model: row_opt_text(r, 3)?,
+            session_id: row_opt_text(r, 4)?, input_tokens: row_opt_int(r, 5)?, output_tokens: row_opt_int(r, 6)?,
+            cached_tokens: row_opt_int(r, 7)?, data: row_text(r, 8)?,
+        })
+    })?
+    out
+}
+
+pub struct Upload { id: str, session_id: Option<str>, name: str, mime: str, size: u64, expires_at: str, durable: bool }
+
+/// Stores an uploaded file. One that is not `durable` may be deleted after `expires_at`.
+pub fn Store.add_upload(mut s: Store, u: Upload, data: [u8]) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    write(mut s.db, { mut db => insert_upload(mut db, u, put_blob(mut db, data)?)? })?
+}
+
+priv fn insert_upload(mut db: bsqlite.Database, u: Upload, sha: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut db, "INSERT OR IGNORE INTO uploads (id, session_id, name, mime, size, sha256, expires_at, durable) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [text(u.id), opt_text(u.session_id), text(u.name), text(u.mime), int(u.size), text(sha), text(u.expires_at), flag(u.durable)])?
+}
+
+pub fn Store.upload(mut s: Store, id: str) -> Option<(Upload, Vec<u8>)> needs { std.sys.Fs } fails { Error } {
+    let r = first(mut s.db, """
+        SELECT u.id, u.session_id, u.name, u.mime, u.size, u.expires_at, u.durable, u.sha256, b.data, b.images
+        FROM uploads u LEFT JOIN blobs b ON b.sha256 = u.sha256 WHERE u.id = ?
+        """, [text(id)])? ?? return .None
+    let u = Upload {
+        id: row_text(r, 0)?, session_id: row_opt_text(r, 1)?, name: row_text(r, 2)?, mime: row_text(r, 3)?,
+        size: row_int(r, 4)?, expires_at: row_text(r, 5)?, durable: row_int(r, 6)? != 0,
+    }
+    let b = stored_blob(r, 7, "Upload $id")? ?? fail corrupt("Upload $id has no data.")
+    .Some((u, blob_bytes(mut s.db, b.sha, b.data, b.images)?))
+}

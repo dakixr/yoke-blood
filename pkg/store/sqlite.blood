@@ -1,0 +1,179 @@
+/// Statements, rows and transactions over `bsqlite`.
+namespace store
+
+priv const BUSY_MS: i64 = 5_000
+
+priv fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+priv fn int(n: u64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n.to_i64()) }
+priv fn flag(b: bool) -> bsqlite.OwnedVal { bsqlite.OwnedVal.bool(b) }
+
+priv fn opt_text(s: Option<str>) -> bsqlite.OwnedVal {
+    match s { .Some(x) => bsqlite.OwnedVal.text(x), .None => .Null }
+}
+
+priv fn opt_int(n: Option<u64>) -> bsqlite.OwnedVal {
+    match n { .Some(x) => int(x), .None => .Null }
+}
+
+/// One result row. The accessors fail when a column has the wrong type.
+priv struct Row { cells: Vec<bsqlite.OwnedVal> }
+
+priv fn cell(r: Row, i: u64) -> view bsqlite.OwnedVal fails { Error } {
+    match r.cells.get_view(i) { .Some(v) => v, .None => fail corrupt("A row has too few columns.") }
+}
+
+priv fn row_opt_text(r: Row, i: u64) -> Option<str> fails { Error } {
+    match cell(r, i)? {
+        .Null => .None,
+        .Text(b) => .Some(utf8(b)?),
+        _ => fail corrupt("Column $i does not hold text."),
+    }
+}
+
+priv fn row_text(r: Row, i: u64) -> str fails { Error } {
+    row_opt_text(r, i)? ?? fail corrupt("Column $i is unexpectedly NULL.")
+}
+
+priv fn row_opt_int(r: Row, i: u64) -> Option<u64> fails { Error } {
+    match cell(r, i)? {
+        .Null => .None,
+        .Int(n) => if n >= 0 { .Some(n.to_u64()) } else { fail corrupt("Column $i is negative.") },
+        _ => fail corrupt("Column $i does not hold an integer."),
+    }
+}
+
+priv fn row_int(r: Row, i: u64) -> u64 fails { Error } {
+    row_opt_int(r, i)? ?? fail corrupt("Column $i is unexpectedly NULL.")
+}
+
+/// Text or blob bytes: Python Yoke's oldest schemas mix the two.
+priv fn row_bytes(r: Row, i: u64) -> [u8] from { r } fails { Error } {
+    match cell(r, i)? {
+        .Text(b) | .Blob(b) => b.view_of(),
+        _ => fail corrupt("Column $i does not hold bytes."),
+    }
+}
+
+priv fn utf8(b: [u8]) -> str fails { Error } {
+    std.text.from_utf8_slice(b) catch { _ => fail corrupt("Stored text is not UTF-8.") }
+}
+
+priv fn run(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal> = []) -> u64
+    needs { std.sys.Fs } fails { Error } {
+    match (try db.exec_params(sql, params.view_of())) {
+        .Ok(n) => n.to_u64(),
+        .Err(e) => fail sqlite_error(e, brief(sql)),
+    }
+}
+
+/// Calls `on_row` for each result. The rows are never all in memory.
+priv fn each<E>(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>, on_row: |Row| -> () fails E)
+    needs { std.sys.Fs } fails { Error, E } {
+    let st = db.prepare(sql) catch { e => fail sqlite_error(e, brief(sql)) }
+    {
+        errdefer abandon(move st, mut db)
+        pump<E>(mut st, mut db, sql, params, on_row)?
+    }
+    match move bsqlite.Statement.finish(move st, mut db) {
+        .Closed => (),
+        .Failed(e) => fail sqlite_error(e, brief(sql)),
+        .WrongOwner(orphan) => abandon(move orphan, mut db),
+    }
+}
+
+priv fn pump<E>(mut st: bsqlite.Statement, mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>,
+    on_row: |Row| -> () fails E) needs { std.sys.Fs } fails { Error, E } {
+    for i in 0..params.len() {
+        st.bind((i + 1).to_u32(), params[i]) catch { e => fail sqlite_error(e, brief(sql)) }
+    }
+    while true {
+        let step = st.step(mut db) catch { e => fail sqlite_error(e, brief(sql)) }
+        if step is .Done { break }
+        let cells: Vec<bsqlite.OwnedVal> = []
+        for c in 0..st.column_count() {
+            cells.push((st.column(c) catch { e => fail sqlite_error(e, brief(sql)) }).to_owned())
+        }
+        on_row(Row { cells })?
+    }
+}
+
+priv fn abandon(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match move bsqlite.Statement.finish(move st, mut db) {
+        .Closed | .Failed(_) => (),
+        .WrongOwner(orphan) => match move bsqlite.Statement.release_closed(move orphan) {
+            .Some(stuck) => abandon(move stuck, mut db),
+            .None => (),
+        },
+    }
+}
+
+priv fn rows(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal> = []) -> Vec<Row>
+    needs { std.sys.Fs } fails { Error } {
+    match (try db.query_params(sql, params.view_of())) {
+        .Ok(rs) => rs.rows.map({ r => Row { cells: r.vals.clone() } }),
+        .Err(e) => fail sqlite_error(e, brief(sql)),
+    }
+}
+
+priv fn first(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal> = []) -> Option<Row>
+    needs { std.sys.Fs } fails { Error } {
+    let found = rows(mut db, sql, params)?
+    if found.len() == 0 { return .None }
+    .Some(found[0].clone())
+}
+
+priv fn number(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal> = []) -> u64
+    needs { std.sys.Fs } fails { Error } {
+    match first(mut db, sql, params)? { .Some(r) => row_opt_int(r, 0)? ?? 0, .None => 0 }
+}
+
+priv fn exec(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { Error } {
+    if (try db.exec(sql)) is .Err(e) { fail sqlite_error(e, brief(sql)) }
+}
+
+priv fn brief(sql: str) -> str {
+    let words = std.text.join(sql.split("\n").map({ l => l.trim().clone() }), " ")
+    if words.len() <= 60 { return words }
+    words[0..words.floor_char_boundary(60)].clone()
+}
+
+/// Runs `body` in one `BEGIN IMMEDIATE` transaction. Any failure rolls all of it back.
+priv fn write<T>(mut db: bsqlite.Database, body: |mut bsqlite.Database| -> T from { body } fails E) -> T
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, E } {
+    begin_writing(mut db)?
+    finish_transaction(mut db, body)?
+}
+
+/// Waits for the write lock here, not in bsqlite: its own wait keeps a read lock, which a
+/// `VACUUM` or a full checkpoint in another process waits for in turn, until one times out.
+priv fn begin_writing(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let deadline = std.sys.Clock.now() + BUSY_MS.to_u64() * 1_000_000
+    let pause: i64 = 1
+    db.set_busy_timeout(std.time.millis(0))
+    defer db.set_busy_timeout(std.time.millis(BUSY_MS))
+    while (try db.exec("BEGIN IMMEDIATE")) is .Err(e) {
+        if e != .Busy { fail sqlite_error(e, "BEGIN IMMEDIATE") }
+        if std.sys.Clock.now() >= deadline { fail .Busy }
+        std.time.sleep(std.time.millis(pause))
+        pause = std.num.min(pause * 2, 20)
+    }
+}
+
+/// Runs `body` against one snapshot.
+priv fn read<T>(mut db: bsqlite.Database, body: |mut bsqlite.Database| -> T from { body } fails E) -> T
+    needs { std.sys.Fs } fails { Error, E } {
+    exec(mut db, "BEGIN")?
+    finish_transaction(mut db, body)?
+}
+
+priv fn finish_transaction<T>(mut db: bsqlite.Database, body: |mut bsqlite.Database| -> T from { body } fails E) -> T
+    needs { std.sys.Fs } fails { Error, E } {
+    let done = false
+    defer {
+        if !done && db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
+    }
+    let value = body(mut db)?
+    exec(mut db, "COMMIT")?
+    done = true
+    value
+}

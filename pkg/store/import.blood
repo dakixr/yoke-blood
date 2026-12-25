@@ -1,0 +1,264 @@
+/// One-way import from Python Yoke's `yoke.db`, schema versions 1 to 7.
+namespace store
+
+pub struct ImportReport {
+    imported: Vec<str> = []
+    /// Sessions this database already has.
+    skipped: Vec<str> = []
+    /// Sessions that could not be read, and why. Nothing of them was imported.
+    failed: Vec<(str, str)> = []
+    uploads: u64 = 0
+    usage_events: u64 = 0
+    /// Rows of the HTTP event journal, which is not imported.
+    events_left: u64 = 0
+}
+
+priv const PYTHON_SCHEMA: u64 = 7
+
+/// Imports every session, queue, upload and usage record. The source is only read, but
+/// always give this a copy, together with its `-wal` file: Yoke may be using the original.
+///
+/// Each session is one transaction, so an interrupted import can be run again.
+/// Inputs that were running are settled as recovered, and queues arrive on hold.
+pub fn Store.import_python(mut s: Store, path: str) -> ImportReport needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail invalid("Database does not exist: $path") }
+    let from = open_reader(path)?
+    defer bsqlite.Database.close(move from)
+    let r = ImportReport {}
+    read(mut from, { mut from =>
+        let version = number(mut from, "PRAGMA user_version")?
+        let tables = number(mut from, "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('sessions', 'entries', 'inputs', 'session_queues')")?
+        if number(mut from, "PRAGMA application_id")? != 0 || tables != 4 || version == 0 {
+            fail Error.WrongSchema { message: "$path is not a Python Yoke database." }
+        }
+        if version > PYTHON_SCHEMA {
+            fail Error.WrongSchema { message: "$path uses schema version $version, but this release imports up to $PYTHON_SCHEMA." }
+        }
+        for row in rows(mut from, "SELECT id FROM sessions ORDER BY created_at, id")? {
+            let id = row_text(row, 0)?
+            if has_session(mut s.db, id)? {
+                r.skipped.push(id)
+                continue
+            }
+            match (try write(mut s.db, { mut db => import_session(mut from, mut db, version, id)? })) {
+                .Ok(_) => r.imported.push(id),
+                .Err(e) => {
+                    // Only damaged data is worth stepping over.
+                    if !(e is .Corrupt(_) | .Invalid(_)) || s.db.is_poisoned() { fail e.clone() }
+                    r.failed.push((id, e.message()))
+                },
+            }
+        }
+        if version >= 2 {
+            r.uploads = import_uploads(mut from, mut s.db, version, mut r)?
+            r.usage_events = write(mut s.db, { mut db => import_usage(mut from, mut db)? })?
+        }
+        r.events_left = number(mut from, "SELECT count(*) FROM events")?
+    })?
+    r
+}
+
+/// The bytes of a Python blob. Columns: hash, data, manifest.
+priv fn python_blob(mut from: bsqlite.Database, r: Row, at: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let sha = row_text(r, at)?
+    if cell(r, at + 1)?.is_null() { fail corrupt("blob $sha is missing") }
+    blob_bytes(mut from, sha, row_bytes(r, at + 1)?, row_opt_text(r, at + 2)?)?
+}
+
+/// Selects one entry: id, parent, kind, time, metadata text, body blob, metadata blob.
+priv fn entry_query(version: u64) -> str {
+    let head = "SELECT e.id, e.parent_id, e.kind, e.created_at, e.metadata"
+    if version == 1 { return "$head, NULL, e.message, NULL, NULL, NULL, NULL FROM entries e WHERE e.session_id = ? AND e.seq = ?" }
+    let body = "LEFT JOIN blobs b ON b.sha256 = e.message_sha256"
+    if version < 4 { return "$head, e.message_sha256, b.data, NULL, NULL, NULL, NULL FROM entries e $body WHERE e.session_id = ? AND e.seq = ?" }
+    "$head, e.message_sha256, b.data, c.manifest, e.metadata_sha256, m.data, d.manifest FROM entries e $body LEFT JOIN blob_codecs c ON c.sha256 = e.message_sha256 LEFT JOIN blobs m ON m.sha256 = e.metadata_sha256 LEFT JOIN blob_codecs d ON d.sha256 = e.metadata_sha256 WHERE e.session_id = ? AND e.seq = ?"
+}
+
+priv fn import_session(mut from: bsqlite.Database, mut db: bsqlite.Database, version: u64, id: str) needs { std.sys.Fs } fails { Error } {
+    let r = first(mut from, """
+        SELECT origin, workspace, title, pinned, archived_at, provider, model, effort, context_window_tokens, leaf_id,
+        tree_rev, rev, context_usage, active_skills, skill_dirs, created_at, updated_at, last_user_at, entry_seq, entry_count
+        FROM sessions WHERE id = ?
+        """, [text(id)])? ?? fail corrupt("Session $id has no row.")
+    let created = row_opt_text(r, 15)? ?? row_opt_text(r, 16)? ?? "1970-01-01T00:00:00+00:00"
+    let info = SessionInfo {
+        id: id.clone(), origin: if version < 7 { inferred_origin(mut from, id, row_text(r, 0)?)? } else { row_text(r, 0)? },
+        workspace: row_opt_text(r, 1)?, title: normal_title(row_opt_text(r, 2)?), pinned: row_int(r, 3)? != 0,
+        archived_at: row_opt_text(r, 4)?, provider: row_opt_text(r, 5)?, model: row_opt_text(r, 6)?, effort: row_opt_text(r, 7)?,
+        context_window: row_opt_int(r, 8)?, tree_rev: row_int(r, 10)?, rev: std.num.max(row_int(r, 11)?, 1),
+        context_usage: row_opt_text(r, 12)?, active_skills: row_text(r, 13)?, skill_dirs: row_text(r, 14)?,
+        updated_at: row_opt_text(r, 16)? ?? created.clone(), created_at: created, last_user_at: row_opt_text(r, 17)?,
+    }
+    // Entries refer to the session row, so it goes first and gets its totals afterwards.
+    insert_session(mut db, info, true)?
+    let query = entry_query(version)
+    let entries: Vec<Entry> = []
+    let bytes: u64 = 0
+    for q in rows(mut from, "SELECT seq FROM entries WHERE session_id = ? ORDER BY seq", [text(id)])? {
+        let seq = row_int(q, 0)?
+        let row = first(mut from, query, [text(id), int(seq)])? ?? fail corrupt("Session $id has no entry $seq.")
+        let what = "Session $id entry ${row_text(row, 0)?}"
+        let raw = if version == 1 { row_bytes(row, 6)?.to_vec() } else {
+            python_blob(mut from, row, 5) catch { e => fail corrupt("$what: ${e.message()}") }
+        }
+        let e = Entry {
+            id: row_text(row, 0)?, parent_id: row_opt_text(row, 1)?, created_at: row_opt_text(row, 3)? ?? info.created_at.clone(),
+            kind: Kind.parse(row_text(row, 2)?) ?? fail corrupt("$what has an unknown kind."), message: .None,
+        }
+        let (message, metadata) = split_entry(raw, e.id)?
+        e.message = message
+        e.metadata = metadata
+        let override = if version >= 4 && !cell(row, 8)?.is_null() {
+            Option<str>.Some(utf8(python_blob(mut from, row, 8) catch { x => fail corrupt("$what: ${x.message()}") })?)
+        } else { row_opt_text(row, 4)? }
+        let sha: Option<str> = .None
+        if override is .Some(o) {
+            let _ = parse_json(o, "$what metadata")?
+            sha = .Some(put_blob(mut db, o)?)
+            e.metadata = o.clone()
+        }
+        if e.kind == .User && is_tool_image(entries, e)? { e.kind = .ToolContext }
+        bytes += raw.len()
+        insert_entry_row(mut db, id, e, put_blob(mut db, raw)?, sha, seq, info.rev)?
+        index_entry(mut db, id, e)?
+        // Only the shape of the tree and tool calls matter from here on.
+        if e.kind is .User | .ToolContext | .Assistant { e.message = .None }
+        entries.push(e)
+    }
+    if entries.len() != row_int(r, 19)? { fail corrupt("Session $id has ${entries.len()} entries but recorded ${row_int(r, 19)?}.") }
+    let leaf = row_opt_text(r, 9)?
+    if leaf.is_none() && entries.len() > 0 { leaf = .Some(entries[entries.len() - 1].id.clone()) }
+    let total = entries.len()
+    let _ = Tree.restore(entries, leaf)?
+    let _ = run(mut db, "UPDATE sessions SET leaf_id = ?, entry_seq = ?, entry_count = ?, message_bytes = ? WHERE id = ?",
+        [opt_text(leaf), int(row_int(r, 18)?), int(total), int(bytes), text(id)])?
+    import_queue(mut from, mut db, version, id)?
+}
+
+/// Releases before schema 7 recorded every import as `cli`. Only the creating client counts.
+priv fn inferred_origin(mut from: bsqlite.Database, id: str, stored: str) -> str needs { std.sys.Fs } fails { Error } {
+    if stored != "cli" { return stored.clone() }
+    let r = first(mut from, "SELECT data FROM events WHERE session_id = ? AND type = 'session.created' ORDER BY seq LIMIT 1", [text(id)])?
+        ?? return "unknown"
+    let v = parse_json(row_text(r, 0)?, "Session $id creation event")?
+    let known: Vec<str> = ["cli", "web", "acp", "sdk"]
+    let found: Vec<str> = []
+    if yoke.opt_str(v, "origin") is .Some(o) { found.push(o) }
+    for key in ["client", "client_session"] {
+        if v.get_view(key) is .Some(c) { if yoke.opt_str(c, "kind") is .Some(k) { found.push(k) } }
+    }
+    let out: str = "unknown"
+    for f in found {
+        if !known.contains(f) || f == out { continue }
+        if out != "unknown" { return "unknown" }
+        out = f.clone()
+    }
+    out
+}
+
+/// Whether a user entry is really an image that a tool added, as old releases stored it.
+priv fn is_tool_image(before: Vec<Entry>, e: Entry) -> bool fails { Error } {
+    let json = e.message.clone() ?? return false
+    if !json.contains("\"type\":\"image_url\"") && !json.contains("\"type\":\"local_image\"") { return false }
+    let above = e.parent_id.clone() ?? return false
+    let at = before.find_index({ b => b.id == above }) ?? return false
+    if before[at].kind != .ToolResult { return false }
+    let call = (before[at].to_message()? ?? return false).call_id
+    let parent = before[at].parent_id.clone()
+    while parent is .Some(p) {
+        at = before.find_index({ b => b.id == p }) ?? return false
+        if before[at].kind == .User { return false }
+        if before[at].kind == .AssistantToolCalls {
+            if before[at].to_message()? is .Some(m) {
+                for c in m.calls { if c.id == call { return c.name == "attach_image" || c.name == "image_generation" } }
+            }
+        }
+        parent = before[at].parent_id.clone()
+    }
+    false
+}
+
+priv fn import_queue(mut from: bsqlite.Database, mut db: bsqlite.Database, version: u64, id: str) needs { std.sys.Fs } fails { Error } {
+    let live = false
+    let q = Queue { revision: 0, input_revision: 0, held: .None, pending_images: "[]", items: [] }
+    for r in rows(mut from, "SELECT id, state, delivery, paused, position, prompt, admitted_seq, admission, pending FROM inputs WHERE session_id = ?", [text(id)])? {
+        let input = python_input(r)?
+        if input.phase.is_waiting() { live = true }
+        write_input(mut db, id, input)?
+    }
+    let extra = if version >= 6 { "held_reason, input_revision" } else { "NULL, 0" }
+    if first(mut from, "SELECT queue_rev, pending_images, $extra FROM session_queues WHERE session_id = ?", [text(id)])? is .Some(r) {
+        q.revision = row_int(r, 0)?
+        q.pending_images = row_text(r, 1)?
+        q.held = row_opt_text(r, 2)?
+        q.input_revision = row_int(r, 3)?
+    } else if !live { return }
+    if live && q.held.is_none() { q.held = .Some("imported") }
+    q.items = read_queue(mut db, id)?.items
+    write_queue(mut db, id, mut q)?
+}
+
+/// Older schemas spread an input over columns and two JSON payloads.
+priv fn python_input(r: Row) -> Input fails { Error } {
+    let id = row_text(r, 0)?
+    let a = parse_json(row_opt_text(r, 7)? ?? "{}", "Input $id")?
+    let p = parse_json(row_opt_text(r, 8)? ?? "{}", "Input $id")?
+    let main = if row_opt_text(r, 8)?.is_some() { p.clone() } else { a.clone() }
+    let state = row_opt_text(r, 1)? ?? "admitted"
+    let blocked = yoke.flag(a, "workspace_blocked")
+    let kind = if a.get_view("phase") is .Some(phase) { yoke.opt_str(phase, "kind") ?? "" } else if state == "removed" { "removed" }
+        else if yoke.flag(a, "settled") { "settled" } else if blocked || row_int(r, 3)? != 0 { "paused" }
+        else if state == "promoted" { "promoted" } else { "queued" }
+    let by_workspace = blocked || (yoke.opt_str(p, "pause_cause") ?? "") == "workspace"
+    let phase = match kind {
+        "queued" => Phase.Queued,
+        "paused" => Phase.Paused { cause: if by_workspace { .Workspace } else { .User } },
+        "removed" => Phase.Removed,
+        "settled" => Phase.Settled { outcome: outcome_of(yoke.opt_str(a, "outcome")), at: yoke.opt_str(a, "settled_at") ?? "" },
+        // Whoever was running it is another program.
+        "promoted" | "running" => Phase.Settled { outcome: .Recovered, at: "" },
+        other => fail corrupt("Input $id has the unknown phase `$other`."),
+    }
+    let created = yoke.opt_str(a, "time_created") ?? yoke.opt_str(p, "created_at") ?? ""
+    Input {
+        seq: row_opt_int(r, 6)? ?? 0, prompt: row_text(r, 5)?, continuation: yoke.flag(main, "continuation"),
+        attachments: match main.get_view("attachments") { .Some(list) => list.encode(), .None => "[]" },
+        skill: yoke.opt_str(main, "skill"), delivery: if (row_opt_text(r, 2)? ?? "queue") == "steer" { .Steer } else { .Queue },
+        client_id: yoke.opt_str(a, "client_id"), created_at: created, phase, position: row_opt_int(r, 4)? ?? yoke.opt_u64(a, "queue_position") ?? 0, id,
+    }
+}
+
+priv fn import_uploads(mut from: bsqlite.Database, mut db: bsqlite.Database, version: u64, mut report: ImportReport) -> u64
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let codec = if version >= 4 { ("c.manifest", "LEFT JOIN blob_codecs c ON c.sha256 = u.sha256") } else { ("NULL", "") }
+    let done: u64 = 0
+    for q in rows(mut from, "SELECT id FROM uploads WHERE durable != 0 ORDER BY id")? {
+        let id = row_text(q, 0)?
+        let r = first(mut from, "SELECT u.session_id, u.name, u.mime, u.size, u.expires_at, u.sha256, b.data, ${codec.0} FROM uploads u LEFT JOIN blobs b ON b.sha256 = u.sha256 ${codec.1} WHERE u.id = ?", [text(id)])? ?? continue
+        let u = Upload {
+            id: id.clone(), session_id: row_opt_text(r, 0)?, name: row_text(r, 1)?, mime: row_text(r, 2)?, size: row_int(r, 3)?,
+            expires_at: row_text(r, 4)?, durable: true,
+        }
+        match (try python_blob(mut from, r, 5)) {
+            .Ok(data) => {
+                write(mut db, { mut db => insert_upload(mut db, u, put_blob(mut db, data)?)? })?
+                done += 1
+            },
+            .Err(e) => report.failed.push(("upload $id", e.message())),
+        }
+    }
+    done
+}
+
+priv fn import_usage(mut from: bsqlite.Database, mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { Error } {
+    let n: u64 = 0
+    each<Error>(mut from, "SELECT event_id, completed_at, provider, model, surface, session_id, input_tokens, output_tokens, cached_tokens, data FROM usage_events", [], { r =>
+        insert_usage(mut db, UsageEvent {
+            event_id: row_text(r, 0)?, completed_at: row_text(r, 1)?, provider: row_text(r, 2)?, model: row_opt_text(r, 3)?,
+            session_id: row_opt_text(r, 5)?, input_tokens: row_opt_int(r, 6)?, output_tokens: row_opt_int(r, 7)?,
+            cached_tokens: row_opt_int(r, 8)?, data: row_text(r, 9)?,
+        }, row_opt_text(r, 4)?)?
+        n += 1
+    })?
+    n
+}

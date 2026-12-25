@@ -1,0 +1,305 @@
+namespace store
+
+priv fn user(s: str) -> yoke.Message { yoke.Message.user(s.clone()) }
+priv fn assistant(s: str) -> yoke.Message { yoke.Message { role: .Assistant, content: s.clone() } }
+priv fn calling(ids: Vec<str>) -> yoke.Message {
+    yoke.Message { role: .Assistant, calls: ids.map({ id => yoke.ToolCall { id: id.clone(), name: "read", arguments: "{}" } }) }
+}
+priv fn result(id: str, s: str) -> yoke.Message { yoke.Message { role: .Tool, content: s.clone(), call_id: id.clone() } }
+priv fn texts(t: Tree) -> str fails { Error } { std.text.join(t.messages()?.map({ m => m.content.clone() }), "|") }
+priv fn ids(p: Page) -> str { std.text.join(p.sessions.map({ l => l.info.id.clone() }), " ") }
+priv fn queued(q: Queue) -> str { std.text.join(q.items.map({ i => i.id.clone() }), " ") }
+
+priv const PIXEL: str = "data:image/png;base64,iVBORw0KGgo="
+
+test "store: a session survives saving, loading and reopening" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/new/s.db"
+        let id: str = ""
+        {
+            let s = Store.open(path)?
+            defer Store.close(move s)
+            let x = s.create(NewSession { title: .Some("  A   title "), workspace: .Some("/w") })?
+            id = x.info.id.clone()
+            assert is_session_id(id) && id.len() == 22
+            let _ = x.tree.append_message(user("hello \u{1F600}\n\"q\" \u{0} end"))?
+            let _ = x.tree.append_message(calling(["a", "b"]), Extra { usage: .Some(yoke.Usage { input: 5, output: 6, cached: 1 }) })?
+            assert (try x.tree.append_message(user("too early"))) is .Err(.Invalid(_))
+            assert (try x.tree.append_message(result("zz", "?"))) is .Err(.Invalid(_))
+            let _ = x.tree.append_message(yoke.Message { role: .Tool, content: "full", projected: "short", call_id: "b" })?
+            let _ = x.tree.append_message(result("a", "ra"))?
+            let _ = x.tree.append_message(assistant("done"))?
+            s.save(mut x)?
+            assert !x.tree.is_dirty() && x.info.entry_count == 5 && x.info.tree_rev == 1 && x.info.last_user_at.is_some()
+            s.save(mut x)?
+            assert x.info.tree_rev == 1
+        }
+        let s = Store.open_existing(path)?
+        defer Store.close(move s)
+        let y = s.load(id)?
+        assert y.info.title == .Some("A title")
+        let m = y.tree.messages()?
+        assert m.len() == 5 && m[0].content == "hello \u{1F600}\n\"q\" \u{0} end"
+        assert m[2].projected == "short" && m[2].content == "full" && m[1].calls.len() == 2
+        assert (try s.load("missing")) is .Err(.SessionNotFound(_))
+        assert (try s.create(NewSession { id: .Some(id) })) is .Err(.SessionExists(_))
+        assert (try s.create(NewSession { id: .Some("../x") })) is .Err(.Invalid(_))
+        assert check(path).ok()
+    }
+}
+
+test "store: a stale save conflicts, and a stale branch save keeps both branches" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let one = Store.open("${dir.path()}/s.db")?
+        defer Store.close(move one)
+        let two = Store.open("${dir.path()}/s.db")?
+        defer Store.close(move two)
+        let x = one.create(NewSession { id: .Some("s") })?
+        let _ = x.tree.append_message(user("root"))?
+        one.save(mut x)?
+        let y = two.load("s")?
+        let _ = x.tree.append_message(assistant("from one"))?
+        let _ = y.tree.append_message(assistant("from two"))?
+        one.save(mut x)?
+        assert (try two.save(mut y)) is .Err(.TreeConflict { .. })
+        assert y.tree.is_dirty() && y.tree.len() == 2
+        two.save_branch(mut y)?
+        assert y.tree.len() == 3 && texts(y.tree)? == "root|from two"
+        assert texts(one.load("s")?.tree)? == "root|from two"
+        // Metadata edits do not get in the way of a turn.
+        let _ = one.set_title("s", "renamed")?
+        let _ = y.tree.append_message(user("more"))?
+        two.save(mut y)?
+        assert y.info.title == .Some("renamed")
+    }
+}
+
+test "store: moving, labels and branch summaries" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = Store.open("${dir.path()}/s.db")?
+        defer Store.close(move s)
+        let x = s.create(NewSession {})?
+        let first = x.tree.append_message(user("first"))?
+        let answer = x.tree.append_message(assistant("answer"))?
+        let second = x.tree.append_message(user("second"))?
+        let _ = x.tree.append_message(assistant("reply"))?
+        s.save(mut x)?
+        assert x.tree.preview_move(second)?.abandoned.len() == 1
+        let moved = x.tree.move_to(second)?
+        assert moved.editor_text == .Some("second") && x.tree.leaf_id() == .Some(answer.clone())
+        s.save(mut x)?
+        assert texts(s.load(x.info.id)?.tree)? == "first|answer"
+        let _ = x.tree.append_message(user("other"))?
+        x.tree.set_label(answer, " fork\n point ")?
+        s.save(mut x)?
+        let _ = x.tree.move_to(second, "went nowhere")?
+        s.save(mut x)?
+        let y = s.load(x.info.id)?
+        assert texts(y.tree)? == "first|answer|Branch summary from the path you left:\n\nwent nowhere"
+        let nodes = y.tree.outline()?
+        assert nodes.len() == 6 && nodes[1].label == "fork point" && nodes[1].children == 3 && nodes[1].on_branch
+        assert nodes[2].depth == 2 && !nodes[2].on_branch && nodes[5].current && nodes[5].sibling == 2
+        // Before the first message there is nothing left to select.
+        let _ = y.tree.move_to(first)?
+        assert y.tree.leaf_id().is_none()
+        s.save(mut y)?
+        let z = s.load(x.info.id)?
+        assert z.tree.leaf_id().is_none() && z.tree.messages()?.len() == 0 && z.tree.len() == 6
+        assert (try z.tree.move_to("nope")) is .Err(.Invalid(_))
+        z.tree.set_label(answer, "")?
+        s.save(mut z)?
+        assert s.load(x.info.id)?.tree.outline()?[1].label == ""
+    }
+}
+
+test "store: checkpoints, interruptions and open calls" {
+    provide { std.sys.Host } {
+        let t = Tree.new()
+        assert (try t.append_checkpoint(Compaction { summary: "x" })) is .Err(.Invalid(_))
+        let _ = t.append_system("Active skill: demo")?
+        let _ = t.append_message(user("one"))?
+        let _ = t.append_message(calling(["a", "b"]))?
+        let _ = t.append_message(result("a", "ra"))?
+        t.interrupt(.Some(message_json(user("queued"))))?
+        let all = t.messages()?
+        assert all.len() == 7 && all[4].call_id == "b" && all[4].content.contains("\"cancelled\":true")
+        assert all[5].content == "queued" && all[6].content == yoke.INTERRUPTED && all[6].role == .System
+        let _ = t.append_checkpoint(Compaction { summary: "S1", retained: [message_json(user("keep"))], mid_turn: true })?
+        let _ = t.append_message(assistant("after"))?
+        assert texts(t)? == "Active skill: demo|keep|S1|after"
+        let c = t.checkpoint()? ?? fail corrupt("no checkpoint")
+        assert c.generation == 1 && c.mid_turn && c.retained.len() == 1
+        let _ = t.append_checkpoint(Compaction { summary: "S2" })?
+        assert texts(t)? == "Active skill: demo|S2" && (t.checkpoint()? ?? c).generation == 2
+        assert t.scrollback()?.entries.len() == 6
+        let short = t.scrollback(2)?
+        assert short.omitted == 4 && short.notice.starts_with("Showing the most recent 2 of 6 chat messages; 4 older")
+        let _ = t.append_message(calling(["z"]))?
+        assert t.close_open_calls("Tool call was incomplete when the session resumed.")? == 1
+        assert t.close_open_calls("again")? == 0
+    }
+}
+
+test "store: forks share text and images, and deleting one keeps the other" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = Store.open("${dir.path()}/s.db")?
+        defer Store.close(move s)
+        let x = s.create(NewSession { id: .Some("a"), title: .Some("Pelican") })?
+        let prompt = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"see\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"$PIXEL\"},\"label\":\"[Image 1]\"}]}"
+        let _ = x.tree.append_json(.User, prompt)?
+        let _ = x.tree.append_message(assistant("a zebra"))?
+        s.save(mut x)?
+        let before = number(mut s.db, "SELECT count(*) FROM blobs")?
+        assert before == 3 && number(mut s.db, "SELECT count(*) FROM blobs WHERE data LIKE '%iVBOR%'")? == 0
+        let f = s.fork("a", Fork { id: .Some("b"), workspace: .Some("/new") })?
+        assert f.title == .Some("Pelican (fork)") && f.entry_count == 2 && number(mut s.db, "SELECT count(*) FROM blobs")? == before
+        let y = s.load("b")?
+        assert y.tree.entries()[0].message == .Some(prompt.clone())
+        let _ = y.tree.append_message(user("only in b"))?
+        s.save(mut y)?
+        assert s.load("a")?.tree.len() == 2
+        assert ids(s.list(ListQuery { search: "zebra" })?) == "b a"
+        s.delete("a")?
+        s.compact()?
+        assert (try s.info("a")) is .Err(.SessionNotFound(_)) && s.load("b")?.tree.entries()[0].message == .Some(prompt)
+        assert ids(s.list(ListQuery { search: "zebra" })?) == "b"
+        assert (try s.fork("a")) is .Err(.SessionNotFound(_))
+        assert (try s.fork("b", Fork { leaf: .Some("nope") })) is .Err(.Invalid(_))
+        s.delete("b")?
+        s.compact()?
+        assert number(mut s.db, "SELECT count(*) FROM blobs")? == 0 && number(mut s.db, "SELECT count(*) FROM session_search")? == 0
+        assert check(s.path).ok()
+    }
+}
+
+test "store: lists filter, order and page" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = Store.open("${dir.path()}/s.db")?
+        defer Store.close(move s)
+        for n in ["a", "b", "c", "d", "e"] {
+            let _ = s.create(NewSession { id: .Some(n.clone()), workspace: .Some(if n < "c" { "/one" } else { "/two" }), title: .Some("title $n") })?
+        }
+        assert ids(s.list()?) == "e d c b a" && ids(s.list(ListQuery { oldest_first: true })?) == "a b c d e"
+        assert ids(s.list(ListQuery { workspace: .Some("/one") })?) == "b a"
+        let _ = s.set_pinned("b", true)?
+        let _ = s.set_archived("d", true)?
+        let p = s.list(ListQuery { pinned_first: true, limit: 2 })?
+        assert ids(p) == "b d" && p.more && p.total == 5
+        let rest = s.list(ListQuery { pinned_first: true, limit: 5, after: .Some("d") })?
+        assert ids(rest) == "e c a" && !rest.more
+        assert ids(s.list(ListQuery { archived: .Some(false), pinned: .Some(false) })?) == "e c a"
+        let found = s.list(ListQuery { search: "title", limit: 3 })?
+        assert found.total == 5 && found.sessions.len() == 3 && found.more && found.sessions[0].excerpt.starts_with("<mark>title</mark>")
+        let _ = s.set_title("a", "changed pelicans")?
+        assert ids(s.list(ListQuery { search: "PELICANS" })?) == "a" && s.list(ListQuery { search: "title a" })?.total == 0
+        assert (try s.list(ListQuery { after: .Some("zz") })) is .Err(.Invalid(_))
+        // Only old, unpinned sessions are pruned.
+        let _ = run(mut s.db, "UPDATE sessions SET updated_at = '2020-01-01T00:00:00+00:00' WHERE id IN ('a', 'b')")?
+        assert std.text.join(s.prune()?, " ") == "a" && ids(s.list(ListQuery { oldest_first: true, order: .Created })?) == "b c d e"
+    }
+}
+
+test "store: the queue keeps order, revisions and holds" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = Store.open("${dir.path()}/s.db")?
+        defer Store.close(move s)
+        let _ = s.create(NewSession { id: .Some("s") })?
+        for n in ["a", "b", "c"] { let _ = s.admit("s", NewInput { id: .Some(n.clone()), prompt: "do $n" })? }
+        let again = s.admit("s", NewInput { id: .Some("a"), prompt: "do a" })?
+        assert again.seq == 1 && s.queue("s")?.revision == 3
+        assert (try s.admit("s", NewInput { id: .Some("a"), prompt: "else" })) is .Err(.InputConflict(_))
+        assert (try s.admit("none", NewInput { prompt: "x" })) is .Err(.SessionNotFound(_))
+        assert (try s.edit_queue("s", 2, [.Remove("a")])) is .Err(.QueueConflict { expected: 2, actual: 3 })
+        assert queued(s.edit_queue("s", 3, [.MoveToStart("c"), .MoveAfter { id: "c", other: "a" }])?) == "a c b"
+        // One bad edit undoes the others.
+        assert (try s.edit_queue("s", 4, [.Remove("a"), .Remove("zz")])) is .Err(.Invalid(_))
+        assert queued(s.queue("s")?) == "a c b"
+        let q = s.edit_queue("s", 4, [.MoveBefore { id: "b", other: "a" }, .Pause { id: "b", paused: true }, .Deliver { id: "c", delivery: .Steer }])?
+        assert queued(q) == "b a c" && q.items[0].phase == Phase.Paused { cause: .User }
+        assert (s.promote_next("s", true)? ?? again).id == "c"
+        assert (try s.promote_next("s", true)) is .Err(.Invalid(_))
+        assert s.promote_next("s", false)?.is_none()
+        let _ = s.start_input("s", "c", 9)?
+        assert (try s.start_input("s", "c", 9)) is .Err(.Invalid(_))
+        assert (try s.relocate("s", "/new")) is .Err(.Invalid(_))
+        assert (s.unsettled_input("s")? ?? again).phase == Phase.Running { turn_id: 9 }
+        // A restart takes the input back up; then its directory disappears.
+        assert s.recover_input("s", "c")?.phase == .Promoted
+        let _ = s.block_input("s", "c")?
+        let held = s.queue("s")?
+        assert held.held == .Some("workspace_unavailable") && queued(held) == "b a c"
+        assert s.promote_next("s", true)?.is_none()
+        let _ = s.set_hold("s", .None)?
+        assert std.text.join(s.hold_stranded()?, " ") == "s" && s.runnable_sessions()?.len() == 0
+        let _ = s.edit_queue("s", held.revision, [], true)?
+        assert (s.promote_next("s", true)? ?? again).id == "a"
+        assert s.settle_input("s", "a", .Completed)?.phase is .Settled { .. }
+        assert (try s.settle_input("s", "a", .Completed)) is .Err(.Invalid(_))
+        assert s.live_inputs("s")?.len() == 2
+        let left = s.queue("s")?
+        let _ = s.edit_queue("s", left.revision, [.Remove("b"), .Remove("c")])?
+        assert s.relocate("s", "/new")?.workspace == .Some("/new")
+    }
+}
+
+test "store: usage and uploads" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = Store.open("${dir.path()}/s.db")?
+        defer Store.close(move s)
+        s.record_usage(UsageRecord { provider: "zai", model: .Some("glm"), usage: .Some(yoke.Usage { input: 10, output: 2, cached: 4 }), session_id: .Some("s"), details: [("call_kind", "model_iteration")] })?
+        s.record_usage(UsageRecord { provider: "codex" })?
+        let u = s.usage(UsageFilter { provider: .Some("zai") })?
+        assert u.len() == 1 && u[0].cached_tokens == .Some(4) && u[0].data.contains("\"call_kind\":\"model_iteration\"")
+        assert s.usage()?.len() == 2 && s.usage(UsageFilter { session: .Some("other") })?.len() == 0
+        let bytes: Vec<u8> = [0, 255, 7]
+        s.add_upload(Upload { id: "u", session_id: .None, name: "n", mime: "m", size: 3, expires_at: now(), durable: true }, bytes)?
+        s.compact()?
+        let (_, data) = s.upload("u")? ?? fail corrupt("no upload")
+        assert data == bytes && s.upload("v")?.is_none()
+    }
+}
+
+test "store: stored text is checked against its hash" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = Store.open("${dir.path()}/s.db")?
+        defer Store.close(move s)
+        let x = s.create(NewSession { id: .Some("s") })?
+        let _ = x.tree.append_message(user("exactly this"))?
+        s.save(mut x)?
+        let _ = run(mut s.db, "UPDATE blobs SET data = CAST(replace(CAST(data AS TEXT), 'exactly', 'roughly') AS BLOB)")?
+        assert (try s.load("s")) is .Err(.Corrupt(_)) && !check(s.path).ok()
+    }
+}
+
+test "store: titles" {
+    assert fallback_title("  fix\n the   bug ") == "fix the bug" && fallback_title(" \n") == "Untitled session"
+    let long: str = ""
+    for _i in 0..30 { long.push("caf\u{e9} ") }
+    assert yoke.char_count(fallback_title(long)) == 80 && fallback_title(long).ends_with("caf\u{e9} ca...")
+    assert generated_title("\n\n**\"Fix the login bug.\"**\nmore") == .Some("Fix the login bug")
+    assert generated_title("one two three four five six seven") == .Some("one two three four five six")
+    assert generated_title("  \n ** \n").is_none() && fork_title(.None).is_none()
+}
+
+test "store: times" {
+    assert format_time(std.time.Timestamp { ns: 1_700_000_000_123_456_789 }) == "2023-11-14T22:13:20.123456+00:00"
+    assert format_time(std.time.Timestamp { ns: 1_700_000_000_000_000_000 }) == "2023-11-14T22:13:20+00:00"
+    assert parse_time("2023-11-14T22:13:20.123456") == .Some(std.time.Timestamp { ns: 1_700_000_000_123_456_000 })
+    assert parse_time("yesterday").is_none()
+}

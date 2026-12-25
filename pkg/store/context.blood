@@ -1,0 +1,176 @@
+/// What a tree looks like to the model, to the terminal and to the tree view.
+namespace store
+
+/// One message of the model's context. `message` is JSON and can hold images.
+pub struct ContextItem { message: str, projected: str = "" }
+
+/// A parsed compaction checkpoint.
+pub struct Checkpoint { summary: str, generation: u64, mid_turn: bool, retained: Vec<str>, priv no_users: bool }
+
+priv fn parse_checkpoint(e: Entry) -> Checkpoint fails { Error } {
+    let v = parse_json(e.metadata, "Checkpoint ${e.id}")?
+    let summary = yoke.opt_str(v, "summary_text") ?? fail corrupt("Checkpoint `${e.id}` is invalid.")
+    let c = Checkpoint { summary, generation: 1, mid_turn: false, retained: [], no_users: false }
+    if v.get_view("metadata") is .Some(m) {
+        c.mid_turn = yoke.flag(m, "mid_turn")
+        c.generation = std.num.max(yoke.opt_u64(m, "generation") ?? 1, 1)
+    }
+    if v.get_view("compaction_handoff") is .Some(h) {
+        if h.is_object() {
+            c.generation = std.num.max(yoke.opt_u64(h, "generation") ?? 1, 1)
+            c.no_users = (yoke.opt_u64(h, "retained_user_messages") ?? 1) == 0
+            if h.get_view("retained_messages") is .Some(list) {
+                for i in 0..list.len() {
+                    if list.at_view(i) is .Some(m) { c.retained.push(m.encode()) }
+                }
+            }
+        }
+    }
+    c
+}
+
+/// The checkpoint that covers the selected branch.
+pub fn Tree.checkpoint(t: Tree) -> Option<Checkpoint> fails { Error } {
+    let path = path_to(t, t.leaf)
+    match last_checkpoint(t, path) { .Some(i) => .Some(parse_checkpoint(t.entries[path[i]])?), .None => .None }
+}
+
+priv fn last_checkpoint(t: Tree, path: Vec<u64>) -> Option<u64> {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if t.entries[path[i]].kind == .MemorySnapshot { return .Some(i) }
+    }
+    .None
+}
+
+/// The messages to send to the model: after a checkpoint, active skills, the retained
+/// messages and the summary replace everything before it.
+pub fn Tree.context(t: Tree) -> Vec<ContextItem> fails { Error } {
+    let path = path_to(t, t.leaf)
+    let out: Vec<ContextItem> = []
+    let start: u64 = 0
+    if last_checkpoint(t, path) is .Some(at) {
+        let e = t.entries[path[at]]
+        let c = parse_checkpoint(e)?
+        for i in 0..at {
+            let old = t.entries[path[i]]
+            if old.kind == .SkillEvent {
+                if old.message is .Some(m) { out.push(ContextItem { message: m.clone() }) }
+            }
+        }
+        for m in c.retained { out.push(ContextItem { message: m.clone() }) }
+        if c.retained.len() == 0 && !c.no_users {
+            for i in 0..at {
+                let old = t.entries[path[i]]
+                if !(old.kind is .User | .ToolContext) { continue }
+                if old.message is .Some(m) {
+                    if !is_memory_message(old)? { out.push(ContextItem { message: m.clone() }) }
+                }
+            }
+        }
+        let summary = e.message.clone() ?? message_json(yoke.Message { role: .Assistant, content: c.summary })
+        out.push(ContextItem { message: summary })
+        start = at + 1
+    }
+    for i in start..path.len() {
+        let e = t.entries[path[i]]
+        if e.kind is .Instruction | .MemorySnapshot | .CompactionSummary { continue }
+        if e.message is .Some(m) { out.push(ContextItem { message: m.clone(), projected: projection(e)? }) }
+    }
+    out
+}
+
+/// `context` as messages. Images become their labels.
+pub fn Tree.messages(t: Tree) -> Vec<yoke.Message> fails { Error } {
+    let out: Vec<yoke.Message> = []
+    for item in t.context()? { out.push(parse_message(item.message, item.projected)?) }
+    out
+}
+
+priv const MEMORY_PREFIX: str = "Another language model started to solve this problem and produced a summary of its work.\nUse this summary to continue the task without redoing already completed investigation.\nHere is the summary:\n"
+priv const OLD_MEMORY_PREFIX: str = "Conversation memory summary:\nAuto-compacted summary of earlier conversation. This is lossy; rely on later messages when conflicts exist.\n"
+
+/// Whether an entry is a summary that an old release stored as a user message.
+priv fn is_memory_message(e: Entry) -> bool fails { Error } {
+    let text = e.text()?
+    text.starts_with(MEMORY_PREFIX) || text.starts_with(OLD_MEMORY_PREFIX)
+}
+
+pub struct Scrollback { entries: Vec<Entry>, omitted: u64, notice: str }
+
+/// The latest `limit` chat messages of the branch, including those before a checkpoint.
+pub fn Tree.scrollback(t: Tree, limit: u64 = 400) -> Scrollback fails { Error } {
+    let path = path_to(t, t.leaf)
+    let shown: Vec<u64> = []
+    for i in 0..path.len() {
+        let e = t.entries[path[i]]
+        if !(e.kind is .User | .Assistant | .AssistantToolCalls | .ToolResult | .BranchSummary) || e.message.is_none() { continue }
+        if i > 0 && e.kind == .User && is_memory_message(e)? { continue }
+        shown.push(path[i])
+    }
+    let omitted = if shown.len() > limit { shown.len() - limit } else { 0 }
+    let entries: Vec<Entry> = []
+    for i in omitted..shown.len() { entries.push(t.entries[shown[i]].clone()) }
+    if omitted == 0 { return Scrollback { entries, omitted, notice: "" } }
+    let kept = if last_checkpoint(t, path).is_none() { " Older context is preserved in the session tree." }
+        else { " Older context is preserved in the session tree and its compaction summary remains in model context." }
+    let notice = "Showing the most recent ${commas(entries.len())} of ${commas(shown.len())} chat messages; ${commas(omitted)} older messages are hidden from startup scrollback.$kept Use /tree to inspect earlier history."
+    Scrollback { entries, omitted, notice }
+}
+
+priv fn commas(n: u64) -> str {
+    let digits = "$n"
+    let out: str = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// One line of the tree view.
+pub struct Node {
+    entry: Entry
+    label: str
+    depth: u64
+    /// Which root it descends from.
+    lineage: u64
+    sibling: u64
+    children: u64
+    on_branch: bool
+    current: bool
+}
+
+/// Every entry, parents before children and siblings in order.
+pub fn Tree.outline(t: Tree) -> Vec<Node> fails { Error } {
+    let children: Vec<Vec<u64>> = t.entries.map({ _ => Vec.new<u64>() })
+    let roots: Vec<u64> = []
+    for i in 0..t.entries.len() {
+        match t.entries[i].parent_id {
+            .Some(p) => { if t.index.lookup(p) is .Some(at) { children[at].push(i) } },
+            .None => roots.push(i),
+        }
+    }
+    let active: Set<u64> = Set.new()
+    for i in path_to(t, t.leaf) { let _ = active.insert(i) }
+    // (entry, depth, lineage, sibling), last one first.
+    let stack: Vec<(u64, u64, u64, u64)> = []
+    for k in 0..roots.len() { stack.push((roots[roots.len() - 1 - k], 0, roots.len() - 1 - k, roots.len() - 1 - k)) }
+    let out: Vec<Node> = []
+    while (try stack.pop()).ok() is .Some(next) {
+        let (i, depth, lineage, sibling) = next
+        let e = t.entries[i]
+        let label = if e.metadata.contains("\"label\"") { yoke.opt_str(parse_json(e.metadata, "Entry ${e.id}")?, "label") ?? "" } else { "" }
+        let below = children[i].clone()
+        out.push(Node {
+            entry: e.clone(), label, depth, lineage, sibling, children: below.len(),
+            on_branch: active.contains(i), current: t.leaf == .Some(e.id.clone()),
+        })
+        for k in 0..below.len() {
+            let at = below.len() - 1 - k
+            stack.push((below[at], depth + 1, lineage, at))
+        }
+    }
+    out
+}

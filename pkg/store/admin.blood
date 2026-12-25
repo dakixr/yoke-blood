@@ -1,0 +1,183 @@
+/// `db info`, `check`, `stats`, `backup` and `compact`.
+namespace store
+
+/// The outcome of `check`: lines to print, and the problems among them.
+pub struct CheckResult { lines: Vec<str>, problems: Vec<str> }
+
+pub fn CheckResult.ok(r: CheckResult) -> bool { r.problems.len() == 0 }
+
+/// Checks a database without changing it or creating it. Verifies the hash of every stored
+/// text and image unless `sample` limits how many.
+pub fn check(path: str, sample: Option<u64> = .None) -> CheckResult needs { std.sys.Fs, std.sys.Clock } {
+    let r = CheckResult { lines: ["Database: $path"], problems: [] }
+    if (try check_into(path, sample, mut r)) is .Err(e) { r.problems.push(e.message()) }
+    for p in r.problems { r.lines.push("Problem: $p") }
+    r.lines.push("Result: ${if r.ok() { "ok" } else { "FAILED" }} (${r.problems.len()} problems)")
+    r
+}
+
+priv fn check_into(path: str, sample: Option<u64>, mut r: CheckResult) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_reader(path)?
+    defer bsqlite.Database.close(move db)
+    read(mut db, { mut db =>
+        let found = rows(mut db, "PRAGMA integrity_check")?
+        let verdicts: Vec<str> = []
+        for row in found { verdicts.push(row_text(row, 0)?) }
+        if verdicts.len() == 1 && verdicts[0] == "ok" { r.lines.push("integrity_check: ok") }
+            else { for v in verdicts { r.problems.push("integrity_check: $v") } }
+        check_schema(mut db)?
+        r.lines.push("Schema: $SCHEMA_VERSION")
+        let broken = rows(mut db, "PRAGMA foreign_key_check")?
+        if broken.len() == 0 { r.lines.push("foreign keys: ok") } else { r.problems.push("foreign key violations: ${broken.len()}") }
+        for c in ORPHANS {
+            let n = number(mut db, c.1)?
+            if n > 0 { r.problems.push("${c.0}: $n") }
+        }
+        r.lines.push("references: checked")
+        let names: Vec<str> = []
+        // Text with images first, so that a small sample covers them.
+        for row in rows(mut db, "SELECT sha256 FROM blobs ORDER BY images IS NULL, sha256 LIMIT ?", [int(sample ?? 1_000_000_000)])? {
+            names.push(row_text(row, 0)?)
+        }
+        for sha in names {
+            if (try check_blob(mut db, sha)) is .Err(e) { r.problems.push(e.message()) }
+        }
+        r.lines.push("stored text and images: checked ${names.len()}")
+    })?
+}
+
+priv fn check_blob(mut db: bsqlite.Database, sha: str) needs { std.sys.Fs } fails { Error } {
+    let row = first(mut db, "SELECT data, images, size FROM blobs WHERE sha256 = ?", [text(sha)])? ?? fail corrupt("Blob $sha is not indexed.")
+    let raw = blob_bytes(mut db, sha, row_bytes(row, 0)?, row_opt_text(row, 1)?)?
+    if raw.len() != row_int(row, 2)? { fail corrupt("Blob $sha records the wrong size.") }
+}
+
+// bsqlite refuses a correlated subquery that compares two columns, so some of these join.
+priv const ORPHANS: [(str, str); 6] = [
+    ("entries whose parent is missing", "SELECT count(*) FROM entries e LEFT JOIN entries p ON p.session_id = e.session_id AND p.id = e.parent_id WHERE e.parent_id IS NOT NULL AND p.id IS NULL"),
+    ("sessions whose leaf is missing", "SELECT count(*) FROM sessions s LEFT JOIN entries e ON e.session_id = s.id AND e.id = s.leaf_id WHERE s.leaf_id IS NOT NULL AND e.id IS NULL"),
+    ("sessions with a wrong entry count", "SELECT count(*) FROM sessions s LEFT JOIN (SELECT session_id, count(*) AS n FROM entries GROUP BY session_id) c ON c.session_id = s.id WHERE s.entry_count != coalesce(c.n, 0)"),
+    ("inputs without a session", "SELECT count(*) FROM inputs i WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = i.session_id)"),
+    ("search documents without a session", "SELECT count(*) FROM search_docs d WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = d.session_id)"),
+    ("search documents without indexed text", "SELECT count(*) FROM search_docs d LEFT JOIN session_search f ON f.rowid = d.rowid WHERE f.rowid IS NULL"),
+]
+
+pub struct DatabaseInfo {
+    path: str
+    schema: u64
+    file_bytes: u64
+    wal_bytes: u64
+    page_size: u64
+    pages: u64
+    free_pages: u64
+    sessions: u64
+    entries: u64
+    inputs: u64
+}
+
+pub fn Store.database_info(mut s: Store) -> DatabaseInfo needs { std.sys.Fs } fails { Error } {
+    let path = s.path.clone()
+    read(mut s.db, { mut db => DatabaseInfo {
+        path: path.clone(), schema: SCHEMA_VERSION, file_bytes: file_size(path), wal_bytes: file_size("$path-wal"),
+        page_size: number(mut db, "PRAGMA page_size")?, pages: number(mut db, "PRAGMA page_count")?,
+        free_pages: number(mut db, "PRAGMA freelist_count")?, sessions: number(mut db, "SELECT count(*) FROM sessions")?,
+        entries: number(mut db, "SELECT count(*) FROM entries")?, inputs: number(mut db, "SELECT count(*) FROM inputs")?,
+    } })?
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 } }
+
+pub fn DatabaseInfo.lines(i: DatabaseInfo) -> Vec<str> {
+    [
+        "Path: ${i.path}",
+        "Schema version: ${i.schema}",
+        "Database size: ${human_bytes(i.file_bytes)}",
+        "WAL size: ${human_bytes(i.wal_bytes)}",
+        "Pages: ${i.pages} x ${i.page_size} B (${i.free_pages} free)",
+        "Sessions: ${i.sessions}",
+        "Entries: ${i.entries}",
+        "Inputs: ${i.inputs}",
+    ]
+}
+
+priv fn human_bytes(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    let units = ["KiB", "MiB", "GiB"]
+    let tenths = n * 10 / 1024
+    for i in 0..3 {
+        if tenths < 10240 || i == 2 { return "${tenths / 10}.${tenths % 10} ${units[i]}" }
+        tenths = tenths / 1024
+    }
+    "$n B"
+}
+
+/// The report of `db stats`. Entry sizes count shared text once per entry that uses it.
+pub fn Store.stats(mut s: Store) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out = s.database_info()?.lines()
+    read(mut s.db, { mut db =>
+        out.push("Rows by table:")
+        for t in ["sessions", "entries", "blobs", "blob_refs", "search_docs", "inputs", "queues", "uploads", "usage_events"] {
+            out.push("  $t: ${number(mut db, "SELECT count(*) FROM $t")?}")
+        }
+        out.push("Entries by kind (entries, bytes):")
+        for r in rows(mut db, "SELECT e.kind, count(*), coalesce(sum(b.size), 0) FROM entries e LEFT JOIN blobs b ON b.sha256 = e.body GROUP BY e.kind ORDER BY e.kind")? {
+            out.push("  ${row_text(r, 0)?}: ${row_int(r, 1)?}, ${row_int(r, 2)?}")
+        }
+        out.push("Stored text and images: ${number(mut db, "SELECT coalesce(sum(length(data)), 0) FROM blobs")?} bytes")
+        let images = "FROM blobs b WHERE EXISTS (SELECT 1 FROM blob_refs r WHERE r.child = b.sha256)"
+        out.push("Images: ${number(mut db, "SELECT count(*) $images")?}, ${number(mut db, "SELECT coalesce(sum(b.size), 0) $images")?} bytes")
+    })?
+    out
+}
+
+/// Deletes text nobody refers to, and returns free space to the file system.
+pub fn Store.compact(mut s: Store) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let _ = write(mut s.db, { mut db => collect_blobs(mut db)? })?
+    exec(mut s.db, "PRAGMA wal_checkpoint(TRUNCATE)")?
+    exec(mut s.db, "VACUUM")?
+    exec(mut s.db, "PRAGMA wal_checkpoint(TRUNCATE)")?
+}
+
+priv const TABLES: [(str, u64); 9] = [
+    ("sessions", 23), ("blobs", 4), ("blob_refs", 2), ("entries", 9), ("search_docs", 3), ("inputs", 16), ("queues", 5), ("uploads", 8), ("usage_events", 10),
+]
+
+/// Writes a compact copy of one consistent snapshot, checks it, and then gives it its name.
+/// Fails when `target` exists. Other processes can keep writing.
+pub fn Store.backup(mut s: Store, target: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    if std.sys.Fs.exists(target) ?? false { fail invalid("Backup target already exists: $target") }
+    let partial = "$target.partial-${random_hex(4)?}"
+    errdefer discard(partial)
+    copy_to(mut s, partial)?
+    let checked = check(partial)
+    if !checked.ok() { fail corrupt("The backup did not pass its check: ${checked.problems[0]}") }
+    if std.sys.Fs.exists(target) ?? false { fail invalid("Backup target already exists: $target") }
+    std.sys.Fs.rename(partial, target) catch { e => fail .Failed { message: "Could not create $target: $e" } }
+}
+
+priv fn discard(path: str) needs { std.sys.Fs } {
+    for p in [path.clone(), "$path-journal"] { let _ = try std.sys.Fs.remove(p) }
+}
+
+priv fn copy_to(mut s: Store, path: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let out = bsqlite.Database.open_rw_trusted(path) catch { e => fail sqlite_error(e, "creating $path") }
+    defer bsqlite.Database.close(move out)
+    prepare_schema(mut out)?
+    read(mut s.db, { mut db =>
+        write(mut out, { mut out =>
+            for t in TABLES {
+                copy_rows(mut db, mut out, "SELECT * FROM ${t.0}", "INSERT INTO ${t.0} VALUES (${std.text.join(Vec.filled<str>(t.1, "?"), ", ")})")?
+            }
+            copy_rows(mut db, mut out, "SELECT rowid, title, text FROM session_search", "INSERT INTO session_search (rowid, title, text) VALUES (?, ?, ?)")?
+            for t in TABLES {
+                if number(mut db, "SELECT count(*) FROM ${t.0}")? != number(mut out, "SELECT count(*) FROM ${t.0}")? {
+                    fail corrupt("The backup has the wrong number of ${t.0}.")
+                }
+            }
+        })?
+    })?
+}
+
+priv fn copy_rows(mut from: bsqlite.Database, mut to: bsqlite.Database, select: str, insert: str) needs { std.sys.Fs } fails { Error } {
+    each<Error>(mut from, select, [], { r => let _ = run(mut to, insert, r.cells)? })?
+}

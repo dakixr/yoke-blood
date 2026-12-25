@@ -1,0 +1,104 @@
+/// Full-text search over titles and what the user and the assistant wrote.
+///
+/// bsqlite has neither `bm25()` nor `snippet()`, so ranking and excerpts are done here.
+namespace store
+
+/// Index documents: one per entry with text, and one per title, whose entry ID is empty.
+priv fn index_document(mut db: bsqlite.Database, session: str, entry: str, title: str, body: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut db, "INSERT INTO search_docs (session_id, entry_id) VALUES (?, ?)", [text(session), text(entry)])?
+    let id = db.last_insert_rowid()
+    let _ = run(mut db, "INSERT INTO session_search (rowid, title, text) VALUES (?, ?, ?)",
+        [bsqlite.OwnedVal.Int(id), text(title), text(body)])?
+}
+
+priv fn index_entry(mut db: bsqlite.Database, session: str, e: Entry) needs { std.sys.Fs } fails { Error } {
+    let words = search_text(e)?
+    if words.trim().len() > 0 { index_document(mut db, session, e.id, "", words)? }
+}
+
+priv fn index_title(mut db: bsqlite.Database, session: str, title: Option<str>) needs { std.sys.Fs } fails { Error } {
+    remove_documents(mut db, "session_id = ? AND entry_id = ''", session)?
+    if title is .Some(t) { index_document(mut db, session, "", t, "")? }
+}
+
+priv fn index_fork(mut db: bsqlite.Database, source: str, target: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut db, "INSERT INTO search_docs (session_id, entry_id) SELECT ?, entry_id FROM search_docs WHERE session_id = ? AND entry_id != ''",
+        [text(target), text(source)])?
+    let _ = run(mut db, """
+        INSERT INTO session_search (rowid, title, text)
+        SELECT n.rowid, f.title, f.text FROM search_docs n
+        JOIN search_docs o ON o.session_id = ? AND o.entry_id = n.entry_id
+        JOIN session_search f ON f.rowid = o.rowid
+        WHERE n.session_id = ? AND n.entry_id != ''
+        """, [text(source), text(target)])?
+}
+
+priv fn unindex_session(mut db: bsqlite.Database, session: str) needs { std.sys.Fs } fails { Error } {
+    remove_documents(mut db, "session_id = ?", session)?
+}
+
+/// One row at a time: with `IN (SELECT ...)`, bsqlite reads the whole index.
+priv fn remove_documents(mut db: bsqlite.Database, which: str, session: str) needs { std.sys.Fs } fails { Error } {
+    for r in rows(mut db, "SELECT rowid FROM search_docs WHERE $which", [text(session)])? {
+        let _ = run(mut db, "DELETE FROM session_search WHERE rowid = ?", [int(row_int(r, 0)?)])?
+    }
+    let _ = run(mut db, "DELETE FROM search_docs WHERE $which", [text(session)])?
+}
+
+/// Builds the search index again from the sessions. `check` cannot see damage inside the index.
+pub fn Store.rebuild_search(mut s: Store) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    write(mut s.db, { mut db =>
+        exec(mut db, "DROP TABLE session_search")?
+        exec(mut db, "DELETE FROM search_docs")?
+        exec(mut db, SEARCH_TABLE)?
+        for r in rows(mut db, "SELECT id, title FROM sessions")? {
+            let id = row_text(r, 0)?
+            index_title(mut db, id, row_opt_text(r, 1)?)?
+            for e in load_entries(mut db, id)? { index_entry(mut db, id, e)? }
+        }
+    })?
+}
+
+/// The words of a query. Punctuation and FTS operators have no meaning.
+priv fn query_words(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    for c in query.chars() {
+        if std.text.is_alphanumeric(c) { std.text.push_char(mut word, c) } else if word.len() > 0 {
+            out.push(word)
+            word = ""
+        }
+    }
+    if word.len() > 0 { out.push(word) }
+    out
+}
+
+priv struct Hit { session: str, score: f64, excerpt: str }
+
+/// The best document of each session that has every word in one title or message.
+priv fn search_hits(mut db: bsqlite.Database, query: str) -> Map<str, Hit> needs { std.sys.Fs } fails { Error } {
+    let best: Map<str, Hit> = Map.new()
+    let words = query_words(query)
+    if words.len() == 0 { return best }
+    let total = number(mut db, "SELECT count(*) FROM search_docs")?
+    let terms: Vec<Term> = []
+    for w in words {
+        let n = number(mut db, "SELECT count(*) FROM session_search WHERE session_search MATCH ?", [text("\"$w\"")])?
+        if n == 0 { return best }
+        terms.push(Term { word: fold(w), weight: rarity(total, n) })
+    }
+    let all = std.text.join(words.map({ w => "\"$w\"" }), " AND ")
+    each<Error>(mut db, """
+        SELECT d.session_id, f.title, f.text FROM session_search f JOIN search_docs d ON d.rowid = f.rowid
+        WHERE f.session_search MATCH ?
+        """, [text(all)], { r =>
+        let session = row_text(r, 0)?
+        let title = row_text(r, 1)?
+        let body = if title.len() > 0 { title.clone() } else { row_text(r, 2)? }
+        let tokens = tokenize(body)
+        let score = relevance(tokens, terms, title.len() > 0)
+        let better = match best.get_view(session) { .Some(h) => score > h.score, .None => true }
+        if better { best.insert(session.clone(), Hit { session, score, excerpt: excerpt(body, tokens, terms) }) }
+    })?
+    best
+}

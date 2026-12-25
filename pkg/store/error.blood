@@ -1,0 +1,48 @@
+/// What can go wrong with the session database.
+namespace store
+
+@derive(Eq, Show) pub enum Error {
+    SessionNotFound { id: str },
+    SessionExists { id: str },
+    /// The stored tree moved on since this session was loaded. Load it again.
+    TreeConflict { id: str, expected: u64, actual: u64 },
+    QueueConflict { expected: u64, actual: u64 },
+    /// An input ID was reused with different content.
+    InputConflict { id: str },
+    /// The caller asked for something that does not exist or is not allowed.
+    Invalid { message: str },
+    /// Stored data does not decode, or does not match its hash.
+    Corrupt { message: str },
+    /// Another process held the write lock for the whole busy timeout.
+    Busy,
+    WrongSchema { message: str },
+    /// The database or the system failed. Close the store and open it again before retrying.
+    Failed { message: str },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .SessionNotFound(id) => "Session not found: $id",
+        .SessionExists(id) => "Session already exists: $id",
+        .TreeConflict { id, expected, actual } => "Session $id tree changed (expected revision $expected, found $actual).",
+        .QueueConflict { expected, actual } => "Queue changed since revision $expected (now $actual).",
+        .InputConflict(id) => "Input $id was already used with different admission data.",
+        .Invalid(message) => message.clone(),
+        .Corrupt(message) => message.clone(),
+        .Busy => "The database is locked by another process. Close other writers, then retry.",
+        .WrongSchema(message) => message.clone(),
+        .Failed(message) => message.clone(),
+    }
+}
+
+priv fn invalid(message: str) -> Error { Error.Invalid { message: message.clone() } }
+priv fn corrupt(message: str) -> Error { Error.Corrupt { message: message.clone() } }
+
+priv fn sqlite_error(e: bsqlite.Error, doing: str) -> Error {
+    let what = "${bsqlite.error_text(e)} ($doing)"
+    match e {
+        .Busy => .Busy,
+        .Corrupt | .Truncated | .InvalidHeader => .Corrupt { message: what },
+        _ => .Failed { message: what },
+    }
+}

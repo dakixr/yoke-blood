@@ -1,0 +1,144 @@
+/// Renaming, pinning, forking and deleting sessions.
+namespace store
+
+/// Writes metadata columns. This never conflicts with a turn that is being saved.
+priv fn patch(mut s: Store, id: str, assignments: str, values: Vec<bsqlite.OwnedVal>) -> SessionInfo
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let params = values.clone()
+    params.push(text(id))
+    write(mut s.db, { mut db =>
+        if run(mut db, "UPDATE sessions SET $assignments, rev = rev + 1 WHERE id = ?", params)? == 0 {
+            fail Error.SessionNotFound { id: id.clone() }
+        }
+        find_info(mut db, id)?
+    })?
+}
+
+/// Sets the title. A blank one removes it.
+pub fn Store.set_title(mut s: Store, id: str, title: str) -> SessionInfo needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let name = normal_title(.Some(title.clone()))
+    let at = now()
+    write(mut s.db, { mut db =>
+        if run(mut db, "UPDATE sessions SET title = ?, updated_at = ?, rev = rev + 1 WHERE id = ?", [opt_text(name), text(at), text(id)])? == 0 {
+            fail Error.SessionNotFound { id: id.clone() }
+        }
+        index_title(mut db, id, name)?
+        find_info(mut db, id)?
+    })?
+}
+
+/// Pinned sessions are not deleted by `prune`.
+pub fn Store.set_pinned(mut s: Store, id: str, pinned: bool) -> SessionInfo needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    patch(mut s, id, "pinned = ?", [flag(pinned)])?
+}
+
+pub fn Store.set_archived(mut s: Store, id: str, archived: bool) -> SessionInfo needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let at = now()
+    patch(mut s, id, "archived_at = ?, updated_at = ?", [if archived { text(at) } else { .Null }, text(at)])?
+}
+
+/// Records the model of the session. The old context usage no longer applies.
+pub fn Store.set_model(mut s: Store, id: str, provider: Option<str>, model: Option<str>, effort: Option<str>, context_window: Option<u64>) -> SessionInfo
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    patch(mut s, id, "provider = ?, model = ?, effort = ?, context_window = ?, context_usage = NULL, updated_at = ?",
+        [opt_text(provider), opt_text(model), opt_text(effort), opt_int(context_window), text(now())])?
+}
+
+/// `usage` is a JSON object.
+pub fn Store.set_context_usage(mut s: Store, id: str, usage: Option<str>) -> SessionInfo needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if usage is .Some(u) { let _ = parse_json(u, "Context usage")? }
+    patch(mut s, id, "context_usage = ?", [opt_text(usage)])?
+}
+
+/// Both are JSON arrays: the skills in use, and the directories that skills come from.
+pub fn Store.set_skills(mut s: Store, id: str, active: str, dirs: str) -> SessionInfo needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let _ = parse_json(active, "The skill list")?
+    let _ = parse_json(dirs, "The skill directory list")?
+    patch(mut s, id, "active_skills = ?, skill_dirs = ?", [text(active), text(dirs)])?
+}
+
+/// Binds the session to another directory. Refused while it has queued or running input.
+pub fn Store.relocate(mut s: Store, id: str, workspace: str) -> SessionInfo needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let at = now()
+    write(mut s.db, { mut db =>
+        if number(mut db, "SELECT count(*) FROM inputs WHERE session_id = ? AND phase NOT IN ('settled', 'removed')", [text(id)])? > 0 {
+            fail invalid("Session $id has queued or running input. Stop the work and clear the queue first.")
+        }
+        if run(mut db, "UPDATE sessions SET workspace = ?, updated_at = ?, rev = rev + 1 WHERE id = ?", [text(workspace), text(at), text(id)])? == 0 {
+            fail Error.SessionNotFound { id: id.clone() }
+        }
+        find_info(mut db, id)?
+    })?
+}
+
+pub struct Fork {
+    id: Option<str> = .None
+    workspace: Option<str> = .None
+    title: Option<str> = .None
+    /// The entry to continue from. The source's own leaf when empty.
+    leaf: Option<str> = .None
+}
+
+/// Copies a session under a new ID. Both share the stored text and images.
+pub fn Store.fork(mut s: Store, source: str, f: Fork = Fork {}) -> SessionInfo
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let id = f.id.clone() ?? new_session_id()?
+    check_session_id(id)?
+    let at = now()
+    write(mut s.db, { mut db =>
+        if has_session(mut db, id)? { fail Error.SessionExists { id: id.clone() } }
+        let old = find_info(mut db, source)?
+        let leaf = if f.leaf.is_some() { f.leaf.clone() } else { old.leaf_id.clone() }
+        if leaf is .Some(l) {
+            if number(mut db, "SELECT count(*) FROM entries WHERE session_id = ? AND id = ?", [text(source), text(l)])? == 0 {
+                fail invalid("Entry $l is not in session $source.")
+            }
+        }
+        let title = if normal_title(f.title) is .Some(t) { Option<str>.Some(t) } else { fork_title(old.title) }
+        insert_session(mut db, SessionInfo {
+            id: id.clone(), workspace: if f.workspace.is_some() { f.workspace.clone() } else { old.workspace.clone() },
+            title, pinned: false, archived_at: .None, leaf_id: leaf,
+            tree_rev: 1, rev: 1, context_usage: .None, created_at: at.clone(), updated_at: at.clone(), ..old
+        })?
+        let _ = run(mut db, """
+            INSERT INTO entries (session_id, seq, id, parent_id, kind, created_at, body, metadata, rev)
+            SELECT ?, seq, id, parent_id, kind, created_at, body, metadata, 1 FROM entries WHERE session_id = ?
+            """, [text(id), text(source)])?
+        let _ = run(mut db, "UPDATE sessions SET entry_seq = (SELECT s.entry_seq FROM sessions s WHERE s.id = ?) WHERE id = ?",
+            [text(source), text(id)])?
+        index_fork(mut db, source, id)?
+        find_info(mut db, id)?
+    })?
+}
+
+priv fn delete_rows(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { Error } {
+    unindex_session(mut db, id)?
+    for table in ["inputs", "queues", "entries"] {
+        let _ = run(mut db, "DELETE FROM $table WHERE session_id = ?", [text(id)])?
+    }
+    let _ = run(mut db, "DELETE FROM sessions WHERE id = ?", [text(id)])?
+}
+
+/// Deletes a session. Usage records stay. `compact` or `prune` frees the space.
+pub fn Store.delete(mut s: Store, id: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    write(mut s.db, { mut db =>
+        if !has_session(mut db, id)? { fail Error.SessionNotFound { id: id.clone() } }
+        delete_rows(mut db, id)?
+    })?
+}
+
+/// Deletes unpinned sessions with no activity for `days`, and text nobody refers to.
+/// Imported sessions count from their first use here. Returns the deleted IDs.
+pub fn Store.prune(mut s: Store, days: u64 = 30) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let cutoff = std.sys.Clock.wall().ns - days.to_i64() * 86_400_000_000_000
+    write(mut s.db, { mut db =>
+        let gone: Vec<str> = []
+        for r in rows(mut db, "SELECT id, updated_at FROM sessions WHERE pinned = 0 AND import_hold = 0")? {
+            let at = parse_time(row_text(r, 1)?) ?? continue
+            if at.ns < cutoff { gone.push(row_text(r, 0)?) }
+        }
+        for id in gone { delete_rows(mut db, id)? }
+        let _ = collect_blobs(mut db)?
+        gone
+    })?
+}

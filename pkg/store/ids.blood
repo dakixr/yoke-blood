@@ -1,0 +1,54 @@
+/// Identifiers and timestamps, in the forms Python Yoke writes.
+namespace store
+
+/// Now, as `2026-11-17T14:30:22.123456+00:00`.
+pub fn now() -> str needs { std.sys.Clock } { format_time(std.sys.Clock.wall()) }
+
+pub fn format_time(t: std.time.Timestamp) -> str {
+    let micros = (t.ns / 1000) % 1_000_000
+    if micros < 0 { micros += 1_000_000 }
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: t.ns / 1000 * 1000 - micros * 1000 })
+    let out: str = whole[0..whole.len() - 1].clone()
+    if micros > 0 {
+        let digits = "${1_000_000 + micros}"
+        out.push(".${digits[1..7]}")
+    }
+    out.push("+00:00")
+    out
+}
+
+/// Reads a stored timestamp. One without a zone is UTC.
+pub fn parse_time(s: str) -> Option<std.time.Timestamp> {
+    match (try std.time.parse_rfc3339(s)) {
+        .Ok(t) => .Some(t),
+        .Err(_) => (try std.time.parse_rfc3339("${s}Z")).ok(),
+    }
+}
+
+priv fn random_hex(bytes: u64) -> str needs { std.sys.Random } fails { Error } {
+    let raw = try { std.sys.Random.bytes(bytes)? } catch { _ => fail .Failed { message: "The system has no random bytes." } }
+    std.enc.hex_str(raw)
+}
+
+pub fn new_entry_id() -> str needs { std.sys.Random } fails { Error } { random_hex(8)? }
+
+/// The UTC start time and six random hex digits, such as `20261117-143022-a1b2c3`.
+pub fn new_session_id() -> str needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let t = now()
+    "${t[0..4]}${t[5..7]}${t[8..10]}-${t[11..13]}${t[14..16]}${t[17..19]}-${random_hex(3)?}"
+}
+
+pub fn is_session_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 64 || !std.text.is_ascii_alnum(id.byte(0)) { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+priv fn check_session_id(id: str) fails { Error } {
+    if !is_session_id(id) {
+        fail invalid("Session id must start with an alphanumeric character and use only letters, numbers, dot, underscore, or dash.")
+    }
+}

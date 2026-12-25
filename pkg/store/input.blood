@@ -1,0 +1,110 @@
+/// One submitted prompt and the phases it goes through.
+namespace store
+
+/// `Steer` joins the running turn. `Queue` waits for it to end.
+@derive(Copy, Eq, Show) pub enum Delivery { Steer, Queue }
+
+pub fn Delivery.name(d: Delivery) -> str { match d { .Steer => "steer", .Queue => "queue" } }
+
+@derive(Copy, Eq, Show) pub enum PauseCause { User, Workspace }
+
+@derive(Copy, Eq, Show) pub enum Outcome { Completed, Stopped, Failed, Recovered }
+
+pub fn Outcome.name(o: Outcome) -> str {
+    match o { .Completed => "completed", .Stopped => "stopped", .Failed => "failed", .Recovered => "recovered" }
+}
+
+@derive(Eq, Show) pub enum Phase {
+    Queued,
+    Paused { cause: PauseCause },
+    /// Taken from the queue for a turn that has not started.
+    Promoted,
+    Running { turn_id: u64 },
+    Settled { outcome: Outcome, at: str },
+    Removed,
+}
+
+pub fn Phase.name(p: Phase) -> str {
+    match p {
+        .Queued => "queued", .Paused(_) => "paused", .Promoted => "promoted",
+        .Running(_) => "running", .Settled { .. } => "settled", .Removed => "removed",
+    }
+}
+
+pub fn Phase.is_waiting(p: Phase) -> bool { p is .Queued | .Paused(_) }
+pub fn Phase.is_active(p: Phase) -> bool { p is .Promoted | .Running(_) }
+
+@derive(Eq) pub struct Input {
+    id: str
+    /// Order of admission within the session.
+    seq: u64
+    prompt: str
+    /// A JSON array of `{"uri", "name", "mime"}` objects.
+    attachments: str
+    continuation: bool
+    skill: Option<str>
+    delivery: Delivery
+    client_id: Option<str>
+    created_at: str
+    phase: Phase
+    /// Its place in the queue, or the place it had when it was promoted.
+    position: u64
+}
+
+priv const INPUT_COLUMNS: str = "id, seq, prompt, attachments, continuation, skill, delivery, client_id, created_at, phase, position, pause_cause, turn_id, outcome, settled_at"
+
+priv fn input_of(r: Row) -> Input fails { Error } {
+    let id = row_text(r, 0)?
+    let phase = match row_text(r, 9)? {
+        "queued" => Phase.Queued,
+        "paused" => Phase.Paused { cause: if (row_opt_text(r, 11)? ?? "user") == "workspace" { .Workspace } else { .User } },
+        "promoted" => Phase.Promoted,
+        "running" => Phase.Running { turn_id: row_opt_int(r, 12)? ?? 0 },
+        "settled" => Phase.Settled { outcome: outcome_of(row_opt_text(r, 13)?), at: row_opt_text(r, 14)? ?? "" },
+        "removed" => Phase.Removed,
+        other => fail corrupt("Input $id has the unknown phase `$other`."),
+    }
+    Input {
+        id, seq: row_int(r, 1)?, prompt: row_text(r, 2)?, attachments: row_text(r, 3)?, continuation: row_int(r, 4)? != 0,
+        skill: row_opt_text(r, 5)?, delivery: if row_text(r, 6)? == "steer" { .Steer } else { .Queue },
+        client_id: row_opt_text(r, 7)?, created_at: row_text(r, 8)?, phase, position: row_opt_int(r, 10)? ?? 0,
+    }
+}
+
+priv fn outcome_of(name: Option<str>) -> Outcome {
+    match name ?? "" { "completed" => .Completed, "stopped" => .Stopped, "failed" => .Failed, _ => .Recovered }
+}
+
+priv fn write_input(mut db: bsqlite.Database, session: str, i: Input) needs { std.sys.Fs } fails { Error } {
+    let cause: Option<str> = .None
+    let turn: Option<u64> = .None
+    let outcome: Option<str> = .None
+    let settled: Option<str> = .None
+    match i.phase {
+        .Paused(c) => cause = .Some(match c { .User => "user", .Workspace => "workspace" }),
+        .Running(t) => turn = .Some(t),
+        .Settled { outcome: o, at } => {
+            outcome = .Some(o.name())
+            settled = .Some(at.clone())
+        },
+        _ => (),
+    }
+    let _ = run(mut db, """
+        INSERT OR REPLACE INTO inputs (session_id, $INPUT_COLUMNS) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, [text(session), text(i.id), int(i.seq), text(i.prompt), text(i.attachments), flag(i.continuation), opt_text(i.skill),
+        text(i.delivery.name()), opt_text(i.client_id), text(i.created_at), text(i.phase.name()), int(i.position), opt_text(cause),
+        opt_int(turn), opt_text(outcome), opt_text(settled)])?
+}
+
+priv fn read_inputs(mut db: bsqlite.Database, session: str, which: str) -> Vec<Input> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Input> = []
+    for r in rows(mut db, "SELECT $INPUT_COLUMNS FROM inputs WHERE session_id = ? AND $which", [text(session)])? { out.push(input_of(r)?) }
+    out
+}
+
+priv fn find_input(mut db: bsqlite.Database, session: str, id: str) -> Option<Input> needs { std.sys.Fs } fails { Error } {
+    match first(mut db, "SELECT $INPUT_COLUMNS FROM inputs WHERE session_id = ? AND id = ?", [text(session), text(id)])? {
+        .Some(r) => .Some(input_of(r)?),
+        .None => .None,
+    }
+}

@@ -1,0 +1,151 @@
+/// Content-addressed bytes. Equal content is stored once, across entries and forks.
+///
+/// Images inside JSON are cut out and stored as binary blobs of their own. The row's hash
+/// always names the complete text, and `images` lists where each image goes back in.
+namespace store
+
+priv struct Splice { at: u64, sha: str }
+priv struct Encoded { template: std.bytes.Bytes, splices: Vec<Splice>, images: Vec<Vec<u8>> }
+
+priv fn sha256_hex(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+/// Stores `raw` and returns its hash.
+priv fn put_blob(mut db: bsqlite.Database, raw: [u8]) -> str needs { std.sys.Fs } fails { Error } {
+    let sha = sha256_hex(raw)
+    if number(mut db, "SELECT count(*) FROM blobs WHERE sha256 = ?", [text(sha)])? > 0 { return sha }
+    let e = cut_images(raw)
+    if e.splices.len() == 0 {
+        insert_blob(mut db, sha, raw, raw.len, .None)?
+        return sha
+    }
+    for i in 0..e.images.len() {
+        if number(mut db, "SELECT count(*) FROM blobs WHERE sha256 = ?", [text(e.splices[i].sha)])? == 0 {
+            insert_blob(mut db, e.splices[i].sha, e.images[i], e.images[i].len(), .None)?
+        }
+    }
+    let list = e.splices.map({ s => "[${s.at},\"${s.sha}\"]" })
+    insert_blob(mut db, sha, e.template.view_of(), raw.len, .Some(yoke.json_list(list)))?
+    for s in e.splices {
+        let _ = run(mut db, "INSERT OR IGNORE INTO blob_refs VALUES (?, ?)", [text(sha), text(s.sha)])?
+    }
+    sha
+}
+
+priv fn insert_blob(mut db: bsqlite.Database, sha: str, data: [u8], size: u64, images: Option<str>)
+    needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut db, "INSERT INTO blobs (sha256, data, size, images) VALUES (?, ?, ?, ?)",
+        [text(sha), bsqlite.OwnedVal.blob(data), int(size), opt_text(images)])?
+}
+
+/// Finds string tokens that hold a canonical base64 image. Anything else stays in the text.
+priv fn cut_images(raw: [u8]) -> Encoded {
+    let e = Encoded { template: std.bytes.Bytes.new(), splices: [], images: [] }
+    if std.bytes.find(raw, 0, raw.len, "\"data:image/") == raw.len { return e }
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < raw.len {
+        let open = std.bytes.find_byte(raw, at, raw.len, '"')
+        if open == raw.len { break }
+        let end = string_end(raw, open + 1)
+        if end >= raw.len { break }
+        if image_payload(raw[open + 1..end]) is .Some(offset) {
+            let start = open + 1 + offset
+            let data = std.enc.base64_decode_vec(raw[start..end], .Standard) ?? []
+            if data.len() > 0 && std.bytes.eq(std.enc.base64_str(data, .Standard), raw[start..end]) {
+                e.template.push_bytes(raw[copied..start])
+                e.splices.push(Splice { at: e.template.len(), sha: sha256_hex(data) })
+                e.images.push(data)
+                copied = end
+            }
+        }
+        at = end + 1
+    }
+    e.template.push_bytes(raw[copied..raw.len])
+    e
+}
+
+/// The offset of the closing quote, or the length when there is none.
+priv fn string_end(raw: [u8], from: u64) -> u64 {
+    let at = from
+    while at < raw.len {
+        at = std.json.find_escape(raw, at)
+        if at >= raw.len || raw[at] == '"' { return std.num.min(at, raw.len) }
+        at += if raw[at] == '\\' { 2 } else { 1 }
+    }
+    raw.len
+}
+
+/// Where the base64 starts in `data:image/...;base64,...`.
+priv fn image_payload(token: [u8]) -> Option<u64> {
+    let lead: [u8] = "data:image/"
+    if token.len < lead.len || !std.bytes.eq(token[0..lead.len], lead) { return .None }
+    let mark: [u8] = ";base64,"
+    let at = std.bytes.find(token, 0, token.len, mark)
+    if at == token.len || std.bytes.find_byte(token, 0, at, '\\') != at { return .None }
+    .Some(at + mark.len)
+}
+
+/// The complete bytes of a stored blob, checked against its hash.
+priv fn blob_bytes(mut db: bsqlite.Database, sha: str, data: [u8], images: Option<str>) -> Vec<u8>
+    needs { std.sys.Fs } fails { Error } {
+    let .Some(list) = images else {
+        if sha256_hex(data) != sha { fail corrupt("Blob $sha does not match its hash.") }
+        return data.to_vec()
+    }
+    let parts = parse_splices(list)?
+    let found: Vec<Vec<u8>> = []
+    for s in parts {
+        let .Some(r) = first(mut db, "SELECT data FROM blobs WHERE sha256 = ?", [text(s.sha)])? else {
+            fail corrupt("Image blob ${s.sha} is missing.")
+        }
+        found.push(row_bytes(r, 0)?.to_vec())
+    }
+    join_images(sha, data, parts, found)?
+}
+
+priv fn join_images(sha: str, template: [u8], parts: Vec<Splice>, images: Vec<Vec<u8>>) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let copied: u64 = 0
+    for i in 0..parts.len() {
+        let at = parts[i].at
+        if at < copied || at > template.len { fail corrupt("Blob $sha has a bad image offset.") }
+        out.push_bytes(template[copied..at])
+        out.push_str(std.enc.base64_str(images[i], .Standard))
+        copied = at
+    }
+    out.push_bytes(template[copied..template.len])
+    if sha256_hex(out.view_of()) != sha { fail corrupt("Blob $sha does not match its hash.") }
+    out.into_vec()
+}
+
+/// Reads `[[offset, "sha256"], ...]`, the form Python Yoke's manifests use too.
+priv fn parse_splices(list: str) -> Vec<Splice> fails { Error } {
+    let v = std.json.Value.parse(list) catch { _ => fail corrupt("An image list is not JSON.") }
+    let out: Vec<Splice> = []
+    for i in 0..v.len() {
+        let pair = v.at_view(i) ?? fail corrupt("An image list is malformed.")
+        let at = pair.at_view(0) ?? fail corrupt("An image list is malformed.")
+        let sha = pair.at_view(1) ?? fail corrupt("An image list is malformed.")
+        let (.Some(offset), .Some(name)) = (at.as_u64(), sha.as_str()) else { fail corrupt("An image list is malformed.") }
+        out.push(Splice { at: offset, sha: name })
+    }
+    out
+}
+
+/// Deletes blobs that nothing refers to. Images go after the text that held them.
+priv fn collect_blobs(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { Error } {
+    let total: u64 = 0
+    while true {
+        // bsqlite can run this query, but not as part of the DELETE.
+        let unused = rows(mut db, """
+            SELECT b.sha256 FROM blobs b
+            WHERE NOT EXISTS (SELECT 1 FROM entries e WHERE e.body = b.sha256)
+            AND NOT EXISTS (SELECT 1 FROM entries m WHERE m.metadata = b.sha256)
+            AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.sha256 = b.sha256)
+            AND NOT EXISTS (SELECT 1 FROM blob_refs r WHERE r.child = b.sha256)
+            """)?
+        if unused.len() == 0 { return total }
+        for r in unused { total += run(mut db, "DELETE FROM blobs WHERE sha256 = ?", [text(row_text(r, 0)?)])? }
+    }
+    total
+}

@@ -1,0 +1,268 @@
+/// Sessions: their metadata, and saving and loading their trees.
+namespace store
+
+/// A session without its history.
+pub struct SessionInfo {
+    id: str
+    /// The client that created it: `cli`, `web`, `acp`, `sdk` or `unknown`.
+    origin: str = "cli"
+    workspace: Option<str> = .None
+    title: Option<str> = .None
+    pinned: bool = false
+    archived_at: Option<str> = .None
+    provider: Option<str> = .None
+    model: Option<str> = .None
+    effort: Option<str> = .None
+    context_window: Option<u64> = .None
+    leaf_id: Option<str> = .None
+    /// Goes up with every change to the tree. `Store.save` compares it.
+    tree_rev: u64 = 0
+    /// Goes up with every change to the session. Caches can key on it.
+    rev: u64 = 1
+    entry_count: u64 = 0
+    message_bytes: u64 = 0
+    /// A JSON object from the last turn.
+    context_usage: Option<str> = .None
+    /// JSON arrays.
+    active_skills: str = "[]"
+    skill_dirs: str = "[]"
+    created_at: str = ""
+    updated_at: str = ""
+    last_user_at: Option<str> = .None
+}
+
+pub struct Session { info: SessionInfo, tree: Tree }
+
+/// What a new session starts with. Every field can stay empty.
+pub struct NewSession {
+    id: Option<str> = .None
+    origin: str = "cli"
+    workspace: Option<str> = .None
+    title: Option<str> = .None
+    provider: Option<str> = .None
+    model: Option<str> = .None
+    effort: Option<str> = .None
+    context_window: Option<u64> = .None
+}
+
+priv const INFO_COLUMNS: str = "id, origin, workspace, title, pinned, archived_at, provider, model, effort, context_window, leaf_id, tree_rev, rev, entry_count, message_bytes, context_usage, active_skills, skill_dirs, created_at, updated_at, last_user_at"
+
+priv fn info_of(r: Row) -> SessionInfo fails { Error } {
+    SessionInfo {
+        id: row_text(r, 0)?, origin: row_text(r, 1)?, workspace: row_opt_text(r, 2)?, title: row_opt_text(r, 3)?,
+        pinned: row_int(r, 4)? != 0, archived_at: row_opt_text(r, 5)?, provider: row_opt_text(r, 6)?,
+        model: row_opt_text(r, 7)?, effort: row_opt_text(r, 8)?, context_window: row_opt_int(r, 9)?,
+        leaf_id: row_opt_text(r, 10)?, tree_rev: row_int(r, 11)?, rev: row_int(r, 12)?, entry_count: row_int(r, 13)?,
+        message_bytes: row_int(r, 14)?, context_usage: row_opt_text(r, 15)?, active_skills: row_text(r, 16)?,
+        skill_dirs: row_text(r, 17)?, created_at: row_text(r, 18)?, updated_at: row_text(r, 19)?, last_user_at: row_opt_text(r, 20)?,
+    }
+}
+
+/// Adds a session row and its title to the search index.
+priv fn insert_session(mut db: bsqlite.Database, i: SessionInfo, import_hold: bool = false) needs { std.sys.Fs } fails { Error } {
+    let marks = "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+    let _ = run(mut db, "INSERT INTO sessions ($INFO_COLUMNS, entry_seq, import_hold) VALUES ($marks, ?, ?)", [
+        text(i.id), text(i.origin), opt_text(i.workspace), opt_text(i.title), flag(i.pinned), opt_text(i.archived_at),
+        opt_text(i.provider), opt_text(i.model), opt_text(i.effort), opt_int(i.context_window), opt_text(i.leaf_id),
+        int(i.tree_rev), int(i.rev), int(i.entry_count), int(i.message_bytes), opt_text(i.context_usage),
+        text(i.active_skills), text(i.skill_dirs), text(i.created_at), text(i.updated_at), opt_text(i.last_user_at),
+        int(i.entry_count), flag(import_hold),
+    ])?
+    index_title(mut db, i.id, i.title)?
+}
+
+priv fn find_info(mut db: bsqlite.Database, id: str) -> SessionInfo needs { std.sys.Fs } fails { Error } {
+    match first(mut db, "SELECT $INFO_COLUMNS FROM sessions WHERE id = ?", [text(id)])? {
+        .Some(r) => info_of(r)?,
+        .None => fail .SessionNotFound { id: id.clone() },
+    }
+}
+
+priv fn has_session(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    number(mut db, "SELECT count(*) FROM sessions WHERE id = ?", [text(id)])? > 0
+}
+
+pub fn Store.exists(mut s: Store, id: str) -> bool needs { std.sys.Fs } fails { Error } { has_session(mut s.db, id)? }
+
+pub fn Store.info(mut s: Store, id: str) -> SessionInfo needs { std.sys.Fs } fails { Error } { find_info(mut s.db, id)? }
+
+pub fn Store.create(mut s: Store, n: NewSession) -> Session
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let at = now()
+    let info = SessionInfo {
+        id: n.id.clone() ?? new_session_id()?, origin: n.origin.clone(), workspace: n.workspace.clone(), title: normal_title(n.title),
+        provider: n.provider.clone(), model: n.model.clone(), effort: n.effort.clone(), context_window: n.context_window,
+        created_at: at.clone(), updated_at: at,
+    }
+    check_session_id(info.id)?
+    write(mut s.db, { mut db =>
+        if has_session(mut db, info.id)? { fail Error.SessionExists { id: info.id.clone() } }
+        insert_session(mut db, info)?
+    })?
+    Session { info, tree: Tree.new() }
+}
+
+// Entries -----------------------------------------------------------------------
+
+/// Adds entries after sequence `after`. Returns the bytes of text they hold.
+priv fn insert_entries(mut db: bsqlite.Database, session: str, entries: [Entry], after: u64, rev: u64) -> u64
+    needs { std.sys.Fs } fails { Error } {
+    let bytes: u64 = 0
+    for i in 0..entries.len {
+        let e = entries[i]
+        let raw = entry_json(e)
+        bytes += raw.len()
+        insert_entry_row(mut db, session, e, put_blob(mut db, raw)?, .None, after + i + 1, rev)?
+        index_entry(mut db, session, e)?
+    }
+    bytes
+}
+
+priv fn insert_entry_row(mut db: bsqlite.Database, session: str, e: Entry, body: str, metadata: Option<str>, seq: u64, rev: u64)
+    needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut db, "INSERT INTO entries (session_id, seq, id, parent_id, kind, created_at, body, metadata, rev) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        text(session), int(seq), text(e.id), opt_text(e.parent_id), text(e.kind.name()), text(e.created_at),
+        text(body), opt_text(metadata), int(rev),
+    ])?
+}
+
+priv struct StoredBlob { sha: str, data: Vec<u8>, images: Option<str> }
+
+/// Reads three columns. `None` when the first is NULL.
+priv fn stored_blob(r: Row, from: u64, what: str) -> Option<StoredBlob> fails { Error } {
+    let sha = row_opt_text(r, from)? ?? return .None
+    if cell(r, from + 1)?.is_null() { fail corrupt("$what points at the missing blob $sha.") }
+    .Some(StoredBlob { sha, data: row_bytes(r, from + 1)?.to_vec(), images: row_opt_text(r, from + 2)? })
+}
+
+priv struct StoredEntry { entry: Entry, body: StoredBlob, metadata: Option<StoredBlob> }
+
+priv fn load_entries(mut db: bsqlite.Database, session: str) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    let found: Vec<StoredEntry> = []
+    each<Error>(mut db, """
+        SELECT e.id, e.parent_id, e.kind, e.created_at, e.body, b.data, b.images, e.metadata, m.data, m.images
+        FROM entries e LEFT JOIN blobs b ON b.sha256 = e.body LEFT JOIN blobs m ON m.sha256 = e.metadata
+        WHERE e.session_id = ? ORDER BY e.seq
+        """, [text(session)], { r =>
+        let id = row_text(r, 0)?
+        let what = "Session $session entry $id"
+        let kind = Kind.parse(row_text(r, 2)?) ?? fail corrupt("$what has an unknown kind.")
+        let entry = Entry { id, parent_id: row_opt_text(r, 1)?, kind, created_at: row_text(r, 3)?, message: .None }
+        let body = stored_blob(r, 4, what)? ?? fail corrupt("$what has no body.")
+        found.push(StoredEntry { entry, body, metadata: stored_blob(r, 7, what)? })
+    })?
+    let out: Vec<Entry> = []
+    for f in found {
+        let e = f.entry.clone()
+        let what = "Session $session entry ${e.id}"
+        let raw = blob_bytes(mut db, f.body.sha, f.body.data, f.body.images) catch { x => fail corrupt("$what: ${x.message()}") }
+        let (message, metadata) = split_entry(raw, e.id)?
+        e.message = message
+        e.metadata = metadata
+        if f.metadata is .Some(m) {
+            e.metadata = utf8(blob_bytes(mut db, m.sha, m.data, m.images) catch { x => fail corrupt("$what: ${x.message()}") })?
+        }
+        out.push(e)
+    }
+    out
+}
+
+/// Loads a session and checks its tree and the hash of everything it stores.
+pub fn Store.load(mut s: Store, id: str) -> Session needs { std.sys.Fs } fails { Error } {
+    read(mut s.db, { mut db => load_session(mut db, id)? })?
+}
+
+priv fn load_session(mut db: bsqlite.Database, id: str) -> Session needs { std.sys.Fs } fails { Error } {
+    let info = find_info(mut db, id)?
+    let entries = load_entries(mut db, id)?
+    if entries.len() != info.entry_count {
+        fail corrupt("Session $id has ${entries.len()} entries but recorded ${info.entry_count}.")
+    }
+    let tree = Tree.restore(entries, info.leaf_id)?
+    Session { info, tree }
+}
+
+// Saving ------------------------------------------------------------------------
+
+/// Writes everything added to the tree since it was loaded or saved, all or nothing.
+///
+/// Fails with `TreeConflict` when another writer changed the stored tree first.
+pub fn Store.save(mut s: Store, mut session: Session) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let _ = save_tree(mut s, mut session, false)?
+}
+
+/// Like `save`, but keeps this branch when another writer changed the tree: both branches
+/// stay, this one is selected, and `session` is loaded again to include the other.
+/// Use it for finished turns, which must not be lost.
+pub fn Store.save_branch(mut s: Store, mut session: Session) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if save_tree(mut s, mut session, true)? {
+        let fresh = s.load(session.info.id)?
+        session.info = fresh.info
+        session.tree = fresh.tree
+    }
+}
+
+/// Returns whether the stored tree holds changes that `session` does not.
+priv fn save_tree(mut s: Store, mut session: Session, merge: bool) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !session.tree.is_dirty() { return false }
+    let id = session.info.id.clone()
+    let at = now()
+    let tree = session.tree
+    let known = session.info.tree_rev
+    let last_user = session.info.last_user_at.clone()
+    let (info, moved) = write(mut s.db, { mut db =>
+        let old = find_info(mut db, id)?
+        if old.tree_rev != known && !merge {
+            fail Error.TreeConflict { id: id.clone(), expected: known, actual: old.tree_rev }
+        }
+        let fresh = unsaved(tree)
+        check_parents(mut db, id, fresh)?
+        let rev = old.rev + 1
+        let after = number(mut db, "SELECT entry_seq FROM sessions WHERE id = ?", [text(id)])?
+        let bytes = insert_entries(mut db, id, fresh, after, rev)?
+        for e in edited_entries(tree) {
+            let sha = put_blob(mut db, e.metadata)?
+            let n = run(mut db, "UPDATE entries SET metadata = ?, rev = ? WHERE session_id = ? AND id = ?",
+                [text(sha), int(rev), text(id), text(e.id)])?
+            if n != 1 { fail corrupt("Entry ${e.id} is not in session $id.") }
+        }
+        let user = later(old.last_user_at, last_user)
+        for i in 0..fresh.len {
+            if fresh[i].kind == .User { user = later(user, .Some(fresh[i].created_at.clone())) }
+        }
+        let _ = run(mut db, """
+            UPDATE sessions SET leaf_id = ?, tree_rev = ?, rev = ?, entry_seq = ?, entry_count = entry_count + ?,
+            message_bytes = message_bytes + ?, updated_at = ?, last_user_at = ?, import_hold = 0 WHERE id = ?
+            """, [opt_text(tree.leaf_id()), int(old.tree_rev + 1), int(rev), int(after + fresh.len), int(fresh.len), int(bytes),
+            text(at), opt_text(user), text(id)])?
+        (find_info(mut db, id)?, old.tree_rev != known)
+    })?
+    mark_saved(mut session.tree)
+    session.info = info
+    moved
+}
+
+/// New entries may only hang from each other or from stored ones.
+priv fn check_parents(mut db: bsqlite.Database, session: str, fresh: [Entry]) needs { std.sys.Fs } fails { Error } {
+    let known: Set<str> = Set.new()
+    for i in 0..fresh.len {
+        if fresh[i].parent_id is .Some(p) {
+            if !known.contains(p) {
+                if number(mut db, "SELECT count(*) FROM entries WHERE session_id = ? AND id = ?", [text(session), text(p)])? == 0 {
+                    fail corrupt("Entry ${fresh[i].id} references the missing parent $p.")
+                }
+                let _ = known.insert(p.clone())
+            }
+        }
+        let _ = known.insert(fresh[i].id.clone())
+    }
+}
+
+priv fn later(a: Option<str>, b: Option<str>) -> Option<str> {
+    let .Some(x) = a else { return b.clone() }
+    let .Some(y) = b else { return a.clone() }
+    let .Some(tx) = parse_time(x) else { return b.clone() }
+    let .Some(ty) = parse_time(y) else { return a.clone() }
+    if ty.ns > tx.ns { b.clone() } else { a.clone() }
+}

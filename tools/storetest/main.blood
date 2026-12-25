@@ -1,0 +1,211 @@
+/// Drives `store` from the shell, for the checks in `run.py`.
+namespace storetest
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: storetest COMMAND DATABASE [ARGS...]")
+            return 2
+        }
+        try {
+            run(args[0], args[1], args.slice(2, args.len()))?
+            0
+        } catch {
+            std.sys.IoError { .. } => 3,
+            e => {
+                std.sys.Stdio.eprintln("${error_name(e)}: ${e.message()}")
+                1
+            },
+        }
+    }
+}
+
+priv fn error_name(e: store.Error) -> str {
+    match e {
+        .TreeConflict { .. } => "TreeConflict", .QueueConflict { .. } => "QueueConflict", .Corrupt(_) => "Corrupt",
+        .Busy => "Busy", .Failed(_) => "Failed", .WrongSchema(_) => "WrongSchema", _ => "Error",
+    }
+}
+
+priv fn arg(args: Vec<str>, i: u64) -> str { args.get_cloned(i) ?? "" }
+priv fn count(args: Vec<str>, i: u64) -> u64 { std.num.parse_u64(arg(args, i)) ?? 0 }
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn run(command: str, path: str, args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { store.Error, std.sys.IoError } {
+    if command == "check" {
+        let r = store.check(path)
+        for l in r.lines { say(l)? }
+        if !r.ok() { fail store.Error.Corrupt { message: "check failed" } }
+        return
+    }
+    if command == "hold" { return hold(path)? }
+    if command == "bench" { return bench(path, args)? }
+    let s = if command == "read" { store.Store.open_existing(path)? } else { store.Store.open(path)? }
+    defer store.Store.close(move s)
+    match command {
+        "create" => {
+            let made = s.create(store.NewSession { id: .Some(arg(args, 0)), workspace: .Some("/work"), title: .Some(arg(args, 1)) })?
+            say(made.info.id)?
+        },
+        "import" => {
+            let r = s.import_python(arg(args, 0))?
+            say("imported ${r.imported.len()} skipped ${r.skipped.len()} failed ${r.failed.len()} uploads ${r.uploads} usage ${r.usage_events} events ${r.events_left}")?
+            for f in r.failed { say("failed ${f.0}: ${f.1}")? }
+        },
+        "dump" => dump(mut s)?,
+        "load" => say("${s.load(arg(args, 0))?.tree.len()}")?,
+        "stats" => for l in s.stats()? { say(l)? },
+        "compact" => s.compact()?,
+        "reindex" => s.rebuild_search()?,
+        "backup" => s.backup(arg(args, 0))?,
+        "fork" => say(s.fork(arg(args, 0), store.Fork { id: .Some(arg(args, 1)) })?.id)?,
+        "search" => {
+            for l in s.list(store.ListQuery { search: arg(args, 0) })?.sessions { say("${l.info.id}\t${l.excerpt.replace("\n", " ")}")? }
+        },
+        "handoff" => {
+            let o = store.HandoffOptions { max_chars: count(args, 1), full_tools: arg(args, 3) == "full" }
+            if count(args, 2) > 0 { o.tail = .Some(count(args, 2)) }
+            let h = s.handoff(arg(args, 0), o)?
+            std.sys.Stdio.write_out(if arg(args, 4) == "json" { h.json() } else { h.markdown() })?
+        },
+        "turns" => turns(mut s, args)?,
+        "admits" => admits(mut s, args)?,
+        _ => fail store.Error.Invalid { message: "Unknown command $command" },
+    }
+}
+
+/// Every session as one JSON line, for comparison with Python.
+priv fn dump(mut s: store.Store) needs { std.sys.Fs, std.sys.Stdio } fails { store.Error, std.sys.IoError } {
+    let page = s.list(store.ListQuery { limit: 1_000_000, order: .Created, oldest_first: true })?
+    for l in page.sessions {
+        let x = s.load(l.info.id)?
+        let entries: Vec<str> = []
+        for e in x.tree.entries() {
+            entries.push(yoke_obj(e))
+        }
+        let items: Vec<str> = []
+        let q = s.queue(l.info.id)?
+        for i in q.items { items.push(words(["${i.id}", i.prompt, i.phase.name(), i.delivery.name(), i.attachments])) }
+        let context: Vec<str> = []
+        for c in x.tree.context()? { context.push(words([c.message, c.projected])) }
+        let i = x.info
+        let head = words([i.id, i.origin, i.workspace ?? "", i.title ?? "", "${i.pinned}", i.provider ?? "", i.model ?? "", i.effort ?? "", i.leaf_id ?? "", i.created_at, i.updated_at, i.last_user_at ?? "", i.active_skills, i.skill_dirs, i.context_usage ?? ""])
+        say("{\"info\":$head,\"entries\":[${std.text.join(entries, ",")}],\"queue\":[${std.text.join(items, ",")}],\"revision\":${q.revision},\"context\":[${std.text.join(context, ",")}]}")?
+    }
+}
+
+priv fn yoke_obj(e: store.Entry) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", e.id)
+    w.field_str("parent", e.parent_id ?? "")
+    w.field_str("kind", e.kind.name())
+    w.field_str("created_at", e.created_at)
+    w.field_str("message", e.message ?? "null")
+    w.field_str("metadata", e.metadata)
+    w.end_object()
+    w.finish()
+}
+
+/// Appends turns to one session until done: `turns DB SESSION COUNT NAME branch|cas [PAUSE_MS]`.
+/// Prints each turn once it is saved, so a test can tell what must survive a crash.
+priv fn turns(mut s: store.Store, args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { store.Error, std.sys.IoError } {
+    let x = s.load(arg(args, 0))?
+    let name = arg(args, 2)
+    let i: u64 = 0
+    while i < count(args, 1) {
+        let _ = x.tree.append_message(yoke.Message.user("$name prompt $i ${padding(i)}"))?
+        let call = yoke.ToolCall { id: "c$i", name: "read", arguments: "{\"path\":\"a\"}" }
+        let _ = x.tree.append_message(yoke.Message { role: .Assistant, content: "", calls: [call] })?
+        let _ = x.tree.append_message(yoke.Message { role: .Tool, content: "result ${padding(i * 7)}", call_id: "c$i" })?
+        let last = x.tree.append_message(yoke.Message { role: .Assistant, content: "$name answer $i" })?
+        if arg(args, 3) == "branch" { s.save_branch(mut x)? } else {
+            match (try s.save(mut x)) {
+                .Ok(_) => (),
+                .Err(.TreeConflict { .. }) => {
+                    x = s.load(arg(args, 0))?
+                    say("conflict")?
+                    continue
+                },
+                .Err(e) => fail e.clone(),
+            }
+        }
+        say("saved $name $i $last")?
+        i += 1
+        if count(args, 4) > 0 { std.time.sleep(std.time.millis(count(args, 4).to_i64())) }
+    }
+}
+
+priv fn padding(n: u64) -> str {
+    let out: str = ""
+    for _i in 0..n % 200 { out.push("lorem ipsum ") }
+    out
+}
+
+/// Admits prompts: `admits DB SESSION COUNT NAME`.
+priv fn admits(mut s: store.Store, args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { store.Error, std.sys.IoError } {
+    for i in 0..count(args, 1) {
+        let id = "${arg(args, 2)}-$i"
+        let _ = s.admit(arg(args, 0), store.NewInput { id: .Some(id.clone()), prompt: "p $id" })?
+        say("saved $id")?
+    }
+}
+
+priv fn bench(path: str, args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { store.Error, std.sys.IoError } {
+    let opens: Vec<u64> = []
+    let lists: Vec<u64> = []
+    let loads: Vec<u64> = []
+    let finds: Vec<u64> = []
+    let contexts: Vec<u64> = []
+    let saves: Vec<u64> = []
+    for _i in 0..15 {
+        let t0 = std.sys.Clock.now()
+        let s = store.Store.open_existing(path)?
+        defer store.Store.close(move s)
+        let t1 = std.sys.Clock.now()
+        let n = s.list(store.ListQuery { pinned_first: true, limit: 50 })?.total
+        let t2 = std.sys.Clock.now()
+        let x = s.load(arg(args, 0))?
+        let t3 = std.sys.Clock.now()
+        let _ = s.list(store.ListQuery { search: arg(args, 1) })?
+        let t4 = std.sys.Clock.now()
+        let ready = x.tree.messages()?.len()
+        let t5 = std.sys.Clock.now()
+        let _ = x.tree.append_message(yoke.Message.user("bench prompt"))?
+        let _ = x.tree.append_message(yoke.Message { role: .Assistant, content: "bench answer" })?
+        s.save(mut x)?
+        let t6 = std.sys.Clock.now()
+        if n == 0 || ready == 0 { fail store.Error.Invalid { message: "nothing to measure" } }
+        opens.push(t1 - t0)
+        lists.push(t2 - t1)
+        loads.push(t3 - t2)
+        finds.push(t4 - t3)
+        contexts.push(t5 - t4)
+        saves.push(t6 - t5)
+    }
+    for r in [("open", opens), ("list", lists), ("load", loads), ("search", finds), ("context", contexts), ("save", saves)] {
+        let times = r.1.clone()
+        times.sort()
+        say("${r.0} ${times[times.len() / 2] / 1000} us")?
+    }
+}
+
+priv fn words(v: Vec<str>) -> str { std.json.encode(v) }
+
+/// Changes every session inside a transaction, says so, and waits to be killed.
+priv fn hold(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { store.Error } {
+    let done = try {
+        let db = bsqlite.Database.open_rw_trusted(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE; UPDATE sessions SET title = 'lost', entry_count = 99; DELETE FROM entries; CREATE TABLE junk (x)")?
+        for _i in 0..3000 { let _ = db.exec("INSERT INTO junk VALUES (randomblob(3000))")? }
+        std.sys.Stdio.write_out("inside\n") catch { _ => fail bsqlite.Error.Io }
+        std.time.sleep(std.time.seconds(60))
+    }
+    if done is .Err(e) { fail store.Error.Failed { message: bsqlite.error_text(e) } }
+}

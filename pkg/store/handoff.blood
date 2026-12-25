@@ -1,0 +1,284 @@
+/// A saved session as text that another agent can continue from.
+namespace store
+
+pub const HANDOFF_MAX_CHARS: u64 = 64_000
+
+@derive(Copy) pub struct HandoffOptions {
+    /// About how many characters to write, from 10,000 to 2,000,000.
+    max_chars: u64 = HANDOFF_MAX_CHARS
+    /// Keep only this many user turns, and what followed them.
+    tail: Option<u64> = .None
+    /// Keep whole tool arguments and results.
+    full_tools: bool = false
+}
+
+@derive(Copy, Eq) pub enum Source { Conversation, Summary, Retained }
+
+pub struct HandoffCall { id: str, name: str, arguments: str, truncated: bool }
+
+pub struct HandoffMessage {
+    role: str
+    content: str
+    phase: Option<str>
+    call_id: Option<str>
+    calls: Vec<HandoffCall>
+    images: Vec<Image>
+    source: Source
+    truncated: bool
+}
+
+pub struct Handoff {
+    info: SessionInfo
+    skills: Vec<str>
+    total_entries: u64
+    retained_entries: u64
+    omitted_messages: u64
+    truncated: bool
+    options: HandoffOptions
+    messages: Vec<HandoffMessage>
+}
+
+/// Builds the handoff of the selected branch. A compaction summary stands for what it replaced.
+pub fn Store.handoff(mut s: Store, id: str, o: HandoffOptions = HandoffOptions {}) -> Handoff needs { std.sys.Fs } fails { Error } {
+    if o.max_chars < 10_000 || o.max_chars > 2_000_000 { fail invalid("max_chars must be from 10000 to 2000000.") }
+    if o.tail == .Some(0) { fail invalid("tail must be at least 1.") }
+    let session = s.load(id)?
+    let path = path_to(session.tree, session.tree.leaf)
+    let from = last_checkpoint(session.tree, path)
+    let recent = path.len() - (match from { .Some(i) => i + 1, .None => 0 })
+    let limit = if o.tail.is_some() { 1000 } else { std.num.clamp(o.max_chars / 1000, 100, 1000) }
+    let kept = std.num.min(recent, limit)
+    let messages: Vec<HandoffMessage> = []
+    if from is .Some(i) { add_checkpoint(session.tree.entries[path[i]], o, mut messages)? }
+    for k in path.len() - kept..path.len() {
+        let e = session.tree.entries[path[k]]
+        if e.kind is .Instruction | .CompactionSummary { continue }
+        if e.message is .Some(m) { messages.push(shape(m, .Conversation, o)?) }
+    }
+    let all = messages.len()
+    if o.tail is .Some(n) { keep_turns(mut messages, n) }
+    fit(mut messages, o.max_chars)
+    let omitted = all - messages.len()
+    let skills: Vec<str> = []
+    let active = parse_json(session.info.active_skills, "The skill list")?
+    for i in 0..active.len() {
+        if active.at_view(i) is .Some(v) { if yoke.opt_str(v, "name") is .Some(name) { skills.push(name) } }
+    }
+    Handoff {
+        skills, total_entries: session.tree.entries.len(), retained_entries: kept + (if from.is_some() { 1 } else { 0 }),
+        omitted_messages: omitted, truncated: from.is_some() || kept < recent || omitted > 0 || messages.any({ m => m.truncated }),
+        options: o, info: session.info.clone(), messages,
+    }
+}
+
+priv fn add_checkpoint(e: Entry, o: HandoffOptions, mut out: Vec<HandoffMessage>) fails { Error } {
+    match (try parse_checkpoint(e)) {
+        .Ok(c) => {
+            out.push(shape(e.message.clone() ?? message_json(yoke.Message { role: .Assistant, content: c.summary }), .Summary, o)?)
+            for m in c.retained { out.push(shape(m, .Retained, o)?) }
+        },
+        .Err(_) => { if e.message is .Some(m) { out.push(shape(m, .Summary, o)?) } },
+    }
+}
+
+priv fn shape(json: str, source: Source, o: HandoffOptions) -> HandoffMessage fails { Error } {
+    let v = parse_json(json, "A stored message")?
+    let m = parse_message(json)?
+    let is_tool = m.role == .Tool
+    let body: str = ""
+    let images: Vec<Image> = []
+    if v.get_view("content") is .Some(c) {
+        body = c.as_str() ?? std.text.join(text_parts(c), "\n")
+        if c.is_array() {
+            for i in 0..c.len() {
+                if c.at_view(i) is .Some(part) { if image_of(part) is .Some(image) { images.push(image) } }
+            }
+        }
+    }
+    let (content, cut) = if is_tool && o.full_tools { (body, false) } else { shortened(body, if is_tool { 512 } else { 60_000 }) }
+    let calls: Vec<HandoffCall> = []
+    for c in m.calls {
+        let (arguments, truncated) = if o.full_tools { (c.arguments.clone(), false) } else { shortened(c.arguments, 256) }
+        calls.push(HandoffCall { id: c.id.clone(), name: c.name.clone(), arguments, truncated })
+    }
+    HandoffMessage {
+        role: m.role.name(), content, phase: yoke.opt_str(v, "phase"), call_id: yoke.opt_str(v, "tool_call_id"),
+        truncated: cut || calls.any({ c => c.truncated }), calls, images, source,
+    }
+}
+
+/// Keeps the first two thirds and the last third of what fits.
+priv fn shortened(s: str, limit: u64) -> (str, bool) {
+    let n = yoke.char_count(s)
+    if n <= limit { return (s.clone(), false) }
+    let marker = "\n\n[... ${commas(n - limit)} characters omitted ...]\n\n"
+    let room = if limit > yoke.char_count(marker) { limit - yoke.char_count(marker) } else { 0 }
+    let head = room * 2 / 3
+    let tail = room - head
+    ("${s[0..char_offset(s, head)]}$marker${s[char_offset(s, n - tail)..s.len()]}", true)
+}
+
+priv fn keep_turns(mut messages: Vec<HandoffMessage>, turns: u64) {
+    let users: Vec<u64> = []
+    for i in 0..messages.len() { if messages[i].source != .Summary && messages[i].role == "user" { users.push(i) } }
+    if users.len() <= turns { return }
+    let start = users[users.len() - turns]
+    let kept: Vec<HandoffMessage> = []
+    for i in 0..messages.len() { if messages[i].source == .Summary || i >= start { kept.push(messages[i].clone()) } }
+    messages = kept
+}
+
+/// Keeps the summary and as many of the latest messages as fit.
+priv fn fit(mut messages: Vec<HandoffMessage>, max_chars: u64) {
+    if messages.len() == 0 { return }
+    let budget = std.num.max(2_000, max_chars - 4_000)
+    let used: u64 = 0
+    let last = messages.len() - 1
+    let summary: Option<u64> = .None
+    for i in 0..messages.len() { if messages[i].source == .Summary { summary = .Some(i) } }
+    let kept: Vec<HandoffMessage> = []
+    let lead: Option<HandoffMessage> = .None
+    if summary is .Some(at) {
+        let m = trimmed(messages[at], std.num.clamp(budget / 2, 1_500, 30_000))
+        used = std.num.min(budget, cost(m))
+        lead = .Some(m)
+    }
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        if summary == .Some(i) { continue }
+        if used >= budget { break }
+        let c = cost(messages[i])
+        if used + c <= budget {
+            kept.push(messages[i].clone())
+            used += c
+            continue
+        }
+        if i == last { kept.push(trimmed(messages[i], budget - used)) }
+        break
+    }
+    if kept.len() == 0 && lead.is_none() { kept.push(trimmed(messages[last], budget)) }
+    // The summary always comes first: nothing older than the checkpoint is ever read.
+    if lead is .Some(m) { kept.push(m) }
+    kept.reverse()
+    messages = kept
+}
+
+priv fn cost(m: HandoffMessage) -> u64 { yoke.char_count(std.text.join(render_message(m), "\n")) + 2 }
+
+priv fn trimmed(m: HandoffMessage, room: u64) -> HandoffMessage {
+    let out = m.clone()
+    out.truncated = true
+    let budget = std.num.max(500, room)
+    let size = cost(out)
+    if size <= budget { return out }
+    let n = yoke.char_count(out.content)
+    if n > 0 {
+        let excess = size - budget + 200
+        out.content = shortened(out.content, std.num.max(200, if n > excess { n - excess } else { 0 })).0
+        if cost(out) <= budget { return out }
+    }
+    let share = std.num.max(200, budget / std.num.max(1, out.calls.len()))
+    for c in mut out.calls {
+        c.arguments = shortened(c.arguments, std.num.min(yoke.char_count(c.arguments), share)).0
+        c.truncated = true
+    }
+    out
+}
+
+pub fn Handoff.markdown(h: Handoff) -> str {
+    let i = h.info
+    let lines: Vec<str> = ["# Yoke session handoff", "", "- Session: `${i.id}`"]
+    if i.title is .Some(t) { lines.push("- Title: $t") }
+    if i.workspace is .Some(w) { lines.push("- Working directory: `$w`") }
+    let model: Vec<str> = []
+    for part in [i.provider.clone() ?? "", i.model.clone() ?? ""] { if part.len() > 0 { model.push(part.clone()) } }
+    if model.len() > 0 {
+        let effort = match i.effort { .Some(e) => " / $e", .None => "" }
+        lines.push("- Model selection: `${std.text.join(model, ":")}$effort`")
+    }
+    lines.push("- Updated: `${i.updated_at}`")
+    if i.leaf_id is .Some(l) { lines.push("- Active branch leaf: `$l`") }
+    if h.skills.len() > 0 { lines.push("- Active skills: ${std.text.join(h.skills.map({ s => "`$s`" }), ", ")}") }
+    let context: str = "- Context source: ${h.retained_entries} active-branch entries read from a ${h.total_entries}-entry session"
+    if h.options.tail is .Some(n) { context.push(", last $n user turns selected") }
+    if h.omitted_messages > 0 { context.push(", ${h.omitted_messages} rendered messages omitted") }
+    lines.push(context)
+    lines.push("- Tool detail: `${if h.options.full_tools { "full" } else { "compact" }}`")
+    if h.truncated { lines.push("- Note: this handoff is bounded. Tool detail or older messages may be abbreviated.") }
+    for l in ["", "Use this as prior work context. Continue from the active branch rather than replaying the session.", "", "## Conversation", ""] {
+        lines.push(l.clone())
+    }
+    for m in h.messages { lines.append_move(render_message(m)) }
+    "${std.text.join(lines, "\n").trim()}\n"
+}
+
+priv fn render_message(m: HandoffMessage) -> Vec<str> {
+    let lines: Vec<str> = ["### ${heading(m)}", ""]
+    if m.content.len() > 0 {
+        lines.push(if m.role == "tool" { fenced(m.content, "text") } else { m.content.clone() })
+        lines.push("")
+    }
+    for i in m.images { lines.push("- Image: ${i.label}${match i.source { .Some(s) => if s.len() > 0 { " at `$s`" } else { "" }, .None => "" }}") }
+    if m.images.len() > 0 { lines.push("") }
+    if m.calls.len() > 0 {
+        lines.push("Tool calls:")
+        for c in m.calls {
+            lines.push("- `${c.name}` (`${c.id}`)")
+            if c.arguments.len() > 0 { lines.push(fenced(c.arguments, "json")) }
+        }
+        lines.push("")
+    }
+    if m.truncated {
+        lines.push("_[Content truncated for handoff size.]_")
+        lines.push("")
+    }
+    lines
+}
+
+priv fn heading(m: HandoffMessage) -> str {
+    if m.source == .Summary { return "Compacted history" }
+    let prefix = if m.source == .Retained { "Retained context" } else {
+        match m.role {
+            "user" => "User",
+            "assistant" => if (m.phase.clone() ?? "") == "commentary" { "Assistant commentary" } else { "Assistant" },
+            "tool" => "Tool result",
+            _ => "System",
+        }
+    }
+    let call = m.call_id.clone() ?? ""
+    if m.role == "tool" && call.len() > 0 { "$prefix `$call`" } else { prefix }
+}
+
+priv fn fenced(s: str, language: str) -> str {
+    let longest: u64 = 2
+    let run: u64 = 0
+    for c in s.chars() {
+        run = if c == '`' { run + 1 } else { 0 }
+        longest = std.num.max(longest, run)
+    }
+    let fence: str = ""
+    for _i in 0..longest + 1 { fence.push("`") }
+    "$fence$language\n$s\n$fence"
+}
+
+pub fn Handoff.json(h: Handoff) -> str {
+    let i = h.info
+    let messages = h.messages.map({ m =>
+        let calls = m.calls.map({ c => yoke.Obj.new().str("id", c.id).str("name", c.name).str("arguments", c.arguments).bool("truncated", c.truncated).done() })
+        let images = m.images.map({ x => opt_field(yoke.Obj.new().str("label", x.label), "source", x.source).done() })
+        let o = opt_field(yoke.Obj.new().str("role", m.role).str("content", m.content), "phase", m.phase)
+        opt_field(move o, "tool_call_id", m.call_id).raw("tool_calls", yoke.json_list(calls)).raw("images", yoke.json_list(images))
+            .str("source", match m.source { .Conversation => "conversation", .Summary => "compaction_summary", .Retained => "compaction_retained" })
+            .bool("truncated", m.truncated).done()
+    })
+    let o = opt_field(yoke.Obj.new().str("session_id", i.id), "title", i.title)
+    o = opt_field(opt_field(move o, "root", i.workspace), "provider_name", i.provider)
+    o = opt_field(opt_field(move o, "model_id", i.model), "reasoning_effort", i.effort)
+    o = opt_field(o.str("updated_at", i.updated_at), "leaf_id", i.leaf_id)
+    let out = o.raw("active_skills", yoke.json_list(h.skills.map({ s => yoke.json_str(s) }))).num("total_entries", h.total_entries.to_i64())
+        .num("retained_entries", h.retained_entries.to_i64()).num("omitted_messages", h.omitted_messages.to_i64()).bool("truncated", h.truncated)
+        .num("max_chars", h.options.max_chars.to_i64()).raw("tail", opt_number(h.options.tail))
+        .str("tool_detail", if h.options.full_tools { "full" } else { "compact" }).raw("messages", yoke.json_list(messages)).done()
+    std.json.format_pretty(out) ?? out
+}

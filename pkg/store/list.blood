@@ -1,0 +1,126 @@
+/// Listing sessions: filters, order, search and pages.
+namespace store
+
+@derive(Copy, Eq) pub enum Order { Updated, Created, LastUser }
+
+pub struct ListQuery {
+    workspace: Option<str> = .None
+    /// Words that one title or message must hold. Also matches part of an ID or workspace.
+    search: str = ""
+    pinned: Option<bool> = .None
+    archived: Option<bool> = .None
+    origin: Option<str> = .None
+    order: Order = .Updated
+    oldest_first: bool = false
+    /// Puts pinned sessions before the others. Search results come best match first instead.
+    pinned_first: bool = false
+    limit: u64 = 50
+    /// The last session ID of the previous page.
+    after: Option<str> = .None
+}
+
+/// `excerpt` marks search matches with `<mark>`. It is empty when only the ID or workspace matched.
+pub struct Listed { info: SessionInfo, excerpt: str = "" }
+
+pub struct Page { sessions: Vec<Listed>, total: u64, more: bool }
+
+/// Lists sessions without reading their history.
+pub fn Store.list(mut s: Store, q: ListQuery = ListQuery {}) -> Page needs { std.sys.Fs } fails { Error } {
+    read(mut s.db, { mut db =>
+        if q.search.trim().len() > 0 { search_page(mut db, q)? } else { plain_page(mut db, q)? }
+    })?
+}
+
+/// The SQL conditions and their values, without search or paging.
+priv fn conditions(q: ListQuery) -> (Vec<str>, Vec<bsqlite.OwnedVal>) {
+    let where: Vec<str> = []
+    let values: Vec<bsqlite.OwnedVal> = []
+    if q.workspace is .Some(w) {
+        where.push("workspace = ?")
+        values.push(text(w))
+    }
+    if q.pinned is .Some(p) { where.push(if p { "pinned != 0" } else { "pinned = 0" }) }
+    if q.archived is .Some(a) { where.push(if a { "archived_at IS NOT NULL" } else { "archived_at IS NULL" }) }
+    if q.origin is .Some(o) {
+        where.push("origin = ?")
+        values.push(text(o))
+    }
+    (where, values)
+}
+
+priv fn where_clause(where: Vec<str>) -> str { if where.len() == 0 { "" } else { " WHERE ${std.text.join(where, " AND ")}" } }
+
+/// The time a session sorts by.
+priv fn sort_key(i: SessionInfo, order: Order) -> str {
+    match order {
+        .Updated => i.updated_at.clone(),
+        .Created => i.created_at.clone(),
+        .LastUser => i.last_user_at.clone() ?? i.created_at.clone(),
+    }
+}
+
+priv fn plain_page(mut db: bsqlite.Database, q: ListQuery) -> Page needs { std.sys.Fs } fails { Error } {
+    let (where, values) = conditions(q)
+    let total = number(mut db, "SELECT count(*) FROM sessions${where_clause(where)}", values)?
+    let key = match q.order { .Updated => "updated_at", .Created => "created_at", .LastUser => "coalesce(last_user_at, created_at)" }
+    let (direction, beyond) = if q.oldest_first { ("ASC", ">") } else { ("DESC", "<") }
+    if q.after is .Some(id) {
+        let anchor = find_info(mut db, id) catch { _ => fail invalid("The page's last session no longer exists.") }
+        let at = sort_key(anchor, q.order)
+        let past = "($key $beyond ? OR ($key = ? AND id $beyond ?))"
+        if q.pinned_first {
+            where.push("(pinned < ? OR (pinned = ? AND $past))")
+            values.push(flag(anchor.pinned))
+            values.push(flag(anchor.pinned))
+        } else {
+            where.push(past)
+        }
+        values.push(text(at))
+        values.push(text(at))
+        values.push(text(id))
+    }
+    values.push(int(q.limit + 1))
+    let pins = if q.pinned_first { "pinned DESC, " } else { "" }
+    let found = rows(mut db, "SELECT $INFO_COLUMNS FROM sessions${where_clause(where)} ORDER BY $pins$key $direction, id $direction LIMIT ?", values)?
+    let sessions: Vec<Listed> = []
+    for r in found {
+        if sessions.len() < q.limit { sessions.push(Listed { info: info_of(r)? }) }
+    }
+    Page { more: found.len() > sessions.len(), sessions, total }
+}
+
+priv struct Ranked { listed: Listed, score: f64, key: str }
+
+priv fn search_page(mut db: bsqlite.Database, q: ListQuery) -> Page needs { std.sys.Fs } fails { Error } {
+    let hits = search_hits(mut db, q.search)?
+    let needle = std.text.lower(q.search.trim())
+    let (where, values) = conditions(q)
+    let found: Vec<Ranked> = []
+    each<Error>(mut db, "SELECT $INFO_COLUMNS FROM sessions${where_clause(where)}", values, { r =>
+        let info = info_of(r)?
+        let key = sort_key(info, q.order)
+        match hits.get_view(info.id) {
+            .Some(h) => found.push(Ranked { listed: Listed { info, excerpt: h.excerpt.clone() }, score: h.score, key }),
+            .None => {
+                if std.text.lower(info.id).contains(needle) || std.text.lower(info.workspace.clone() ?? "").contains(needle) {
+                    found.push(Ranked { listed: Listed { info }, score: 0.0, key })
+                }
+            },
+        }
+    })?
+    found.sort_by({ (a: Ranked, b: Ranked) -> Ordering =>
+        if a.score != b.score { return if a.score > b.score { .Less } else { .Greater } }
+        let by_time = if a.key == b.key { a.listed.info.id.cmp(b.listed.info.id) } else { a.key.cmp(b.key) }
+        if q.oldest_first { by_time } else { flipped(by_time) }
+    })
+    let start: u64 = 0
+    if q.after is .Some(id) {
+        let at = found.find_index({ f => f.listed.info.id == id }) ?? fail invalid("The page's last session no longer exists.")
+        start = at + 1
+    }
+    let sessions: Vec<Listed> = []
+    for i in start..std.num.min(found.len(), start + q.limit) { sessions.push(found[i].listed.clone()) }
+    Page { more: start + sessions.len() < found.len(), sessions, total: found.len() }
+}
+
+priv fn flipped(o: Ordering) -> Ordering { match o { .Less => .Greater, .Equal => .Equal, .Greater => .Less } }

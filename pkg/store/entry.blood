@@ -1,0 +1,220 @@
+/// One entry of a session's tree, and its JSON. The JSON is what Python Yoke stores.
+namespace store
+
+@derive(Copy, Eq, Show) pub enum Kind {
+    Instruction, User, ToolContext, Assistant, AssistantToolCalls, ToolResult,
+    Control, MemorySnapshot, SkillEvent, CompactionSummary, BranchSummary,
+}
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Instruction => "instruction", .User => "user", .ToolContext => "tool_context", .Assistant => "assistant",
+        .AssistantToolCalls => "assistant_tool_calls", .ToolResult => "tool_result", .Control => "control",
+        .MemorySnapshot => "memory_snapshot", .SkillEvent => "skill_event",
+        .CompactionSummary => "compaction_summary", .BranchSummary => "branch_summary",
+    }
+}
+
+pub fn Kind.parse(name: str) -> Option<Kind> {
+    for k in [Kind.Instruction, .User, .ToolContext, .Assistant, .AssistantToolCalls, .ToolResult, .Control,
+        .MemorySnapshot, .SkillEvent, .CompactionSummary, .BranchSummary] {
+        if k.name() == name { return .Some(k) }
+    }
+    .None
+}
+
+@derive(Eq) pub struct Entry {
+    id: str
+    parent_id: Option<str>
+    kind: Kind
+    created_at: str
+    /// The message as a JSON object. It can hold images, usage and signatures that
+    /// `yoke.Message` has no room for. A marker has none.
+    message: Option<str>
+    /// A JSON object.
+    metadata: str = "{}"
+}
+
+/// What a message carries besides `yoke.Message`.
+pub struct Extra {
+    /// `commentary` or `final_answer`.
+    phase: Option<str> = .None
+    reasoning_signature: Option<str> = .None
+    usage: Option<yoke.Usage> = .None
+    /// Added to the entry's metadata. A JSON object.
+    metadata: str = "{}"
+}
+
+pub fn message_json(m: yoke.Message, extra: Extra = Extra {}) -> str {
+    let calls = m.calls.map({ c =>
+        let f = yoke.Obj.new().str("name", c.name).str("arguments", c.arguments).done()
+        yoke.Obj.new().str("id", c.id).str("type", "function").raw("function", f).done()
+    })
+    let o = yoke.Obj.new().str("role", m.role.name()).str("content", m.content)
+    o = opt_field(move o, "tool_call_id", if m.role == .Tool { .Some(m.call_id.clone()) } else { .None })
+    o = o.raw("tool_calls", yoke.json_list(calls))
+    o = opt_field(move o, "phase", extra.phase)
+    o = opt_field(move o, "reasoning_content", m.reasoning)
+    o = opt_field(move o, "reasoning_signature", extra.reasoning_signature)
+    o.raw("usage", match extra.usage { .Some(u) => usage_json(u), .None => "null" }).done()
+}
+
+priv fn opt_field(move o: yoke.Obj, key: str, v: Option<str>) -> yoke.Obj {
+    match v { .Some(s) => o.str(key, s), .None => o.raw(key, "null") }
+}
+
+priv fn usage_json(u: yoke.Usage) -> str {
+    yoke.Obj.new().num("input_tokens", u.input.to_i64()).num("output_tokens", u.output.to_i64())
+        .num("cached_input_tokens", u.cached.to_i64()).done()
+}
+
+priv fn parse_json(s: str, what: str) -> std.json.Value fails { Error } {
+    std.json.Value.parse(s) catch { _ => fail corrupt("$what is not JSON.") }
+}
+
+/// Reads a stored message. Images become their labels.
+pub fn parse_message(json: str, projected: str = "") -> yoke.Message fails { Error } {
+    let v = parse_json(json, "A stored message")?
+    let name = yoke.opt_str(v, "role") ?? ""
+    let role = match name {
+        "system" => yoke.Role.System, "user" => yoke.Role.User, "assistant" => yoke.Role.Assistant, "tool" => yoke.Role.Tool,
+        _ => fail corrupt("A stored message has the unknown role `$name`."),
+    }
+    let calls: Vec<yoke.ToolCall> = []
+    if v.get_view("tool_calls") is .Some(list) {
+        for i in 0..list.len() {
+            let c = list.at_view(i) ?? continue
+            let f = c.get_view("function") ?? continue
+            calls.push(yoke.ToolCall {
+                id: yoke.opt_str(c, "id") ?? "",
+                name: yoke.opt_str(f, "name") ?? "",
+                arguments: yoke.opt_str(f, "arguments") ?? "",
+            })
+        }
+    }
+    yoke.Message {
+        role, calls, content: content_text(v), projected: projected.clone(),
+        reasoning: yoke.opt_str(v, "reasoning_content"), call_id: yoke.opt_str(v, "tool_call_id") ?? "",
+    }
+}
+
+/// The text parts, or the image labels when there is no text.
+priv fn content_text(message: std.json.Value) -> str {
+    let content = message.get_view("content") ?? return ""
+    if content.as_str() is .Some(s) { return s }
+    let texts = text_parts(content)
+    if texts.len() > 0 { return std.text.join(texts, "\n") }
+    let labels: Vec<str> = []
+    for i in 0..content.len() {
+        if content.at_view(i) is .Some(part) {
+            if image_of(part) is .Some(image) { labels.push(image.label) }
+        }
+    }
+    std.text.join(labels, " ")
+}
+
+priv fn text_parts(content: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..content.len() {
+        let part = content.at_view(i) ?? continue
+        if (yoke.opt_str(part, "type") ?? "") != "text" { continue }
+        if yoke.opt_str(part, "text") is .Some(t) {
+            if t.len() > 0 { out.push(t) }
+        }
+    }
+    out
+}
+
+/// One image in a message. `source` is a path or a short URL, never the image itself.
+@derive(Eq) pub struct Image { label: str, source: Option<str> }
+
+priv fn image_of(part: std.json.Value) -> Option<Image> {
+    let kind = yoke.opt_str(part, "type") ?? return .None
+    let label = yoke.opt_str(part, "label") ?? ""
+    if kind == "local_image" {
+        let path = yoke.opt_str(part, "path") ?? ""
+        if label.len() == 0 { label = base_name(path) }
+        return .Some(Image { label, source: .Some(path) })
+    }
+    if kind != "image_url" { return .None }
+    if label.len() == 0 { label = "[Image]" }
+    let url = match part.get_view("image_url") { .Some(u) => yoke.opt_str(u, "url") ?? "", .None => "" }
+    .Some(Image { label, source: if url.starts_with("data:") || yoke.char_count(url) > 2000 { .None } else { .Some(url) } })
+}
+
+priv fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// What search finds in an entry: user and assistant text only.
+priv fn search_text(e: Entry) -> str fails { Error } {
+    if !(e.kind is .User | .Assistant | .AssistantToolCalls) { return "" }
+    let .Some(json) = e.message else { return "" }
+    let v = parse_json(json, "Entry ${e.id}")?
+    let role = yoke.opt_str(v, "role") ?? ""
+    if role != "user" && role != "assistant" { return "" }
+    let content = v.get_view("content") ?? return ""
+    content.as_str() ?? std.text.join(text_parts(content), "\n")
+}
+
+pub fn Entry.text(e: Entry) -> str fails { Error } {
+    match e.message { .Some(m) => parse_message(m)?.content, .None => "" }
+}
+
+/// The message, with the compact tool result that the model was shown.
+pub fn Entry.to_message(e: Entry) -> Option<yoke.Message> fails { Error } {
+    match e.message { .Some(m) => .Some(parse_message(m, projection(e)?)?), .None => .None }
+}
+
+priv fn projection(e: Entry) -> str fails { Error } {
+    if e.kind != .ToolResult || !e.metadata.contains("provider_result_projection") { return "" }
+    yoke.opt_str(parse_json(e.metadata, "Entry ${e.id}")?, "provider_result_projection") ?? ""
+}
+
+/// Sets one member of a JSON object, or removes it. The other members keep their text.
+priv fn with_member(object: str, key: str, value: Option<str>) -> str fails { Error } {
+    let o = yoke.Obj.new()
+    let c = std.json.Cursor.new(object)
+    while (c.next_field() catch { _ => fail corrupt("Entry metadata is not a JSON object.") }) is .Some(f) {
+        let name = f.key_str() catch { _ => fail corrupt("Entry metadata is not a JSON object.") }
+        if name == key { continue }
+        o = o.raw(name, utf8(f.value.raw() catch { _ => fail corrupt("Entry metadata is not a JSON object.") })?)
+    }
+    match value { .Some(v) => o.raw(key, v).done(), .None => o.done() }
+}
+
+/// Adds every member of `more`, a JSON object, to `object`.
+priv fn merge_members(object: str, more: str) -> str fails { Error } {
+    let out = object.clone()
+    let c = std.json.Cursor.new(more)
+    while (c.next_field() catch { _ => fail invalid("Metadata must be a JSON object.") }) is .Some(f) {
+        let name = f.key_str() catch { _ => fail invalid("Metadata must be a JSON object.") }
+        out = with_member(out, name, .Some(utf8(f.value.raw() catch { _ => fail invalid("Metadata must be a JSON object.") })?))?
+    }
+    out
+}
+
+/// The bytes an entry is stored as.
+priv fn entry_json(e: Entry) -> str {
+    let o = yoke.Obj.new().str("kind", e.kind.name())
+    o = o.raw("message", match e.message { .Some(m) => m.clone(), .None => "null" }).raw("metadata", e.metadata).str("id", e.id)
+    o = opt_field(move o, "parent_id", e.parent_id)
+    o.str("created_at", e.created_at).done()
+}
+
+/// The `message` and `metadata` members of a stored entry.
+priv fn split_entry(raw: [u8], id: str) -> (Option<str>, str) fails { Error } {
+    let message: Option<str> = .None
+    let metadata: str = "{}"
+    let c = std.json.Cursor.new(raw)
+    while (c.next_field() catch { _ => fail corrupt("Entry $id is not JSON.") }) is .Some(f) {
+        if f.key_eq("message") {
+            let kind = f.value.kind() catch { _ => fail corrupt("Entry $id is not JSON.") }
+            if !(kind is .Null) { message = .Some(utf8(f.value.raw() catch { _ => fail corrupt("Entry $id is not JSON.") })?) }
+        } else if f.key_eq("metadata") {
+            metadata = utf8(f.value.raw() catch { _ => fail corrupt("Entry $id is not JSON.") })?
+        }
+    }
+    (message, metadata)
+}

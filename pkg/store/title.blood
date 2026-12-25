@@ -1,0 +1,66 @@
+/// Session titles.
+namespace store
+
+pub const TITLE_PROMPT: str = "Create a concise title of no more than 6 words for this conversation. Do not explain your reasoning. Return only the title, without quotes, markdown, or punctuation at the end."
+pub const TITLE_RETRY_PROMPT: str = "Return only the 6-word-or-shorter title now."
+
+/// A title taken from the first prompt, for when the model gives none.
+pub fn fallback_title(prompt: str) -> str {
+    let title = squeeze(prompt)
+    if title.len() == 0 { return "Untitled session" }
+    if yoke.char_count(title) <= 80 { return title }
+    "${trim_end(title[0..char_offset(title, 77)], " ")}..."
+}
+
+/// Cleans up a title the model wrote. `None` means it wrote nothing usable.
+pub fn generated_title(reply: str) -> Option<str> {
+    for raw in reply.lines() {
+        let line = squeeze(raw)
+        if line.len() == 0 { continue }
+        line = trim_end(trim_start(line, "\"'`#* "), "\"'`#* ")
+        line = trim_end(line, ".!?:;, ")
+        let words = line.split(" ").filter({ w => w.len() > 0 })
+        if words.len() == 0 { return .None }
+        words.truncate(6)
+        return .Some(fallback_title(std.text.join(words, " ")))
+    }
+    .None
+}
+
+priv fn normal_title(title: Option<str>) -> Option<str> {
+    let .Some(t) = title else { return .None }
+    let out = squeeze(t)
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+priv fn fork_title(title: Option<str>) -> Option<str> {
+    match normal_title(title) { .Some(t) => .Some(fallback_title("$t (fork)")), .None => .None }
+}
+
+/// Removes leading ASCII characters that are in `set`.
+priv fn trim_start(s: str, set: str) -> str {
+    let from: u64 = 0
+    let drop: [u8] = set
+    while from < s.len() && std.bytes.find_byte(drop, 0, drop.len, s.byte(from)) < drop.len { from += 1 }
+    s[from..s.len()].clone()
+}
+
+/// Removes trailing ASCII characters that are in `set`.
+priv fn trim_end(s: str, set: str) -> str {
+    let end = s.len()
+    let drop: [u8] = set
+    while end > 0 && std.bytes.find_byte(drop, 0, drop.len, s.byte(end - 1)) < drop.len { end -= 1 }
+    s[0..end].clone()
+}
+
+/// The byte offset of character `n`, or the length when the text is shorter.
+priv fn char_offset(s: str, n: u64) -> u64 {
+    let at: u64 = 0
+    let left = n
+    while left > 0 && at < s.len() {
+        at += 1
+        while at < s.len() && !s.is_char_boundary(at) { at += 1 }
+        left -= 1
+    }
+    at
+}

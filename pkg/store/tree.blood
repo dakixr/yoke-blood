@@ -1,0 +1,298 @@
+/// The entries of one session and the selected branch through them.
+///
+/// Entries are only ever added. Rewinding moves the leaf, and the next append starts a branch.
+namespace store
+
+pub struct Tree {
+    priv entries: Vec<Entry>
+    priv index: Map<str, u64>
+    priv leaf: Option<str>
+    /// Entries before this one are in the database.
+    priv saved: u64 = 0
+    priv saved_leaf: Option<str> = .None
+    /// Saved entries whose metadata changed.
+    priv edited: Vec<u64> = []
+}
+
+pub fn Tree.new() -> Tree { Tree { entries: [], index: Map.new(), leaf: .None } }
+
+/// Checks that IDs are unique, that every parent comes earlier, and that the leaf exists.
+pub fn Tree.restore(move entries: Vec<Entry>, leaf: Option<str>) -> Tree fails { Error } {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..entries.len() {
+        let id = entries[i].id
+        if id.len() == 0 || index.contains(id) { fail corrupt("Session tree contains duplicate entry id `$id`.") }
+        if entries[i].parent_id is .Some(p) {
+            if !index.contains(p) { fail corrupt("Entry `$id` references a parent that is missing or comes later.") }
+        }
+        index.insert(id.clone(), i)
+    }
+    if leaf is .Some(l) {
+        if !index.contains(l) { fail corrupt("The selected session-tree leaf is missing.") }
+    }
+    let saved = entries.len()
+    Tree { entries, index, leaf: leaf.clone(), saved, saved_leaf: leaf.clone() }
+}
+
+pub fn Tree.leaf_id(t: Tree) -> Option<str> { t.leaf.clone() }
+pub fn Tree.len(t: Tree) -> u64 { t.entries.len() }
+pub fn Tree.entries(t: Tree) -> [Entry] from { t } { t.entries.view_of() }
+pub fn Tree.is_dirty(t: Tree) -> bool { t.saved < t.entries.len() || t.edited.len() > 0 || t.leaf != t.saved_leaf }
+
+pub fn Tree.get(t: Tree, id: str) -> Option<Entry> {
+    match t.index.get_view(id) { .Some(i) => .Some(t.entries[i].clone()), .None => .None }
+}
+
+/// Positions of the entries from the root to `leaf`.
+priv fn path_to(t: Tree, leaf: Option<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = leaf.clone()
+    while at is .Some(id) {
+        let i = t.index.lookup(id) ?? break
+        out.push(i)
+        at = t.entries[i].parent_id.clone()
+    }
+    out.reverse()
+    out
+}
+
+/// The selected branch, root first.
+pub fn Tree.branch(t: Tree) -> Vec<Entry> { path_to(t, t.leaf).map({ i => t.entries[i].clone() }) }
+
+// Appending -------------------------------------------------------------------
+
+/// Adds an entry below the leaf and selects it. The other appends check their input first.
+pub fn Tree.append(mut t: Tree, kind: Kind, message: Option<str> = .None, metadata: str = "{}") -> str
+    needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let id = new_entry_id()?
+    while t.index.contains(id) { id = new_entry_id()? }
+    t.index.insert(id.clone(), t.entries.len())
+    t.entries.push(Entry {
+        id: id.clone(), parent_id: t.leaf.clone(), kind, created_at: now(),
+        message: message.clone(), metadata: metadata.clone(),
+    })
+    t.leaf = .Some(id.clone())
+    id
+}
+
+/// Appends a user, assistant or tool message. Every open tool call needs its result first.
+pub fn Tree.append_message(mut t: Tree, m: yoke.Message, extra: Extra = Extra {}) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    if m.role == .System && m.content == yoke.INTERRUPTED { return t.append(.Control, .Some(message_json(m)))? }
+    let kind = match m.role {
+        .System => fail invalid("System messages must use append_system."),
+        .User => Kind.User,
+        .Tool => Kind.ToolResult,
+        .Assistant => if m.calls.len() > 0 { Kind.AssistantToolCalls } else { Kind.Assistant },
+    }
+    check_sequence(t, m)?
+    t.append(kind, .Some(message_json(m, extra)), message_metadata(m, extra)?)?
+}
+
+/// Appends a message whose JSON the caller already has, such as a prompt with images.
+pub fn Tree.append_json(mut t: Tree, kind: Kind, message: str, metadata: str = "{}") -> str
+    needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let m = parse_message(message) catch { e => fail invalid(e.message()) }
+    if kind is .User | .Assistant | .AssistantToolCalls | .ToolResult | .ToolContext { check_sequence(t, m)? }
+    t.append(kind, .Some(message.clone()), merge_members("{}", metadata)?)?
+}
+
+/// Appends a system message that stays in the model's context, such as an activated skill.
+pub fn Tree.append_system(mut t: Tree, content: str, metadata: str = "{}") -> str
+    needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let m = yoke.Message.system(content.clone())
+    t.append(.SkillEvent, .Some(message_json(m)), merge_members("{}", metadata)?)?
+}
+
+priv fn message_metadata(m: yoke.Message, extra: Extra) -> str fails { Error } {
+    let o = yoke.Obj.new()
+    if extra.usage is .Some(u) { o = o.raw("usage", usage_json(u)) }
+    if m.role == .Tool && m.projected.len() > 0 { o = o.str("provider_result_projection", m.projected) }
+    merge_members(o.done(), extra.metadata)?
+}
+
+priv fn check_sequence(t: Tree, m: yoke.Message) fails { Error } {
+    let open = open_calls(t, false)?
+    if m.role == .Tool {
+        if m.calls.len() > 0 { fail invalid("Tool results cannot create new tool calls.") }
+        if m.call_id.len() == 0 || !open.contains(m.call_id) { fail invalid("Tool result does not match an open tool call.") }
+        return
+    }
+    if m.call_id.len() > 0 || (m.role == .User && m.calls.len() > 0) {
+        fail invalid("This message cannot contain tool-call fields.")
+    }
+    if open.len() > 0 { fail invalid("All open tool calls require results before another message.") }
+    for i in 0..m.calls.len() {
+        let id = m.calls[i].id
+        if id.len() == 0 { fail invalid("Assistant tool-call identifiers must be unique and non-empty.") }
+        for j in 0..i {
+            if m.calls[j].id == id { fail invalid("Assistant tool-call identifiers must be unique and non-empty.") }
+        }
+    }
+}
+
+/// Tool calls on the branch that have no result. With `tail_only`, a batch that another
+/// message already follows does not count, because adding results there cannot repair it.
+priv fn open_calls(t: Tree, tail_only: bool) -> Vec<str> fails { Error } {
+    let path = path_to(t, t.leaf)
+    // The last batch is all that matters, so find it before parsing anything.
+    let start = path.len()
+    while start > 0 {
+        start -= 1
+        if t.entries[path[start]].message is .Some(m) {
+            if m.contains("\"role\":\"assistant\"") && !m.contains("\"tool_calls\":[]") { break }
+        }
+    }
+    let open: Vec<str> = []
+    for i in start..path.len() {
+        let m = t.entries[path[i]].to_message()? ?? continue
+        if m.role == .Assistant && m.calls.len() > 0 {
+            if tail_only && open.len() > 0 { return [] }
+            open = m.calls.map({ c => c.id.clone() })
+        } else if m.role == .Tool && open.contains(m.call_id) {
+            open.retain({ id => id != m.call_id })
+        } else if tail_only && open.len() > 0 {
+            return []
+        }
+    }
+    open
+}
+
+/// Answers tool calls that a crash or a stop left open. Returns how many there were.
+pub fn Tree.close_open_calls(mut t: Tree, error: str) -> u64 needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let open = open_calls(t, true)?
+    for id in open {
+        let result = yoke.Obj.new().bool("ok", false).bool("cancelled", true).str("error", error).done()
+        let m = yoke.Message { role: .Tool, content: result, call_id: id.clone() }
+        let _ = t.append(.ToolResult, .Some(message_json(m)), "{\"recovered_incomplete_tool_call\":true}")?
+    }
+    open.len()
+}
+
+/// Records that the user stopped the turn. `prompt` is an accepted message, as JSON, that no
+/// entry holds yet.
+pub fn Tree.interrupt(mut t: Tree, prompt: Option<str> = .None) needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = t.close_open_calls("Tool call cancelled because the turn was interrupted.")?
+    if prompt is .Some(p) { let _ = t.append_json(.User, p)? }
+    let _ = t.append(.Control, .Some(message_json(yoke.Message.system(yoke.INTERRUPTED.clone()))))?
+}
+
+// Compaction --------------------------------------------------------------------
+
+pub struct Compaction {
+    summary: str
+    /// Messages, as JSON, that stay in the context in front of the summary.
+    retained: Vec<str> = []
+    /// `manual`, `threshold` or `overflow`.
+    reason: str = "manual"
+    boundary: str = "user"
+    mid_turn: bool = false
+    input_tokens: Option<u64> = .None
+    total_tokens: Option<u64> = .None
+}
+
+/// Appends a compaction checkpoint. The entries before it stay in the tree.
+pub fn Tree.append_checkpoint(mut t: Tree, c: Compaction) -> str needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    if t.leaf.is_none() { fail invalid("A checkpoint requires at least one covered entry.") }
+    if c.summary.trim().len() == 0 { fail invalid("Checkpoint summary text is required.") }
+    let users: u64 = 0
+    for m in c.retained {
+        if parse_message(m)?.role == .User { users += 1 }
+    }
+    let generation: u64 = 1
+    for e in t.entries {
+        if e.kind == .MemorySnapshot {
+            if (try parse_checkpoint(e)) is .Ok(k) { generation = std.num.max(generation, k.generation + 1) }
+        }
+    }
+    let handoff = yoke.Obj.new().str("summary_text", c.summary).str("reason", c.reason).str("boundary", c.boundary)
+        .num("summarized_messages", path_to(t, t.leaf).len().to_i64()).num("retained_user_messages", users.to_i64())
+        .raw("retained_messages", yoke.json_list(c.retained)).num("generation", generation.to_i64())
+        .raw("input_tokens", opt_number(c.input_tokens)).raw("total_tokens", opt_number(c.total_tokens)).done()
+    let metadata = yoke.Obj.new().num("generation", generation.to_i64()).bool("mid_turn", c.mid_turn).done()
+    let snapshot = yoke.Obj.new().str("id", "memory-$generation").str("summary_text", c.summary)
+        .raw("compaction_handoff", handoff).raw("metadata", metadata).done()
+    let _ = t.append(.CompactionSummary)?
+    t.append(.MemorySnapshot, .None, snapshot)?
+}
+
+priv fn opt_number(n: Option<u64>) -> str { match n { .Some(x) => "$x", .None => "null" } }
+
+// Moving ------------------------------------------------------------------------
+
+pub struct Moved {
+    /// The text of the user message that was selected, for the editor.
+    editor_text: Option<str>
+    /// The entries left behind, for a branch summary.
+    abandoned: Vec<Entry>
+}
+
+/// What `move_to` would do, without doing it.
+pub fn Tree.preview_move(t: Tree, id: str) -> Moved fails { Error } {
+    let i = t.index.lookup(id) ?? fail invalid("Entry reference is not in this session tree.")
+    let old = path_to(t, t.leaf)
+    let new = path_to(t, .Some(id.clone()))
+    let shared: u64 = 0
+    while shared < old.len() && shared < new.len() && old[shared] == new[shared] { shared += 1 }
+    let abandoned: Vec<Entry> = []
+    for k in shared..old.len() { abandoned.push(t.entries[old[k]].clone()) }
+    let e = t.entries[i]
+    Moved { editor_text: if e.kind == .User && e.message.is_some() { .Some(e.text()?) } else { .None }, abandoned }
+}
+
+/// Selects an entry. A user message is rewound to just before it, so it can be sent again.
+/// `summary` describes the branch that was left.
+pub fn Tree.move_to(mut t: Tree, id: str, summary: str = "") -> Moved needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let moved = t.preview_move(id)?
+    if t.leaf == .Some(id.clone()) { return moved }
+    let from = t.leaf.clone()
+    t.leaf = if moved.editor_text.is_some() {
+        match t.index.lookup(id) { .Some(i) => t.entries[i].parent_id.clone(), .None => .None }
+    } else { .Some(id.clone()) }
+    let text = summary.trim().clone()
+    if text.len() > 0 {
+        let metadata = opt_field(yoke.Obj.new(), "from_leaf_id", from).str("target_id", id).str("summary", text).done()
+        let m = yoke.Message.user("Branch summary from the path you left:\n\n$text")
+        let _ = t.append(.BranchSummary, .Some(message_json(m)), metadata)?
+    }
+    moved
+}
+
+/// Names an entry in the tree view. An empty label removes the name.
+pub fn Tree.set_label(mut t: Tree, id: str, label: str) fails { Error } {
+    let i = t.index.lookup(id) ?? fail invalid("Entry reference is not in this session tree.")
+    let name = squeeze(label)
+    let value: Option<str> = if name.len() > 0 { .Some(yoke.json_str(name)) } else { .None }
+    t.entries[i].metadata = with_member(t.entries[i].metadata, "label", value)?
+    if i < t.saved && !t.edited.contains(i) { t.edited.push(i) }
+}
+
+/// Collapses runs of white space, as Python's `" ".join(text.split())` does.
+priv fn squeeze(s: str) -> str {
+    let out: str = ""
+    let gap = false
+    for c in s.chars() {
+        if is_space(c) { gap = out.len() > 0 } else {
+            if gap { out.push(" ") }
+            gap = false
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+// Saving ------------------------------------------------------------------------
+
+priv fn unsaved(t: Tree) -> [Entry] from { t } { t.entries.view_of()[t.saved..t.entries.len()] }
+priv fn edited_entries(t: Tree) -> Vec<Entry> { t.edited.map({ i => t.entries[i].clone() }) }
+
+priv fn mark_saved(mut t: Tree) {
+    t.saved = t.entries.len()
+    t.saved_leaf = t.leaf.clone()
+    t.edited = []
+}

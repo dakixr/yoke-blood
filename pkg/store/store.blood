@@ -1,0 +1,77 @@
+/// One connection to the session database.
+namespace store
+
+/// Close it with `Store.close`. Each process, and each thread that writes, opens its own.
+pub linear struct Store { priv db: bsqlite.Database, path: str }
+
+/// Opens the database at `path`, creating it when it is missing.
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    connect(path, true)?
+}
+
+/// Opens an existing database. Fails instead of creating one.
+pub fn Store.open_existing(path: str) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail invalid("Database does not exist: $path") }
+    connect(path, false)?
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db, .. } = move s
+    bsqlite.Database.close(move db)
+}
+
+priv fn connect(path: str, create: bool) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline = std.sys.Clock.now() + BUSY_MS.to_u64() * 1_000_000
+    while true {
+        match move (try open_once(path, create)) {
+            .Ok(db) => return Store { db: move db, path: path.clone() },
+            // Another process may be creating the file, checkpointing or recovering it.
+            .Err(.Busy) => if std.sys.Clock.now() >= deadline { fail .Busy },
+            .Err(e) => fail e.clone(),
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    fail .Busy
+}
+
+priv fn open_once(path: str, create: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    // Titles and prompts reach SQLite's hash tables, so key them.
+    let key = std.crypto.SipKey.random() catch { _ => fail .Failed { message: "The system has no random bytes." } }
+    let db = bsqlite.Database.open_rw_trusted_with_key(path, key) catch {
+        // bsqlite cannot write files with auto-vacuum, which every Python Yoke database has.
+        bsqlite.Error.Unsupported => fail not_ours(),
+        e => fail sqlite_error(e, "opening $path"),
+    }
+    match (try configure(mut db, create)) {
+        .Ok(_) => move db,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e.clone()
+        },
+    }
+}
+
+priv fn configure(mut db: bsqlite.Database, create: bool) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    db.set_busy_timeout(std.time.millis(BUSY_MS))
+    if !create { check_schema(mut db)? }
+    if create && !is_empty(mut db)? { check_schema(mut db)? }
+    exec(mut db, "PRAGMA journal_mode = WAL")?
+    exec(mut db, "PRAGMA foreign_keys = ON")?
+    prepare_schema(mut db)?
+}
+
+/// Opens any SQLite file for reading only.
+priv fn open_reader(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let deadline = std.sys.Clock.now() + BUSY_MS.to_u64() * 1_000_000
+    while true {
+        match move (try bsqlite.Database.open(path)) {
+            .Ok(db) => {
+                db.set_busy_timeout(std.time.millis(BUSY_MS))
+                return move db
+            },
+            .Err(e) => if e != .Busy || std.sys.Clock.now() >= deadline { fail sqlite_error(e, "opening $path") },
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    fail .Busy
+}
