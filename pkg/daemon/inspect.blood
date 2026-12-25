@@ -51,13 +51,13 @@ priv fn messages(session: store.Session,r: Request,parts: Vec<str>,seq: u64) -> 
         last=e.id.clone()
     }
     if parts.len()==4 { return problem(404,"message_not_found") }
-    if anchor!="" { return problem(400,"invalid_cursor") }
-    Response {body:yoke.Obj.new().raw("data",yoke.json_list(page)).raw("cursor",cursor(next)).raw("snapshotSeq","$seq").done()}
+    if anchor!="" { return problem(400,"invalid_cursor_anchor") }
+    Response {body:yoke.Obj.new().raw("data",yoke.json_list(page)).raw("cursor",cursor(r,next)).raw("snapshotSeq","$seq").done()}
 }
 priv fn context(session: store.Session,r: Request) -> Response fails { store.Error } {
     let items = session.tree.messages()?
-    let max = std.num.parse_u64(r.query.lookup("maxChars") ?? "100000") ?? return bad()
-    if max==0 || max>1_000_000 { return bad() }
+    let max = std.num.parse_u64(r.query.lookup("maxChars") ?? "500000") ?? return bad()
+    if max<1000 || max>2_000_000 { return bad() }
     let used: u64 = 0
     let kept: Vec<str> = []
     let truncated = false
@@ -65,11 +65,12 @@ priv fn context(session: store.Session,r: Request) -> Response fails { store.Err
     for m in items {
         if m.role==.System && param(r,"includeSystem")!="true" { continue }
         if m.role==.Tool && param(r,"includeToolResults")=="false" { continue }
-        if used>=max || kept.len()>=page_limit(r) { truncated=true
+        if used>=max || kept.len()>=(if r.query.contains("limit") { page_limit(r) } else { 100 }) { truncated=true
             break }
-        let text = yoke.first_chars(m.content,max-used)
+        let value=if m.projected!="" { m.projected.clone() } else { m.content.clone() }
+        let text = yoke.first_chars(value,max-used)
         used+=yoke.char_count(text)
-        if text!=m.content { truncated=true }
+        if text!=value { truncated=true }
         kept.push(yoke.Obj.new().str("role",m.role.name()).raw("content",content(text)).raw("toolCallID",nullable(m.call_id)).raw("phase","null").done())
     }
     kept.reverse()
@@ -85,18 +86,18 @@ priv fn node_json(n: store.Node) -> str fails { store.Error } {
 priv fn tree_page(session: store.Session,r: Request) -> Response fails { store.Error } {
     let nodes = session.tree.outline()?
     let end = nodes.len()
-    if r.query.lookup("cursor") is .Some(anchor) { end = nodes.find_index({ n => n.entry.id==anchor }) ?? return problem(400,"invalid_cursor") }
+    if r.query.lookup("cursor") is .Some(anchor) { end = nodes.find_index({ n => n.entry.id==anchor }) ?? return problem(400,"invalid_cursor_anchor") }
     let count = if r.query.contains("limit") { page_limit(r) } else { 200 }
     let start = end-std.num.min(end,count)
     let entries: Vec<str> = []
     for i in start..end { entries.push(node_json(nodes[i])?) }
     let next = if start>0 && start<end { nodes[start].entry.id.clone() } else { "" }
     data(yoke.Obj.new().raw("revision","${session.info.tree_rev}").raw("leafID",opt(session.tree.leaf_id()))
-        .raw("entries",yoke.json_list(entries)).raw("totalEntries","${nodes.len()}").raw("cursor",cursor(next)).done())
+        .raw("entries",yoke.json_list(entries)).raw("totalEntries","${nodes.len()}").raw("cursor",cursor(r,next)).done())
 }
 priv fn inspect(mut s: Server,mut db: store.Store,id: str,r: Request,route: str,parts: Vec<str>) -> Response needs { Needs } fails { store.Error } {
     let session = db.load(id)?
-    if r.method=="GET" && parts.len()>=3 && parts[2]=="tool-call" { return traces(session,r,parts)? }
+    if r.method=="GET" && parts.len()>=3 && parts[2]=="tool-call" { return traces(s,session,r,parts)? }
     if r.method=="GET" && parts.len()>=3 && parts[2]=="message" { return messages(session,r,parts,db.event_seq(id)?)? }
     match route {
         "GET context" => return context(session,r)?,

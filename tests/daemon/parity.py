@@ -129,9 +129,6 @@ def collect(r):
 def normalized(path, value):
     if path == "health":
         return value["data"]["healthy"], value["data"]["protocolVersion"]
-    if path == "capabilities":
-        for feature in ["mcp", "processInspector"]:
-            value["data"]["features"].pop(feature)
     if path == "session":
         value["data"].pop("time")
         value["data"].pop("databasePath")

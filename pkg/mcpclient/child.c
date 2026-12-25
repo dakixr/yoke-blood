@@ -18,6 +18,8 @@
 #include <sys/syscall.h>
 #endif
 
+#include "../proc/guard.h"
+
 static char *path_copy(const char *p, size_t n) {
     return n && !memchr(p, 0, n) ? strndup(p, n) : NULL;
 }
@@ -75,7 +77,7 @@ done:
 
 typedef struct {
     pid_t pid;
-    int input, output, errors;
+    int input, output, errors, guard;
     char tail[8192];
     size_t used;
 } Child;
@@ -105,7 +107,7 @@ static void close_extra(long maxfd) {
 uint64_t yoke_mcp_start(const char *cwd, size_t cn, const char *args, size_t an,
                         const char *env, size_t en) {
     char *dir = path_copy(cwd, cn), **av = unpack(args, an), **ev = unpack(env, en);
-    int f[6] = {-1,-1,-1,-1,-1,-1};
+    int f[8] = {-1,-1,-1,-1,-1,-1,-1,-1};
     Child *c = calloc(1, sizeof *c);
     char *paths = NULL, **commands = NULL;
     long maxfd = sysconf(_SC_OPEN_MAX);
@@ -127,10 +129,10 @@ uint64_t yoke_mcp_start(const char *cwd, size_t cn, const char *args, size_t an,
             if (asprintf(&commands[i], "%s/%s", *part ? part : ".", av[0]) < 0) goto fail;
         }
     }
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, f) || pipe(f+2) || pipe(f+4)) goto fail;
-    for (int i = 0; i < 6; i++) {
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, f) || pipe(f+2) || pipe(f+4) || pipe(f+6)) goto fail;
+    for (int i = 0; i < 8; i++) {
         if (f[i] < 3 || fcntl(f[i], F_SETFD, FD_CLOEXEC)) goto fail;
-        if (!(i % 2) && fcntl(f[i], F_SETFL, O_NONBLOCK)) goto fail;
+        if (i < 6 && !(i % 2) && fcntl(f[i], F_SETFL, O_NONBLOCK)) goto fail;
     }
 #ifdef SO_NOSIGPIPE
     int yes = 1;
@@ -141,11 +143,14 @@ uint64_t yoke_mcp_start(const char *cwd, size_t cn, const char *args, size_t an,
     if (!c->pid) {
         if (setpgid(0, 0) || chdir(dir) || dup2(f[1], 0) < 0 ||
             dup2(f[3], 1) < 0 || dup2(f[5], 2) < 0) _exit(126);
+        guard_group(f[6]);
         close_extra(maxfd);
         for (size_t i = 0; commands[i]; i++) execve(commands[i], av, ev);
         _exit(127);
     }
     setpgid(c->pid, c->pid);
+    c->guard = f[7];
+    f[7] = -1;
     c->input = f[0];
     c->output = f[2];
     c->errors = f[4];
@@ -155,7 +160,7 @@ fail:
     free(c);
     c = NULL;
 done:
-    for (int i = 0; i < 6; i++) if (f[i] >= 0) close(f[i]);
+    for (int i = 0; i < 8; i++) if (f[i] >= 0) close(f[i]);
     if (commands) for (size_t i = 0; commands[i]; i++) free(commands[i]);
     free(commands);
     free(paths);
@@ -228,6 +233,7 @@ void yoke_mcp_close(uint64_t h) {
     kill(-c->pid, SIGKILL);
     kill(c->pid, SIGKILL);
     while (waitpid(c->pid, NULL, 0) < 0 && errno == EINTR) {}
+    close(c->guard);
     close(c->output);
     if (c->errors >= 0) close(c->errors);
     free(c);

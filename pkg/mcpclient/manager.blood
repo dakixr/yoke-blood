@@ -29,13 +29,21 @@ pub fn open(w: yoke.Workspace, policy: Vec<Policy> = []) -> Manager from {} need
 
 pub fn open_with_env(w: yoke.Workspace, vars: Vec<(str, str)>, policy: Vec<Policy> = []) -> Manager from {}
     needs { std.sys.Fs } fails { Error } {
+    create(w,vars,policy,load(w,policy)?)
+}
+
+/// Start without opening config files. Calls refresh configuration before dispatch.
+pub fn lazy(w: yoke.Workspace) -> Manager from {} needs { std.sys.Env } {
+    create(w,std.sys.Env.vars(),[],Config {})
+}
+
+priv fn create(w: yoke.Workspace,vars: Vec<(str,str)>,policy: Vec<Policy>,config: Config) -> Manager from {} {
     let environment: Map<str, str> = Map.new()
     for pair in vars {
         let (key, value) = pair
         environment.insert(key.clone(), value.clone())
     }
-    let config = load(w, policy)?
-    let state = State { environment, workspace: w.clone(), policy: policy.clone(), config, slots: Vec.new_linear<Slot>() }
+    let state = State { environment, workspace: w.clone(), policy: policy.clone(), config:config.clone(), slots: Vec.new_linear<Slot>() }
     Manager { state: std.sync.Shared.new_mutex(move state) }
 }
 

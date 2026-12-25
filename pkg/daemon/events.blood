@@ -11,6 +11,7 @@ priv fn stamp() -> str needs { std.sys.Clock } { std.json.encode(std.sys.Clock.w
 priv struct Stream { session: str, lease: str, only_lease: bool }
 priv struct Wait { session: str, until: u64, drain: bool }
 priv struct Runtime {
+    owner: str = ""
     pending: str = ""
     request: str = ""
     details: str = ""
@@ -39,10 +40,21 @@ priv struct Server {
     waiting: Map<i32,Wait> = Map.new()
     packets: Map<i32,Packet> = Map.new()
     active: Map<str,Runtime> = Map.new()
+    commands: Map<str,Command> = Map.new()
+    handles: Map<str,str> = Map.new()
+    controls: Map<str,Control> = Map.new()
+    live: Map<str,Vec<Trace>> = Map.new()
+    mcp: Map<str,Vec<str>> = Map.new()
+    menus: Map<i32,Menu> = Map.new()
+    parked: Map<str,i32> = Map.new()
+    expires: Map<i32,u64> = Map.new()
+    profiles: Map<i32,str> = Map.new()
     workers: Map<i32,str> = Map.new()
     policies: Map<str,Map<str,bool>> = Map.new()
+    interactive: Map<str,bool> = Map.new()
+    plans: Map<str,str> = Map.new()
     modes: Map<str,str> = Map.new()
-    bindings: Map<str,(str,bool)> = Map.new()
+    bindings: Map<str,(str,str,bool)> = Map.new()
     clients: Map<str,str> = Map.new()
     owners: Map<str,Vec<str>> = Map.new()
     ready: Vec<str> = []

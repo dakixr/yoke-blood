@@ -1,8 +1,8 @@
 namespace daemon
 
-priv const BUILD: str = "yoke-blood-0.1.0"
+priv const BUILD: str = "yoke-blood-0.2.0"
 priv const FEATURES: str = """
-    {"protocolVersion":"3","features":{"globalEvents":true,"promptAdmission":true,"inputLifecycle":true,"steering":true,"queueEditor":true,"sessionTree":true,"toolInspector":true,"processInspector":false,"pty":false,"permissions":true,"questions":true,"mcp":false,"skills":true,"images":true,"sessionArchive":true,"sessionTitleRegeneration":true},"limits":{"maxPromptBytes":1048576,"maxAttachmentBytes":20971520,"historyPageMax":200}}
+    {"protocolVersion":"3","features":{"globalEvents":true,"promptAdmission":true,"inputLifecycle":true,"steering":true,"queueEditor":true,"sessionTree":true,"toolInspector":true,"processInspector":true,"pty":false,"permissions":true,"questions":true,"mcp":true,"skills":true,"images":true,"sessionArchive":true,"sessionTitleRegeneration":true},"limits":{"maxPromptBytes":1048576,"maxAttachmentBytes":20971520,"historyPageMax":200}}
     """
 priv fn leases(s: Server) -> Vec<str> {
     let list: Vec<str> = []
@@ -12,7 +12,7 @@ priv fn leases(s: Server) -> Vec<str> {
     }
     list
 }
-priv fn busy(s: Server) -> bool { s.workers.len()>0 || s.ready.len()>0 }
+priv fn busy(s: Server) -> bool { s.workers.len()>s.parked.len() || s.ready.len()>0 }
 priv fn status(s: Server,mut db: store.Store) -> Response needs { Needs } fails { store.Error } {
     let running: Vec<str> = []
     for id in s.active.keys_view() { if occupied(runtime(s,id)) { running.push(id.clone()) } }
@@ -27,9 +27,10 @@ priv fn status(s: Server,mut db: store.Store) -> Response needs { Needs } fails 
 priv fn route(mut s: Server,mut db: store.Store,r: Request) -> Response needs { Needs } fails { store.Error } {
     let max_limit: u64 = if r.path.ends_with("/output") { 500 } else if r.path.ends_with("/tree") { 2000 } else if r.path.ends_with("/context") || r.path=="location/browse" { 1000 } else { 200 }
     if page_limit(r)==0 || page_limit(r)>max_limit { return bad() }
+    if r.path=="process" || r.path.starts_with("process/") { return processes(mut s,r)? }
     let method = "${r.method} ${r.path}"
     match method {
-        "GET health" => return data(yoke.Obj.new().bool("healthy",true).str("version","0.1.0").str("protocolVersion","3").str("buildID",BUILD).done()),
+        "GET health" => return data(yoke.Obj.new().bool("healthy",true).str("version","0.2.0").str("protocolVersion","3").str("buildID",BUILD).done()),
         "GET openapi.json" => return Response {body:SCHEMA.clone()},
         "GET daemon/identity" => {
             let nonce = param(r,"nonce")
@@ -74,8 +75,7 @@ priv fn route(mut s: Server,mut db: store.Store,r: Request) -> Response needs { 
         "GET command" => return data(COMMANDS),
         "GET skill" => return skills(mut s,mut db,r,"","")?,
         "GET tool" => return tools(mut s,mut db,r,param(r,"sessionID"))?,
-        "GET mcp" => return data("[]"),
-        "GET process" => return Response {body:"{\"data\":[],\"cursor\":{\"next\":null,\"previous\":null},\"total\":0}"},
+        "GET mcp" => return mcp_route(mut s,mut db,r,"","")?,
         _ => (),
     }
     if r.path.starts_with("session/") { return session_route(mut s,mut db,r)? }
@@ -96,17 +96,28 @@ priv fn catalog(s: Server,r: Request) -> Response needs { Needs } {
         if Net.directory(root)==0 { return problem(400,"workspace_unavailable") }
         let entries: Vec<str> = []
         for e in std.sys.Fs.list(root) ?? [] {
-            if entries.len()>=500 { break }
+            if entries.len()>=(if r.query.contains("limit") { page_limit(r) } else { 500 }) { break }
             let child = std.path.join(root,e.name)
             if Net.directory(child)!=0 { entries.push(yoke.Obj.new().str("name",e.name).str("directory",child).done()) }
         }
         let parent = std.path.parent(root) ?? ""
         return data(yoke.Obj.new().str("browseDirectory",root).raw("parentDirectory",nullable(parent)).str("selectableDirectory",root).str("separator","/").raw("entries",yoke.json_list(entries)).done())
     }
-    catalog_models(dir,r)
+    catalog_models(s.home,dir,r)
 }
 
 priv fn disconnect(mut s: Server,fd: i32) needs { Net } {
+    for key in s.controls.keys_view().to_vec() {
+        let control=s.controls.get_view(key) ?? continue
+        if control.fd==fd { let _ = s.controls.remove(key) }
+    }
+    let menus = s.menus.keys_view().to_vec()
+    for key in menus {
+        let m = s.menus.get_view(key) ?? continue
+        if m.client==fd { let _ = s.menus.remove(key)
+            let _ = s.packets.remove(key)
+            Net.close(key) }
+    }
     let abandoned: Vec<str> = []
     for id in s.titles.keys_view() { if s.titles.lookup(id)==.Some(fd) { abandoned.push(id.clone()) } }
     for id in abandoned { let _ = s.titles.remove(id) }
@@ -117,11 +128,12 @@ priv fn disconnect(mut s: Server,fd: i32) needs { Net } {
 }
 
 priv fn receive(mut s: Server,mut db: store.Store,fd: i32,local: bool,buf: [u8]) needs { Needs } {
+    if s.menus.contains(fd) { menu_bytes(mut s,mut db,fd,buf) ?? ()
+        return }
     if s.workers.lookup(fd) is .Some(id) {
         worker_bytes(mut s,mut db,fd,id,buf) catch { e => {
             std.sys.Stdio.eprintln("Could not save turn for $id: ${e.message()}")
-            let _ = s.workers.remove(fd)
-            disconnect(mut s,fd)
+            retire(mut s,fd)
             if s.titles.remove(id) is .Some(waiter) { reply(waiter,problem(502,"title_regeneration_failed")) }
             let current = runtime(s,id)
             let failed = Runtime {error:"Could not save turn.",revision:current.revision+1}
@@ -132,7 +144,9 @@ priv fn receive(mut s: Server,mut db: store.Store,fd: i32,local: bool,buf: [u8])
         }}
         return
     }
-    if buf.len==0 || s.titles.keys_view().any({ id => s.titles.lookup(id)==.Some(fd) }) || s.streams.contains(fd) || s.waiting.contains(fd) { disconnect(mut s,fd)
+    let deferred = s.controls.keys_view().any({ k => if s.controls.get_view(k) is .Some(c) { c.fd==fd } else { false } }) ||
+        s.menus.keys_view().any({ k => if s.menus.get_view(k) is .Some(m) { m.client==fd } else { false } })
+    if buf.len==0 || deferred || s.titles.keys_view().any({ id => s.titles.lookup(id)==.Some(fd) }) || s.streams.contains(fd) || s.waiting.contains(fd) { disconnect(mut s,fd)
         return }
     let packet = s.packets.remove(fd) ?? Packet {bytes:std.bytes.Bytes.new(),at:tick()}
     let buffered = packet.bytes.len()+buf.len
@@ -157,6 +171,13 @@ priv fn receive(mut s: Server,mut db: store.Store,fd: i32,local: bool,buf: [u8])
 
 priv fn maintain(mut s: Server,mut db: store.Store) needs { Needs } fails { store.Error } {
     let now = tick()
+    for key in s.controls.keys_view().to_vec() {
+        let control=s.controls.get_view(key) ?? continue
+        if now>=control.until || !s.commands.contains(control.process) {
+            reply(control.fd,problem(409,"process_input_failed"))
+            let _ = s.controls.remove(key)
+        }
+    }
     let completed: Vec<i32> = []
     for fd in s.waiting.keys_view() {
         let w = s.waiting.get_view(fd) ?? continue
@@ -174,28 +195,44 @@ priv fn maintain(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
     let expired: Vec<i32> = []
     for fd in s.packets.keys_view() {
         let p = s.packets.get_view(fd) ?? continue
-        if !s.workers.contains(fd) && now>p.at+15000 { expired.push(fd) }
+        if !s.menus.contains(fd) && !s.workers.contains(fd) && now>p.at+15000 { expired.push(fd) }
     }
     for fd in expired { disconnect(mut s,fd) }
+    for key in s.menus.keys_view().to_vec() {
+        let m = s.menus.get_view(key) ?? continue
+        if now>=m.until { menu_bytes(mut s,mut db,key,[])? }
+    }
     let overdue: Vec<i32> = []
     for fd in s.workers.keys_view() {
         let id = s.workers.get_view(fd) ?? continue
         let t = runtime(s,id)
-        if t.deadline>0 && now>t.deadline { overdue.push(fd) }
+        if (t.deadline>0 && now>t.deadline) || now>(s.expires.lookup(fd) ?? now) { overdue.push(fd) }
     }
     for fd in overdue { receive(mut s,mut db,fd,false,[]) }
     if s.ready.len()>0 { schedule(mut s,mut db)? }
     if busy(s) || leases(s).len()>0 { s.last=now }
+    if s.menus.len()>0 { s.last=now }
     if s.exit=="" && s.idle>0 && now>=s.last+s.idle { s.exit="idle" }
     Net.reap()
 }
 
-priv fn serve_loop(mut s: Server,mut db: store.Store) needs { Needs } fails { store.Error } {
+priv fn announce(port: u64,token: str,browser: bool) -> u8 needs { Net,std.sys.Stdio } {
+    let url = "http://127.0.0.1:$port/#token=$token"
+    if print_line(url)!=0 { return 1 }
+    if browser && Net.browser(url)!=0 { std.sys.Stdio.eprintln("Could not open browser. Open the printed address manually.")
+        return 1 }
+    0
+}
+
+priv fn serve_loop(mut s: Server,mut db: store.Store,args: Vec<str>) needs { Needs } fails { store.Error } {
     db.open_journal()?
     recover(s,mut db)?
     let record = yoke.Obj.new().raw("pid","${Net.pid()}").str("build_id",BUILD).str("protocol_version","3")
         .str("socket","${s.home}/.yoke-blood/daemon.sock").raw("port","${s.port}").str("token",s.token).bool("idle_exit",s.idle>0).raw("started_at",stamp()).done()
     if Net.publish(record)!=0 { fail store.Error.Failed {message:"Discovery failed."} }
+    if !args.contains("--daemon") && announce(s.port.to_u64(),s.token,args.contains("--open"))!=0 {
+        fail store.Error.Failed {message:"Cannot announce web UI."}
+    }
     let buf = Vec.filled<u8>(65536,0)
     while s.exit=="" || busy(s) {
         let fd: i32 = 0
@@ -218,6 +255,10 @@ priv fn serve_loop(mut s: Server,mut db: store.Store) needs { Needs } fails { st
 pub fn serve(args: Vec<str>) -> u8 needs { Needs } {
     let home = std.sys.Env.var("HOME") ?? return 1
     let base = "$home/.yoke-blood"
+    if !args.contains("--daemon") && (try connect(false)).is_ok() {
+        let record = std.json.Value.parse(std.sys.Fs.read_text("$base/daemon.json") ?? return 1) ?? return 1
+        return announce(yoke.opt_u64(record,"port") ?? return 1,field(record,"token"),args.contains("--open"))
+    }
     let requested = std.sys.Env.var("YOKE_BLOOD_DAEMON_PORT")
     if args.find_index({ x => x=="--port" }) is .Some(i) {
         if i+1>=args.len() { return 2 }
@@ -233,7 +274,7 @@ pub fn serve(args: Vec<str>) -> u8 needs { Needs } {
     defer store.Store.close(move db)
     let idle: u64 = if args.contains("--no-idle-exit") || !args.contains("--daemon") { 0 } else { 5000 }
     let s = Server {port:bound,token,home,idle,last:tick(),heartbeat:tick()+15000}
-    serve_loop(mut s,mut db) catch { e => {
+    serve_loop(mut s,mut db,args) catch { e => {
         std.sys.Stdio.eprintln(e.message())
         return 1
     }}

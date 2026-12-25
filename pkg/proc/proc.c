@@ -37,6 +37,8 @@
 extern char **environ;
 #endif
 
+#include "guard.h"
+
 #define RETAINED_BYTES (1024u * 1024u)
 #define READ_BYTES 4096
 #define MS 1000000ull
@@ -65,6 +67,7 @@ typedef struct {
     source out[2];
     int input;   /* stdin, or the terminal's master side */
     int exit_fd; /* readable once the leader exits; -1 where the system has no such thing */
+    int guard[2];
     int control[2];
     int changed[2];
     int change_pending;
@@ -303,6 +306,7 @@ static void *supervise(void *arg) {
         pump(p, wait);
     }
     for (int i = 0; i < 2; i++) close_source(p, &p->out[i]);
+    close_fd(&p->guard[1]);
     reap(p);
     pthread_mutex_lock(&p->lock);
     close_fd(&p->input);
@@ -387,9 +391,10 @@ static char *candidates(const char *program, char **env) {
 }
 
 /* Runs between fork and exec: only async-signal-safe calls. */
-static void run_child(const int io[3], int report, const char *cwd, const char *files, char **argv, char **env) {
+static void run_child(const int io[3], int report, int guard, const char *cwd, const char *files, char **argv, char **env) {
     int32_t why[2] = {0, 0};
-    setsid();
+    if (setsid() < 0) _exit(126);
+    guard_group(guard);
     for (int i = 0; i < 3; i++) dup2(io[i], i);
     if (report != 3) dup2(report, 3);
     fcntl(3, F_SETFD, FD_CLOEXEC);
@@ -437,6 +442,7 @@ static void discard(proc *p) {
     for (int i = 0; i < 2; i++) {
         if (p->out[i].fd == p->input) p->input = -1;
         close_fd(&p->out[i].fd);
+        close_fd(&p->guard[i]);
         close_fd(&p->control[i]);
         close_fd(&p->changed[i]);
     }
@@ -475,12 +481,13 @@ uint64_t yoke_proc_launch(const uint8_t *args, size_t args_len, const uint8_t *v
     }
     p->out[0].fd = p->out[1].fd = p->input = p->exit_fd = -1;
     p->control[0] = p->control[1] = p->changed[0] = p->changed[1] = -1;
+    p->guard[0] = p->guard[1] = -1;
     p->next_seq = 1;
     p->tty = tty;
     pthread_mutex_init(&p->lock, NULL);
     pthread_cond_init(&p->done, NULL);
 
-    int ok = make_pipe(p->control) == 0 && make_pipe(p->changed) == 0 && make_pipe(report) == 0;
+    int ok = make_pipe(p->guard) == 0 && make_pipe(p->control) == 0 && make_pipe(p->changed) == 0 && make_pipe(report) == 0;
     if (ok && tty) {
         ok = make_terminal(&p->out[0].fd, &io[0]) == 0;
         p->input = p->out[0].fd;
@@ -500,10 +507,11 @@ uint64_t yoke_proc_launch(const uint8_t *args, size_t args_len, const uint8_t *v
         p->started = now_ns();
         p->deadline = timeout_ms ? p->started + timeout_ms * MS : 0;
         pid = fork();
-        if (pid == 0) run_child(io, report[1], (const char *)cwd, files, argv, env);
+        if (pid == 0) run_child(io, report[1], p->guard[0], (const char *)cwd, files, argv, env);
         ok = pid > 0;
     }
     if (!ok) *error = errno;
+    close_fd(&p->guard[0]);
     close_fd(&report[1]);
     for (int i = 0; i < 3; i++) close_fd(&io[i]);
     if (ok) {
@@ -549,7 +557,7 @@ out:
 
 static proc *of(uint64_t h) { return (proc *)(uintptr_t)h; }
 
-enum { FINISHED, EXIT_CODE, TIMED_OUT, FAILED, LEADER_EXITED, ELAPSED_NS, LATEST_SEQ, DROPPED_SEQ, TTY, FIELDS };
+enum { FINISHED, EXIT_CODE, TIMED_OUT, FAILED, LEADER_EXITED, ELAPSED_NS, LATEST_SEQ, DROPPED_SEQ, TTY, PID, FIELDS };
 
 void yoke_proc_state(uint64_t h, int64_t *out, size_t len) {
     proc *p = of(h);
@@ -561,6 +569,7 @@ void yoke_proc_state(uint64_t h, int64_t *out, size_t len) {
     out[FAILED] = p->failed;
     out[LEADER_EXITED] = p->exited;
     out[TTY] = p->tty;
+    out[PID] = p->pid;
     out[ELAPSED_NS] = (int64_t)((p->finished ? p->finished_at : now_ns()) - p->started);
     out[LATEST_SEQ] = (int64_t)(p->next_seq - 1);
     out[DROPPED_SEQ] = (int64_t)p->dropped;
@@ -639,7 +648,38 @@ void yoke_proc_settle(uint64_t h) {
     pthread_mutex_unlock(&p->lock);
 }
 
+/* Observers borrow handles only while holding this lock. The process pump
+ * never uses it, so waiting for termination from an observer is safe. */
+static pthread_mutex_t registry = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint64_t handle, number; char *meta; } slots[128];
+void yoke_proc_lock(void) { pthread_mutex_lock(&registry); }
+void yoke_proc_unlock(void) { pthread_mutex_unlock(&registry); }
+void yoke_proc_register(uint64_t h, uint64_t number, const char *meta, size_t len) {
+    if (len >= 65536) return;
+    yoke_proc_lock();
+    for (int i=0; i<128; ++i) if (!slots[i].handle) {
+        slots[i].meta = strndup(meta,len);
+        slots[i].number = number;
+        slots[i].handle = h;
+        break;
+    }
+    yoke_proc_unlock();
+}
+uint64_t yoke_proc_slot(uint64_t i, uint64_t *number, char *out, size_t len) {
+    if (i>=128 || !slots[i].meta || strlen(slots[i].meta)>=len) return 0;
+    *number = slots[i].number;
+    strcpy(out,slots[i].meta);
+    return slots[i].handle;
+}
+
 void yoke_proc_release(uint64_t h) {
+    yoke_proc_lock();
+    for (int i=0; i<128; ++i) if (slots[i].handle==h) {
+        free(slots[i].meta);
+        slots[i].meta = NULL;
+        slots[i].handle = 0;
+    }
+    yoke_proc_unlock();
     proc *p = of(h);
     yoke_proc_terminate(h);
     pthread_join(p->thread, NULL);

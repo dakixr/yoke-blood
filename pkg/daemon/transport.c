@@ -13,6 +13,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
 #include <netinet/in.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -32,7 +33,7 @@ struct asset { const char *path, *mime, *data; size_t len; };
 enum { LIMIT=384, MAX_PENDING=32*1024*1024 };
 static struct pollfd fds[LIMIT];
 static struct peer {
-    int local, closing, seen;
+    int local, closing, seen, control;
     pid_t pid;
     char *data;
     size_t off, len;
@@ -87,6 +88,11 @@ int32_t yb_start(const char *p,size_t n,int32_t port,int32_t fallback) {
     char base[PATH_MAX], lock[PATH_MAX];
     if(!n || p[0]!='/' || n+13>=sizeof(sockpath) || executable()) return -1;
     memcpy(base,p,n); base[n]=0;
+    struct rlimit rl;
+    if(!getrlimit(RLIMIT_NOFILE,&rl) && rl.rlim_cur<1024) {
+        rl.rlim_cur=rl.rlim_max<1024?rl.rlim_max:1024;
+        setrlimit(RLIMIT_NOFILE,&rl);
+    }
     umask(077);
     if(mkdir(base,0700) && errno!=EEXIST) return -1;
     struct stat st;
@@ -139,16 +145,21 @@ void yb_close(int32_t i) {
         kill(peers[i].pid,SIGKILL);
         while(waitpid(peers[i].pid,NULL,0)<0 && errno==EINTR) {}
     }
+    if(peers[i].control>0) close(peers[i].control);
     close(fds[i].fd); fds[i].fd=-1;
     pending-=peers[i].len;
     free(peers[i].data); peers[i]=(struct peer){0};
 }
-void yb_cancel(int32_t i) {
-    if(i>=2 && i<LIMIT && peers[i].pid>0) {
-        shutdown(fds[i].fd,SHUT_WR);
-        kill(peers[i].pid,SIGTERM);
+// A cancellation belongs to one turn. A late datagram must not cancel its successor.
+#include <stdatomic.h>
+static _Atomic uint64_t stopped_turn;
+void yb_cancel(int32_t i,uint64_t turn) {
+    if(i>=2 && i<LIMIT && peers[i].control>0) {
+        ssize_t n=send(peers[i].control,&turn,sizeof(turn),MSG_DONTWAIT|MSG_NOSIGNAL);
+        (void)n;
     }
 }
+uint64_t yb_stopped(void) { return atomic_load(&stopped_turn); }
 int32_t yb_send(int32_t i,const char *p,size_t n,int32_t done) {
     if(i<2 || i>=LIMIT || fds[i].fd<0) return -1;
     struct peer *c=&peers[i];
@@ -193,13 +204,15 @@ static int flush(int i) {
 int64_t yb_next(int32_t *id,int32_t *local,char *buf,size_t len) {
     static int cursor=1;
     if(stopping) return -2;
-    int count=poll(fds,LIMIT,250);
+    int end=LIMIT;
+    while(end>2 && fds[end-1].fd<0) end--;
+    int count=poll(fds,end,250);
     if(count<0) return 0;
     time_t now=time(NULL);
     for(int k=0;k<LIMIT;k++) {
         int i=cursor=(cursor+1)%LIMIT;
         struct pollfd *f=&fds[i];
-        if(f->fd<0) continue;
+        if(i>=end || f->fd<0) continue;
         if(i>=2 && !peers[i].seen && !peers[i].pid && now-peers[i].since>15) {
             *id=i; return -1;
         }
@@ -228,6 +241,11 @@ int32_t yb_spawn(const char *env,size_t n) {
     if(!vars) {close(pair[0]);close(pair[1]);return -1;}
     size_t count=0;
     for(size_t j=0;j<n;j+=strlen(env+j)+1) if(env[j]) vars[count++]=(char*)env+j;
+    int ctl[2];
+    if(socketpair(AF_UNIX,SOCK_DGRAM,0,ctl)) {
+        free(vars); close(pair[0]); close(pair[1]); return -1;
+    }
+    fcntl(ctl[0],F_SETFD,FD_CLOEXEC);
     pid_t parent=getpid(), pid=fork();
     if(pid==0) {
 #ifndef __APPLE__
@@ -239,13 +257,16 @@ int32_t yb_spawn(const char *env,size_t n) {
         close(pair[0]);
         if(dup2(pair[1],0)<0 || dup2(pair[1],1)<0) _exit(1);
         close(pair[1]);
+        if(dup2(ctl[1],3)<0) _exit(1);
+        close(ctl[1]);
         char *argv[]={exe,"daemon-worker",NULL};
         execve(exe,argv,n?vars:environ);
         _exit(127);
     }
-    free(vars); close(pair[1]);
-    if(pid<0) {close(pair[0]); return -1;}
-    if(setup(i,pair[0])<0) {kill(pid,SIGKILL);return -1;}
+    close(ctl[1]); free(vars); close(pair[1]);
+    if(pid<0) {close(ctl[0]);close(pair[0]); return -1;}
+    if(setup(i,pair[0])<0) {close(ctl[0]);kill(pid,SIGKILL);return -1;}
+    peers[i].control=ctl[0];
     peers[i].pid=pid;
     return i;
 }
@@ -345,4 +366,80 @@ int32_t yb_materialize(const char *id,size_t n,const char *data,size_t len) {
     }
     close(dir);
     return result;
+}
+
+// Keep discovery callable from an attach task, where Stdio is unavailable.
+void yb_warn(void) {
+    fputs("Warning: attaching to a busy daemon running a different build. Restart it when idle.\n",stderr);
+}
+
+int32_t yb_browser(const char *url,size_t n) {
+    char address[256];
+    if(n>=sizeof(address)) return -1;
+    memcpy(address,url,n);
+    address[n]=0;
+#ifdef __APPLE__
+    const char *program="open";
+#else
+    const char *program="xdg-open";
+#endif
+    pid_t pid=fork();
+    if(pid<0) return -1;
+    if(!pid) {
+        execlp(program,program,address,(char*)NULL);
+        _exit(127);
+    }
+    int status;
+    while(waitpid(pid,&status,0)<0) if(errno!=EINTR) return -1;
+    return status;
+}
+
+#include <pthread.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+static void *watch_parent(void *unused) {
+    (void)unused;
+    int k=kqueue();
+    pid_t pid=getppid();
+    struct kevent change, event;
+    EV_SET(&change,pid,EVFILT_PROC,EV_ADD,NOTE_EXIT,0,NULL);
+    if(pid<=1 || k<0 || kevent(k,&change,1,NULL,0,NULL)<0 || pid!=getppid()) _exit(1);
+    while(kevent(k,NULL,0,&event,1,NULL)<0 && errno==EINTR) {}
+    _exit(1);
+}
+#endif
+int32_t yb_worker_init(void) {
+#ifdef __APPLE__
+    pthread_t watcher;
+    if(pthread_create(&watcher,NULL,watch_parent,NULL)) return -1;
+    pthread_detach(watcher);
+#endif
+    return 0;
+}
+
+// Worker events have two producers. Keep complete frames contiguous.
+void yb_emit(const char *data,size_t len) {
+    static pthread_mutex_t output=PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&output);
+    while(len) {
+        ssize_t n=write(1,data,len);
+        if(n<0 && errno==EINTR) continue;
+        if(n<=0) break;
+        data+=n; len-=n;
+    }
+    pthread_mutex_unlock(&output);
+}
+int32_t yb_control(int32_t i,const char *data,size_t len) {
+    if(i<2 || i>=LIMIT || !peers[i].control || len>65536) return -1;
+    return send(peers[i].control,data,len,MSG_DONTWAIT|MSG_NOSIGNAL)==(ssize_t)len?0:-1;
+}
+int32_t yb_instruction(char *buf,size_t len) {
+    ssize_t n=recv(3,buf,len,MSG_DONTWAIT);
+    if(n==(ssize_t)sizeof(uint64_t)) {
+        uint64_t turn;
+        memcpy(&turn,buf,sizeof(turn));
+        atomic_store(&stopped_turn,turn);
+        return 0;
+    }
+    return n>0?(int32_t)n:0;
 }

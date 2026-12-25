@@ -14,6 +14,7 @@ pub struct Launch { argv: Vec<str>, cwd: str, env: Vec<str>, tty: bool = false, 
     /// The program itself exited, though a descendant may still hold its output open.
     leader_exited: bool
     tty: bool
+    pid: u64 = 0
     elapsed_ns: u64
     /// Sequence number of the newest output chunk, and of the newest one already discarded.
     latest: u64
@@ -28,6 +29,8 @@ pub struct OutputChunk { seq: u64, text: str }
 pub shareable service Processes {
     /// Starts a program that leads its own session.
     fn launch(l: Launch) -> u64 fails { ProcessError };
+    fn register(_id: u64, _number: u64, _command: str, _cwd: str, _call: str) {}
+    fn observe(_visit: |u64,u64,str| -> ()) {}
     fn state(id: u64) -> ProcessState;
     /// The first retained chunk after a sequence number.
     fn output(id: u64, after: u64) -> Option<OutputChunk>;
@@ -54,6 +57,7 @@ struct Ending { id: u64, exit_code: i64, elapsed_ns: u64, ended_ns: u64, command
 
 /// The processes of one session. Call `close_processes` before dropping it.
 pub struct ProcessTable {
+    call: str = ""
     priv next: u64 = 0
     priv live: Vec<Managed> = []
     /// Finished processes that were read or cancelled, oldest first.
@@ -113,6 +117,7 @@ priv fn start_process(mut t: ProcessTable, l: Launch, command: str) -> u64
     if t.next == 0 { t.next = 1000 + std.sys.Clock.wall().ns.to_u64() / 1000 % 99_000 }
     let id = t.next
     t.next += 1
+    Processes.register(handle,id,command,l.cwd,t.call)
     t.live.push(Managed { id, handle, command: command.clone(), cwd: l.cwd.clone(), started_ns: std.sys.Clock.now() })
     id
 }

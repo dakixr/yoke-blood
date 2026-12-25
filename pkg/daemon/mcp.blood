@@ -1,0 +1,125 @@
+namespace daemon
+
+/// Store only explicit overrides. Config reloads still see changes to other fields.
+priv fn overrides(items: std.json.Value) -> Vec<mcpclient.Policy> {
+    let list: Vec<mcpclient.Policy> = []
+    for i in 0..items.len() {
+        let v = items.at_view(i) ?? continue
+        let p = mcpclient.Policy {server:field(v,"server")}
+        if v.get_view("enabled") is .Some(b) { p.enabled=b.as_bool() }
+        if v.get_view("enabledTools") is .Some(xs) {
+            if xs.is_null() { p.clear_enabled_tools=true } else { p.enabled_tools=.Some(yoke.str_list(v,"enabledTools")) }
+        }
+        if v.get_view("disabledTools").is_some() { p.disabled_tools=.Some(yoke.str_list(v,"disabledTools")) }
+        list.push(p)
+    }
+    list
+}
+
+priv fn mcp_route(mut s: Server,mut db: store.Store,r: Request,id: str,name: str) -> Response needs { Needs } fails { store.Error } {
+    let dir = if id=="" { r.query.lookup("directory") ?? s.home.clone() } else { db.info(id)?.workspace ?? "" }
+    if Net.directory(dir)==0 { return problem(400,"workspace_unavailable") }
+    let changes = s.mcp.lookup(id) ?? []
+    let scope_name = yoke.opt_str(r.body,"scope") ?? "session"
+    let edit = r.method=="PATCH" && name!=""
+    if r.method=="PATCH" && (!edit || scope_name!="session") && occupied(runtime(s,id)) { return problem(409,"session_busy") }
+    if edit {
+        let item = yoke.Obj.new().str("server",name)
+        let count: u64 = 0
+        for key in ["enabled","enabledTools","disabledTools"] {
+            let v = r.body.get_view(key) ?? continue
+            if !v.is_null() {
+                if key=="enabled" && !v.is_bool() { return bad() }
+                if key!="enabled" && (!v.is_array() || yoke.str_list(r.body,key).len()!=v.len()) { return bad() }
+            }
+            item=item.raw(key,v.encode())
+            count+=1
+        }
+        if count==0 { return problem(400,"empty_mutation") }
+        if !["session","global","repo"].any({ x => x==scope_name }) { return bad() }
+        let raw = item.done()
+        if scope_name=="session" {
+            let w = yoke.Workspace {home:s.home.clone(),root:dir.clone(),shell:"/bin/sh"}
+            let config = mcpclient.load(w) ?? return problem(400,"mcp_config_update_failed")
+            if !config.servers.any({ x => x.name==name }) { return problem(404,"mcp_server_not_found") }
+            changes.push(raw)
+            s.mcp.insert(id.clone(),changes.clone())
+        } else { changes.push(raw) }
+    }
+    if s.menus.len()>=16 { return problem(503,"server_busy") }
+    let owner = (s.owners.lookup(id) ?? []).get_cloned(0) ?? ""
+    let env = s.clients.lookup("$id:$owner") ?? ""
+    let job = yoke.Obj.new().str("operation","mcp").str("root",dir).str("name",name).str("scope",scope_name)
+        .bool("tools",param(r,"includeTools")=="true").bool("all",param(r,"includeDisabledTools")=="true")
+        .raw("mcp",yoke.json_list(changes)).done()
+    let fd = Net.spawn(env)
+    if fd<0 || Net.send(fd,"$job\n",0)!=0 { Net.close(fd)
+        return problem(503,"server_busy") }
+    s.menus.insert(fd,Menu {client:r.fd,id:id.clone(),changed:r.method=="PATCH",until:tick()+60000})
+    Response {status:0}
+}
+
+priv struct Menu {client:i32,id:str,changed:bool,until:u64}
+
+priv fn menu_bytes(mut s: Server,mut db: store.Store,fd: i32,buf: [u8]) needs { Needs } fails { store.Error } {
+    let menu = s.menus.get_view(fd) ?? return
+    let packet = s.packets.remove(fd) ?? Packet {bytes:std.bytes.Bytes.new(),at:tick()}
+    packet.bytes.push_bytes(buf)
+    if buf.len>0 && buf[buf.len-1]!=10 && packet.bytes.len()<33554432 { s.packets.insert(fd,packet)
+        return }
+    let client=menu.client
+    let id=menu.id.clone()
+    let changed=menu.changed
+    let _ = s.menus.remove(fd)
+    Net.close(fd)
+    let v = std.json.Value.parse_bytes(packet.bytes.view_of()) ?? .Null
+    let status = yoke.opt_u64(v,"status") ?? 503
+    if status==200 && changed { let _ = publish(s,mut db,id,"session.mcp.updated",field(v,"body"),false)? }
+    if client>=0 { reply(client,if status==503 { problem(503,"server_busy") } else { Response {status,body:field(v,"body")} }) }
+}
+
+/// Inventory can perform blocking server discovery. It never runs in the listener.
+priv fn menu(job: std.json.Value) -> Response needs { std.sys.Env,std.sys.Fs,mcpclient.Runtime,std.tasks.Tasks } {
+    let home=std.sys.Env.var("HOME") ?? return bad()
+    let dir=field(job,"root")
+    let w=yoke.Workspace {root:dir.clone(),home:home.clone(),shell:"/bin/sh"}
+    let name=field(job,"name")
+    let policies=overrides(job.get("mcp") ?? .Null)
+    if name!="" && field(job,"scope")!="session" {
+        let p=policies.pop() ?? return bad()
+        mcpclient.edit(w,if field(job,"scope")=="repo" { .Repo } else { .Global },p) ?? return problem(400,"mcp_config_update_failed")
+    }
+    let config=mcpclient.load(w,policies) ?? return problem(400,"mcp_config_update_failed")
+    let manager=mcpclient.open(w,policies) ?? return problem(400,"mcp_config_update_failed")
+    defer mcpclient.Manager.close(move manager)
+    let rows: Vec<str> = []
+    for server in config.servers {
+        if name!="" && server.name!=name { continue }
+        let tools: Vec<str> = []
+        let status: str = "configured"
+        let error: str = ""
+        if server.enabled && yoke.flag(job,"tools") {
+            let result = scope { try mcpclient.Runtime.list(manager,server.name,false,std.tasks.scope_token()) }
+            match result {
+                .Ok(list) => {
+                    status="connected"
+                    for tool in list.tools {
+                        if yoke.flag(job,"all") || server.supports(field(tool,"name")) { tools.push(tool.encode()) }
+                    }
+                },
+                .Err(e) => { status="error"
+                    error=e.message.clone() },
+            }
+        }
+        let source = if server.source=="$dir/.yoke/mcp.json" && dir!=home { "repo" } else { "global" }
+        let row=yoke.Obj.new().str("name",server.name).str("transport",server.transport).str("scope",source)
+            .bool("enabled",server.enabled).str("sourcePath",server.source).str("status",status).raw("error",nullable(error))
+            .raw("enabledTools",(server.entry.get("enabled_tools") ?? .Null).encode())
+            .raw("disabledTools",std.json.encode(yoke.str_list(server.entry,"disabled_tools")))
+            .raw("tools",yoke.json_list(tools)).bool("truncated",false).done()
+        if name!="" { return data(row) }
+        rows.push(row)
+    }
+    if name!="" { return problem(404,"mcp_server_not_found") }
+    Response {body:yoke.Obj.new().raw("location",location(dir)).raw("data",yoke.json_list(rows)).done()}
+}

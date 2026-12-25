@@ -3,15 +3,19 @@
 A rewrite of [Yoke](https://github.com/dakixr/yoke), a coding agent for the
 terminal and browser, in [Blood](https://github.com/anomalyco/blood).
 
-**Status: early work.** Headless turns support OpenCode Go, Z.ai Coding Plan,
-ChatGPT Codex and configured Chat Completions endpoints. Shell commands are
-off until you enable them.
+It includes the terminal UI, per-user daemon, embedded web UI, SQLite session
+store, MCP client, compaction, steering, process inspector, and OpenCode Go,
+Z.ai Coding Plan, ChatGPT Codex, and configured Chat Completions endpoints.
+Shell commands are off until you enable them.
 
 ```sh
 yoke-blood providers doctor
 yoke-blood login codex
 yoke-blood models list
 yoke-blood models set codex:gpt-6.1-sol:high
+yoke-blood                          # open the terminal UI
+yoke-blood serve --open             # open the web UI
+yoke-blood resume                   # pick a saved session
 yoke-blood --headless "fix the failing test"
 ```
 

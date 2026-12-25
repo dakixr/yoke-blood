@@ -1,181 +1,140 @@
 namespace app
 
-/// `yoke-blood [--model provider:model[:effort]] [--root DIR] --headless PROMPT`
+/// `yoke-blood`: the command line. Turns run in the per-user daemon, which this starts when needed.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         // The variable means the same as in Python Yoke: it turns off certificate checks.
         let off = std.text.ascii_lower_str(std.sys.Env.var("YOKE_DISABLE_TLS") ?? "")
         let verify = ["", "0", "false", "no", "off"].any({ v => v == off })
-        provide { std.sys.FsSys, std.tasks.PoolTasks, http.DnsLookup, ossl.Live(verify), proc.Live } { start() }
+        provide {
+            std.sys.FsSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+            std.tasks.PoolTasks, http.DnsLookup, ossl.Live(verify), proc.Live, daemon.Net, attach.Socket, Running(std.sys.Env.vars()),
+        } { start(std.os.args()) }
     }
 }
 
-fn start() -> u8 needs { yoke.TurnNeeds, std.sys.Random, std.sys.FsSys, std.sys.Signals, std.sys.Stdio, std.sys.Env } {
-    let args = std.os.args()
-    if args.len() == 1 && args[0] == "version" { return say("0.1.0\n") }
-    let words: Vec<str> = []
-    let images: Vec<str> = []
-    let headless = false
-    let model: str = ""
-    let root: str = std.sys.cwd() ?? "/"
-    let prompt: str = ""
-    let i: u64 = 0
-    while i < args.len() {
-        match args[i][0..args[i].len()] {
-            "--headless" | "-p" => { headless = true },
-            "--image" if i + 1 < args.len() => {
-                i += 1
-                images.push(args[i].clone())
-            },
-            "--model" if i + 1 < args.len() => {
-                i += 1
-                model = args[i].clone()
-            },
-            "--root" if i + 1 < args.len() => {
-                i += 1
-                root = std.path.normalize(args[i])
-            },
-            "--root" | "--model" | "--image" => return complain("Missing value for ${args[i]}"),
-            _ => words.push(args[i].clone()),
-        }
-        i += 1
-    }
-    let home = std.sys.Env.var("HOME") ?? return complain("HOME is required.")
-    if home.len() == 0 { return complain("HOME is required.") }
-    if !root.starts_with("/") { root = std.path.normalize(std.path.join(std.sys.cwd() ?? "/", root)) }
-    let data = "$home/.yoke-blood"
-    let files: Vec<str> = ["$data/config.json"]
-    let dirs: Vec<str> = []
-    if std.path.normalize(root) != std.path.normalize(home) {
-        files.push("$root/.yoke/config.json")
-        dirs.push("$root/.yoke/skills")
-    }
-    dirs.push("$data/skills")
-    let config = try { yoke.load_config(files)? } catch { yoke.ConfigError { message } => return complain(message) }
-    // A project may choose a model, but cannot redirect credentials to a new endpoint.
-    let global = yoke.load_config(["$data/config.json"]) ?? return complain("Invalid global configuration.")
-    let endpoints = try { catalog(global)? } catch { yoke.ProviderError.Failed { message } => return complain(message), yoke.ProviderError.Cancelled => return 130 }
-    let (skills, warnings) = yoke.find_skills(dirs)
-    for w in warnings { std.sys.Stdio.eprintln("Warning: $w") }
-    if prompt.len() == 0 && words.len() > 0 {
-        if !headless && ["models", "providers", "login", "tools", "skills"].any({ x => x == words[0] }) {
-            return manage(words, endpoints, config, skills, data, root)
-        }
-        prompt = words[0].clone()
-    }
-    if prompt.len() == 0 && images.len() == 0 { return complain("Usage: yoke-blood [--model SEL] [--root DIR] --headless PROMPT") }
-    if model.len() == 0 {
-        model = config.default_model.clone() ?? ""
-        if model.len() == 0 {
-            for e in endpoints {
-                if ready(e, data) {
-                    model = "${e.name}:${e.default_model}"
-                    break
-                }
+/// Finds the daemon, and starts it if there is none.
+/// `vars` is this program's environment. Tasks cannot read the live one.
+priv layer Running(move vars: Vec<(str, str)>): attach.Discovery needs { daemon.Net, std.sys.Clock } {
+    fn resolve(_previous: attach.Endpoint) -> attach.Endpoint {
+        let env = std.sys.EnvMap.from(vars) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env.Fixed(move env) } {
+            match try daemon.connect() {
+                .Ok(c) => attach.Endpoint { socket: c.socket_path() },
+                .Err(_) => attach.Endpoint {},
             }
         }
-        if model.len() == 0 { return complain("No ready providers. Run yoke-blood providers doctor.") }
-        if config.default_effort is .Some(e) { model.push(":$e") }
     }
-    let id = "headless-${std.sys.Clock.wall().ns}"
-    let provider = try { select_model(endpoints, model, id)? } catch {
+}
+
+priv bundle AppNeeds = {
+    yoke.TurnNeeds, std.sys.Random, std.sys.FsSys, std.sys.Signals, std.sys.Stdio, std.sys.Env,
+    std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    daemon.Net, attach.Socket, attach.Discovery,
+}
+
+fn start(args: Vec<str>) -> u8 needs { AppNeeds } {
+    let first = args.get_cloned(0) ?? ""
+    if first == "version" || first == "--version" { return say("$VERSION\n") }
+    // These never read the workspace, and the daemon starts its own workers this way.
+    if ["serve", "daemon", "daemon-worker", "db", "session-handoff"].any({ c => c == first }) { return daemon.command(args) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return complain("HOME is required.") }
+    let managing = ["models", "providers", "login", "tools", "skills"].any({ c => c == first })
+    let o = if managing {
+        // `manage` reads its own options.
+        let root: str = ""
+        for i in 1..args.len() { if args[i - 1] == "--root" { root = args[i].clone() } }
+        Options { root, help: args.contains("--help") }
+    } else {
+        match parse_options(args) { .Ok(v) => v, .Err(e) => return complain(e) }
+    }
+    if o.help { return say(USAGE) }
+    let cwd = std.sys.cwd() ?? "/"
+    let root = if o.root.len() == 0 { cwd.clone() } else if o.root.starts_with("/") { std.path.normalize(o.root) } else { std.path.normalize(std.path.join(cwd, o.root)) }
+    if !((try std.sys.Fs.stat(root)) is .Ok(s) && s.kind == .Dir) { return complain("Not a directory: $root") }
+    let data = "$home/.yoke-blood"
+    let global = try { yoke.load_config(["$data/config.json"])? } catch { yoke.ConfigError { message } => return complain(message) }
+    let local = root != std.path.normalize(home)
+    let files: Vec<str> = ["$data/config.json"]
+    if local { files.push("$root/.yoke/config.json") }
+    let config = try { yoke.load_config(files)? } catch { yoke.ConfigError { message } => return complain(message) }
+    // Only the global config defines endpoints, so a project cannot send credentials elsewhere.
+    let endpoints = try { catalog(global)? } catch {
         yoke.ProviderError.Failed { message } => return complain(message), yoke.ProviderError.Cancelled => return 130,
     }
+    if managing {
+        let dirs: Vec<str> = []
+        if local { dirs.push("$root/.yoke/skills") }
+        dirs.push("$data/skills")
+        dirs.push("$home/.yoke/skills")
+        let (skills, warnings) = yoke.find_skills(dirs)
+        for w in warnings { std.sys.Stdio.eprintln("Warning: $w") }
+        return manage(args, endpoints, config, skills, data, root)
+    }
+    open(o, config, endpoints, home, root)
+}
+
+/// Opens a session in the terminal, or runs one turn in it.
+fn open(move o: Options, config: yoke.Config, endpoints: Vec<Endpoint>, home: str, root: str) -> u8 needs { AppNeeds } {
+    let resuming = o.words.get_cloned(0) == .Some("resume")
+    if resuming { let _ = std.Vec.remove(mut o.words, 0) ?? "" }
+    let options = attach.Options { endpoint: attach.Endpoint {}, directory: root.clone(), fork_from: o.fork_id.clone(),
+        session_id: o.session.clone(), skills: o.skills.clone() }
+    if resuming && o.words.len() > 0 { options.resume = std.Vec.remove(mut o.words, 0) ?? "" }
+    let prompt = if o.prompt.len() > 0 { o.prompt.clone() } else { std.text.join(o.words, " ") }
+    let images: Vec<str> = []
+    for path in o.images {
+        let full = if path.starts_with("/") { path.clone() } else { std.path.normalize(std.path.join(std.sys.cwd() ?? "/", path)) }
+        if !(std.sys.Fs.exists(full) ?? false) { return complain("No such image: $path") }
+        images.push(full)
+    }
+    // A saved session keeps its model unless --model says otherwise.
+    if o.model.len() > 0 || (options.resume.len() == 0 && !resuming && o.fork_id.len() == 0 && o.session.len() == 0) {
+        let p = match choose_model(o.model, config, endpoints, "$home/.yoke-blood") { .Ok(p) => p, .Err(e) => return complain(e) }
+        options.provider = p.name.clone()
+        options.model = p.model.clone()
+        options.effort = p.effort.clone() ?? ""
+    }
+    if o.headless {
+        if resuming && options.resume.len() == 0 { return complain("Name the session to resume.") }
+        if prompt.len() == 0 && !std.sys.Stdio.is_tty(0) {
+            prompt = std.text.from_utf8_lossy((std.sys.Stdio.read_all_bytes(1_048_576) ?? return complain("Could not read the prompt.")).view_of()).trim().clone()
+        }
+        if prompt.len() == 0 && images.len() == 0 { return complain("A headless run needs a prompt.") }
+        return attach.headless(options, prompt, images)
+    }
+    let choose: Option<cli.SessionSearch> =
+        if resuming && options.resume.len() == 0 { .Some(cli.SessionSearch { text: o.search.clone(), all: o.all }) } else { .None }
+    let diagrams = (std.sys.Env.var("YOKE_MERMAID") ?? "1") != "0"
+    attach.interactive(options, cli.Setup { version: VERSION.clone(), home: home.clone(), parts: cli.BarParts.from_env(), diagrams,
+        prompt, images, choose, basic: !std.sys.Stdio.is_tty(1) })
+}
+
+/// The model for a new session: --model, then the configured default, then the first ready provider's.
+fn choose_model(given: str, config: yoke.Config, endpoints: Vec<Endpoint>, data: str) -> Result<yoke.Provider, str>
+    needs { std.sys.Env, std.sys.Fs } {
+    let selector = given.clone()
+    if selector.len() == 0 {
+        selector = config.default_model.clone() ?? ""
+        if selector.len() > 0 {
+            if config.default_effort is .Some(e) { selector.push(":$e") }
+        } else if endpoints.find({ e => ready(e, data) }) is .Some(e) {
+            selector = "${e.name}:${e.default_model}"
+        }
+    }
+    if selector.len() == 0 {
+        return .Err("No provider is ready. Run `yoke-blood login codex`, or set OPENCODE_API_KEY or ZAI_API_KEY.")
+    }
+    let p = try { select_model(endpoints, selector, "")? } catch {
+        yoke.ProviderError.Failed { message } => return .Err(message), yoke.ProviderError.Cancelled => return .Err("Cancelled."),
+    }
     for e in endpoints {
-        if e.name == provider.name && !ready(e, data) {
-            if e.name == "codex" { return complain("Run yoke-blood login codex or set YOKE_CODEX_API_KEY.") }
-            return complain("Set ${e.key}.")
+        if e.name == p.name && !ready(e, data) {
+            return .Err(if e.name == "codex" { "Run `yoke-blood login codex` first." } else { "Set ${e.key} first." })
         }
     }
-    let path = std.sys.Env.var("PATH") ?? ""
-    let tools = yoke.choose_tools(config, yoke.ToolContext {
-        model: provider.model.clone(), images: provider.images, generation: provider.name == "codex",
-        rg: yoke.find_search_binary("rg", path).is_some(),
-        fd: yoke.find_search_binary("fd", path).is_some(),
-    })
-    let preamble = yoke.preamble(root, "$home/.yoke-blood", "https://github.com/dakixr/yoke-blood")
-    preamble.append_move(tools.messages.clone())
-    if skills.len() > 0 {
-        preamble.push(yoke.skill_list(skills))
-        tools.definitions.push(yoke.TOOL_SKILL.clone())
-    }
-    let session = yoke.Session {
-        provider,
-        workspace: yoke.Workspace {
-            root: root.clone(),
-            home: home.clone(),
-            shell: std.sys.Env.var("YOKE_SHELL") ?? std.sys.Env.var("SHELL") ?? "/bin/bash",
-            session_id: id,
-        },
-        tools: yoke.json_list(tools.definitions),
-        preamble,
-        messages: [],
-        skills,
-    }
-    let input = yoke.Message.user(prompt.clone())
-    if images.len() > 0 {
-        input.content = ""
-        if prompt.len() > 0 { input.parts.push(.Text(prompt)) }
-        for i in 0..images.len() {
-            let args = std.json.Value.parse(yoke.Obj.new().str("path", images[i]).done()) ?? return 1
-            let (_, image) = try { yoke.attach_image(session.workspace, i + 1, args)? } catch {
-                yoke.BadArgs { message } => return complain(message),
-            }
-            input.parts.append_move(image.parts)
-        }
-    }
-    let code = provide { yoke.Local } { dispatch(mut session, input) }
-    yoke.close_processes(mut session.processes)
-    code
-}
-
-/// Runs one turn, which SIGINT, SIGTERM and SIGHUP cancel. Commands run in sessions of their own,
-/// so a signal sent to this program does not reach them.
-fn interruptible(mut session: yoke.Session, prompt: yoke.Message) -> u8
-    needs { yoke.TurnNeeds, yoke.Extensions, yoke.Model, std.sys.Signals, std.sys.Stdio } {
-    // Opened before any task starts, so that every thread leaves these signals to the watcher.
-    let hold = std.sys.Signals.open([.Int, .Term, .Hup]) ?? return run(mut session, prompt)
-    let code = scope {
-        let token = std.tasks.scope_token()
-        let watcher = fork {
-            wait_for_signal()
-            token.cancel()
-        }
-        let code = run(mut session, prompt)
-        token.cancel()
-        std.tasks.Task.join_ok(move watcher)
-        code
-    }
-    hold.close() ?? ()
-    code
-}
-
-/// Returns at a signal or once the task is cancelled. A watcher cannot be shared between tasks.
-fn wait_for_signal() needs { std.sys.Signals, std.sys.Poll, std.sys.Clock } {
-    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) ?? return
-    // `Signals.wait` ignores cancellation, so this polls its descriptor.
-    if std.sys.Signals.poll_fd(signals) is .Some(fd) { wait_readable(fd) ?? () }
-    signals.close() ?? ()
-}
-
-fn wait_readable(fd: std.os.BorrowedFd) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    let poll = std.sys.Poll.open()?
-    defer { std.sys.Poll.close(mut poll) ?? () }
-    std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-    let events: Vec<std.sys.PollEvent> = []
-    let _ = http.poll.wait_until(mut poll, mut events, .None)?
-}
-
-fn run(mut session: yoke.Session, prompt: yoke.Message) -> u8 needs { yoke.TurnNeeds, yoke.Extensions, yoke.Model, std.sys.Stdio } {
-    try {
-        let answer = yoke.run_message(mut session, prompt, { e =>
-            if e is .ToolStart { call } { std.sys.Stdio.eprintln("• ${call.name} ${yoke.first_chars(call.arguments, 100)}") }
-        })?
-        say("$answer\n")
-    } catch {
-        yoke.ProviderError.Failed { message } => complain(message),
-        yoke.ProviderError.Cancelled => 130,
-    }
+    .Ok(p)
 }
 
 fn say(text: str) -> u8 needs { std.sys.Stdio } {
@@ -186,27 +145,4 @@ fn say(text: str) -> u8 needs { std.sys.Stdio } {
 fn complain(text: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(text)
     1
-}
-
-fn dispatch(mut session: yoke.Session, prompt: yoke.Message) -> u8
-    needs { yoke.TurnNeeds, yoke.Extensions, std.sys.Random, std.sys.Env, std.sys.Signals, std.sys.Stdio } {
-    let p = session.provider.clone()
-    try {
-        if p.name == "codex" {
-            let config = codex.Config.from_env("${session.workspace.home}/.yoke-blood", .Some(p.model.clone()), p.effort, { key => std.sys.Env.var(key) })?
-            config.session_id = .Some(p.session_id.clone())
-            let client = codex.open(config)?
-            let state = std.sync.Mutex.new<codex.Client>(move client)
-            provide { codex.Model(move state) } { interruptible(mut session, prompt) }
-        } else if p.name == "zai" {
-            let config = zai.Config.new(p.api_key, .Some(p.model.clone()), p.effort)?
-            config.base_url = p.base_url.clone()
-            provide { zai.Model(move config) } { interruptible(mut session, prompt) }
-        } else {
-            provide { yoke.Chat(move p) } { interruptible(mut session, prompt) }
-        }
-    } catch {
-        yoke.ProviderError.Failed { message } => complain(message),
-        yoke.ProviderError.Cancelled => 130,
-    }
 }

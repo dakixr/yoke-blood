@@ -1,0 +1,60 @@
+namespace daemon
+
+/// Poll independently of the turn, including while a foreground command waits.
+priv fn observe_processes() needs { Net,yoke.Processes,std.tasks.Tasks } {
+    let buf=Vec.filled<u8>(65536,0)
+    let seen: Map<u64,u64> = Map.new()
+    let ended: Set<u64> = Set.new()
+    while !std.tasks.scope_cancelled() {
+        let n=Net.instruction(mut buf).to_u64()
+        let request=std.json.Value.parse_bytes(buf.view_of()[0..n]) ?? .Null
+        let target=yoke.opt_u64(request,"number") ?? 0
+        let status: u64 = 404
+        let present: Set<u64> = Set.new()
+        yoke.Processes.observe({ h,number,meta =>
+            let _ = present.insert(number)
+            if target==number {
+                status=409
+                if !yoke.Processes.state(h).finished {
+                    let action=field(request,"action")
+                    if action=="interrupt" { yoke.Processes.interrupt(h)
+                        status=200 }
+                    if action=="terminate" && yoke.Processes.terminate(h) { status=200 }
+                    if action=="stdin" {
+                        let text=field(request,"text")
+                        if (yoke.Processes.write(h,text) ?? 0)==text.len() { status=200 }
+                    }
+                }
+            }
+            if !ended.contains(number) {
+                let state=yoke.Processes.state(h)
+                let seq=seen.lookup(number) ?? 0
+                let chunks: Vec<str> = []
+                while seq<state.latest && chunks.len()<128 {
+                    let chunk=yoke.Processes.output(h,seq) ?? break
+                    seq=chunk.seq
+                    chunks.push(yoke.Obj.new().raw("seq","$seq").str("stream","combined").str("text",chunk.text).done())
+                }
+                let done=state.finished && seq>=state.latest
+                if done || !seen.contains(number) || chunks.len()>0 {
+                    let event=yoke.Obj.new().str("event","process").raw("number","$number").raw("meta",meta)
+                        .raw("pid","${state.pid}").bool("tty",state.tty).raw("elapsed","${state.elapsed_ns/1000000}")
+                        .raw("exit",if done { "${state.exit_code}" } else { "null" }).raw("chunks",yoke.json_list(chunks))
+                    emit(event.done())
+                    seen.insert(number,seq)
+                    if done { let _ = ended.insert(number) }
+                }
+            }
+        })
+        for id in seen.keys_view().to_vec() {
+            if !present.contains(id) {
+                let _ = seen.remove(id)
+                let _ = ended.remove(id)
+                emit(yoke.Obj.new().str("event","forget").raw("number","$id").done())
+            }
+        }
+        if n>0 {
+            emit(yoke.Obj.new().str("event","controlled").str("key",field(request,"key")).raw("status","$status").done())
+        } else { std.tasks.sleep(std.time.millis(75)) ?? break }
+    }
+}

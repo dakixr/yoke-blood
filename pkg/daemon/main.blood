@@ -1,10 +1,10 @@
 namespace daemon
 
 /// Pass argv without the executable name. Dispatch before loading any project config.
-pub fn command(args: Vec<str>) -> u8 needs { yoke.TurnNeeds, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Signals, Net } {
+pub fn command(args: Vec<str>) -> u8 needs { yoke.TurnNeeds, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc, Net } {
     let name = args.get_cloned(0) ?? return 2
     let rest = args.slice(1,args.len())
-    match name {
+    let code: u8 = match name {
         "daemon-worker" => work(),
         "serve" => serve(rest),
         "daemon" => control(rest),
@@ -13,6 +13,9 @@ pub fn command(args: Vec<str>) -> u8 needs { yoke.TurnNeeds, std.sys.Env, std.sy
         "resume" => resume(rest),
         _ => 2,
     }
+    if code==2 { std.sys.Stdio.eprintln("Invalid arguments for $name.") }
+    if code==1 { std.sys.Stdio.eprintln("$name failed.") }
+    code
 }
 priv fn print_line(text: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.write_out("$text\n") ?? return 1
@@ -21,20 +24,42 @@ priv fn print_line(text: str) -> u8 needs { std.sys.Stdio } {
 
 pub fn control(args: Vec<str>) -> u8 needs { Needs } {
     let op = args.get_cloned(0) ?? "status"
-    let c = connect(false) ?? return print_line("Daemon is not running or is incompatible.")
-    if op=="status" { return print_line((c.request("GET","/daemon") ?? return 1).encode()) }
-    if op!="restart" && op!="stop" { return 2 }
+    if op!="status" && op!="restart" && op!="stop" { return 2 }
+    let json = args.contains("--json")
+    let c = connect(false) ?? {
+        if op=="stop" { return print_line(if json { "null" } else { "Yoke daemon is not running." }) }
+        if op=="restart" { let _ = connect() ?? return 1
+            return control(if json { ["status","--json"] } else { ["status"] }) }
+        std.sys.Stdio.eprintln("Yoke daemon is not running or is incompatible.")
+        return 1
+    }
+    let status = c.request("GET","/daemon") ?? return 1
+    let d = status.get_view("data") ?? return 1
+    let pid = yoke.opt_u64(d,"pid") ?? return 1
+    if op=="status" {
+        if json { return print_line(status.encode()) }
+        let port = yoke.opt_u64(d,"port") ?? 0
+        let leases = (d.get("leases") ?? .Null).len()
+        let busy = if yoke.flag(d,"busy") { "yes" } else { "no" }
+        let idle = if yoke.flag(d,"idleExit") { "on" } else { "off" }
+        return print_line("Yoke daemon running, pid $pid\n  build     ${field(d,"buildID")} (protocol ${field(d,"protocolVersion")})\n  socket    ${field(d,"socket")}\n  http      http://127.0.0.1:$port\n  idle exit $idle\n  busy      $busy\n  phase     ${field(d,"phase")}\n  leases    $leases")
+    }
+
     let body = if op=="stop" { yoke.Obj.new().bool("force",args.contains("--force")).done() }
         else { yoke.Obj.new().bool("whenIdle",args.contains("--when-idle")).done() }
-    let result = c.request("POST","/daemon/$op",body) ?? return 1
-    if op=="restart" && !args.contains("--when-idle") {
+    let result = c.request("POST","/daemon/$op",body) ?? {
+        std.sys.Stdio.eprintln(if op=="stop" { "Cannot stop daemon. If busy, pass --force." } else { "Cannot restart daemon. If busy, pass --when-idle." })
+        return 1
+    }
+    if op=="stop" || !args.contains("--when-idle") {
         for _i in 0..100 {
             if (try connect(false)).is_err() { break }
             std.time.sleep(std.time.millis(50))
         }
-        let _ = connect() ?? return 1
+        if op=="restart" { let _ = connect() ?? return 1
+            if !json { return control(["status"]) } }
     }
-    print_line(result.encode())
+    print_line(if json { result.encode() } else if op=="stop" { "Yoke daemon $pid stopped." } else { "Yoke daemon $pid restarts once its turns finish." })
 }
 
 pub fn resume(args: Vec<str>) -> u8 needs { Needs } {

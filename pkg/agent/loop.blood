@@ -7,7 +7,8 @@ pub enum Event {
     Reasoning(str),
     ToolStart { call: ToolCall },
     ToolEnd { call: ToolCall, result: ToolResult },
-    Used { usage: Usage },
+    Request { count: u64, estimate: u64 },
+    Used { usage: Usage, calls: u64, phase: Option<str> },
 }
 
 pub struct Session {
@@ -80,7 +81,7 @@ priv fn turn(mut s: Session, input: Message, on_event: Event -> ()) -> str
         }
         let reply = next_reply(mut s, on_event)?
         s.last_usage = reply.usage
-        on_event(.Used { usage: reply.usage })
+        on_event(.Used { usage: reply.usage, calls:reply.message.calls.len(),phase:reply.message.phase.clone() })
         let calls = reply.message.calls.clone()
         let text = if reply.message.phase == .Some("commentary") { "" } else { reply.message.content.clone() }
         s.messages.push(reply.message)
@@ -114,6 +115,7 @@ priv fn run_calls(mut s: Session, calls: Vec<ToolCall>, allowed: Vec<str>, on_ev
 
 /// Runs one tool that may change the session. `context` collects messages for after the batch.
 priv fn run_with_state(mut s: Session, call: ToolCall, mut context: Vec<Message>) -> ToolResult needs { TurnNeeds, Model, Extensions } {
+    s.processes.call=call.id.clone()
     let args = match parse_arguments(call) { .Ok(a) => a, .Err(r) => return r }
     try {
         match call.name[0..call.name.len()] {
@@ -183,13 +185,15 @@ priv fn invoke_group(mut s: Session, batch: Vec<ToolCall>, allowed: Vec<str>, mu
             results.push(ToolResult.of(Obj.new().bool("ok", false).bool("cancelled", true)
                 .str("error", "Tool call cancelled because the turn was stopped").done()))
         }
+    } else if batch.len() == 1 && allowed.contains(batch[0].name) {
+        if Extensions.blocked(batch[0]) is .Some(reason) {
+            results.push(ToolResult.of(failure(reason).done()))
+        } else { results.push(run_with_state(mut s, batch[0], mut context)) }
     } else if batch.len() > 1 {
         let w = s.workspace.clone()
         results = std.tasks.par_map(batch, { call => run_tool(w, call) })
-    } else if !allowed.contains(batch[0].name) {
-        results.push(ToolResult.of(failure("'Unknown tool: ${batch[0].name}'").done()))
     } else {
-        results.push(run_with_state(mut s, batch[0], mut context))
+        results.push(ToolResult.of(failure("'Unknown tool: ${batch[0].name}'").done()))
     }
     results
 }

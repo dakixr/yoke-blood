@@ -1,6 +1,12 @@
 namespace daemon
 
 pub shareable extern service Net {
+    priv fn browser(url: [u8]) -> i32 = "yb_browser";
+    priv fn emit(data: [u8]) = "yb_emit";
+    priv fn control(id: i32,data: [u8]) -> i32 = "yb_control";
+    priv fn instruction(mut buf: [u8]) -> i32 = "yb_instruction";
+    priv fn worker_init() -> i32 = "yb_worker_init";
+    priv fn warn() = "yb_warn";
     priv fn connect(path: [u8], request: [u8]) -> i32 = "yb_connect";
     priv fn read(fd: i32, mut out: [u8]) -> i64 = "yb_read";
     priv fn release(fd: i32) = "yb_release";
@@ -18,7 +24,8 @@ pub shareable extern service Net {
     priv fn send(id: i32, data: [u8], done: i32) -> i32 = "yb_send";
     priv fn asset(id: i32, path: [u8]) -> i32 = "yb_asset";
     priv fn spawn(env: [u8]) -> i32 = "yb_spawn";
-    priv fn cancel(id: i32) = "yb_cancel";
+    priv fn stopped() -> u64 = "yb_stopped";
+    priv fn cancel(id: i32,turn: u64) = "yb_cancel";
     priv fn reap() = "yb_reap";
     priv fn finish() = "yb_finish";
 }
@@ -71,7 +78,7 @@ priv fn nibble(b: u8) -> Option<u8> {
     if b >= 65 && b <= 70 { return .Some(b-55) }
     .None
 }
-priv fn decode(s: str) -> Option<str> {
+priv fn decode(s: str, query: bool = true) -> Option<str> {
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
     while i < s.len() {
@@ -83,7 +90,7 @@ priv fn decode(s: str) -> Option<str> {
             out.push_byte(a*16+b)
             i += 3
         } else {
-            out.push_byte(if c == 43 { 32 } else { c })
+            out.push_byte(if query && c == 43 { 32 } else { c })
             i += 1
         }
     }
@@ -125,8 +132,15 @@ priv fn parse_packet(mut p: Packet, fd: i32, local: bool, port: i32, token: str)
     if !(host == "127.0.0.1:$port" || host == "localhost:$port" || (local && (host == "yoke" || host == "localhost"))) ||
         (origin != "" && origin != "http://$host") { fail problem(403,"forbidden") }
     let url = first[1].split("?")
-    if url.len() > 2 || url[0].contains("..") || url[0].contains("%") || url[0].contains("\\") { fail missing() }
+    if url.len() > 2 || url[0].contains("..") || url[0].contains("\\") { fail missing() }
     let path = url[0]
+    if path.contains("%") {
+        let parts=path.split("/")
+        if parts.len()!=7 || !path.starts_with("/api/v1/session/") || parts[5]!="mcp" || parts[4].contains("%") { fail missing() }
+        let name=decode(parts[6],false) ?? fail bad()
+        if name.contains("/") || name.contains("\\") || name.contains("..") { fail missing() }
+        path="/api/v1/session/${parts[4]}/mcp/$name"
+    }
     if first[0] == "GET" && !path.starts_with("/api/") {
         let asset = if path == "/" || path == "/new" || path == "/settings" || (path.starts_with("/session/") && store.is_session_id(path[9..path.len()])) { "/index.html" } else { path.clone() }
         if Net.asset(fd,asset) == 1 { fail Response { status: 0 } }
@@ -150,6 +164,7 @@ priv fn parse_packet(mut p: Packet, fd: i32, local: bool, port: i32, token: str)
         }
     }
     let r = Request { fd,method:first[0].clone(),path:path[8..path.len()].clone(),query }
+    decode_anchor(mut r)?
     if r.path=="upload" {
         r.mime = h.lookup("content-type") ?? ""
         r.upload = buf[p.end..buf.len()].to_vec()

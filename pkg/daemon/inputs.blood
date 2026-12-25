@@ -44,8 +44,8 @@ priv fn held(s: Server,mut db: store.Store,id: str,reason: str) needs { Needs } 
 priv fn capture(mut s: Server,mut db: store.Store,id: str,i: store.Input) needs { Needs } fails { store.Error } {
     if i.client_id is .Some(owner) {
         let env = s.clients.lookup("$id:$owner") ?? ""
-        let approval = (s.modes.lookup("$id:$owner") ?? "")=="approval-required"
-        s.bindings.insert("$id:${i.id}",(env,approval))
+        let approval = s.modes.lookup("$id:$owner") ?? "full-access"
+        s.bindings.insert("$id:${i.id}",(env,approval,s.interactive.lookup("$id:$owner") ?? false))
     }
     pin_files(mut db,id,i.attachments)?
 }

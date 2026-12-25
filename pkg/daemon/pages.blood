@@ -1,0 +1,46 @@
+namespace daemon
+
+/// Page size may change during traversal. Bind the anchor to the collection,
+/// its filters and order, in the same field order as the reference client.
+priv fn fingerprint(r: Request) -> str {
+    let parts=r.path.split("/")
+    let id=parts.get_cloned(1) ?? ""
+    let fields: Vec<str> = []
+    if r.path=="session" {
+        fields.push(opt(r.query.lookup("directory")))
+        fields.push(opt(r.query.lookup("search")))
+        for key in ["pinned","archived"] {
+            fields.push(if r.query.contains(key) { std.json.encode(param(r,key)=="true") } else { "null" })
+        }
+        fields.push(q(r.query.lookup("order") ?? "updatedDesc"))
+        if r.query.contains("origin") { fields.push(q(param(r,"origin"))) }
+    } else if r.path.ends_with("/message") {
+        fields=[q(id),q("active"),q(r.query.lookup("order") ?? "desc")]
+    } else if r.path.ends_with("/tree") {
+        fields=[q(id),q("tree")]
+    } else if r.path.ends_with("/tool-call") {
+        fields=[q(id),opt(r.query.lookup("status")),std.json.encode((try std.num.parse_u64(param(r,"turnID"))).ok())]
+        if param(r,"order")=="latest" { fields.push(q("latest")) }
+    } else { return "" }
+    let digest=std.enc.hex_str(std.crypto.sha256(yoke.json_list(fields)))
+    digest[0..16].clone()
+}
+
+priv fn decode_anchor(mut r: Request) fails { Response } {
+    let encoded=r.query.lookup("cursor") ?? return
+    let query=fingerprint(r)
+    if query=="" { return }
+    let invalid=problem(400,"invalid_cursor")
+    let bytes=std.enc.base64_decode_vec(encoded,.UrlNoPad) ?? fail invalid
+    let v=std.json.Value.parse_bytes(bytes.view_of()) ?? fail invalid
+    let id=yoke.opt_str(v,"id") ?? fail invalid
+    if field(v,"q")!=query { fail problem(400,"cursor_query_mismatch") }
+    if id=="" { fail problem(400,"invalid_cursor_anchor") }
+    r.query.insert("cursor",id)
+}
+
+priv fn cursor(r: Request,next: str) -> str {
+    let raw=yoke.Obj.new().str("q",fingerprint(r)).str("id",next).done()
+    let encoded=if next=="" { "null" } else { q(std.enc.base64_str(raw,.UrlNoPad)) }
+    yoke.Obj.new().raw("previous","null").raw("next",encoded).done()
+}

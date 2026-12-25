@@ -1,0 +1,154 @@
+namespace daemon
+
+priv struct Command {
+    id: str
+    session: str
+    number: u64
+    worker: i32
+    call: str
+    command: str
+    cwd: str
+    pid: u64
+    tty: bool
+    started: str
+    elapsed: u64 = 0
+    observed: u64 = 0
+    exit: str = "null"
+    chunks: Vec<str> = []
+    tail: str = ""
+    bytes: u64 = 0
+    retained: u64 = 0
+    latest: u64 = 0
+    dropped: u64 = 0
+}
+priv struct Control {fd:i32,process:str,until:u64}
+
+priv fn command_status(c: Command) -> str {
+    if c.exit=="null" { "running" } else if c.exit=="0" { "exited" } else { "failed" }
+}
+
+priv fn command_json(c: Command) -> str needs { std.sys.Clock } {
+    let output=yoke.Obj.new().str("tail",c.tail).raw("latestSeq","${c.latest}").raw("originalBytes","${c.bytes}")
+        .raw("retainedBytes","${c.retained}").bool("truncated",c.dropped>0).done()
+    let ms=c.elapsed+if c.exit=="null" { tick()-c.observed } else { 0 }
+    yoke.Obj.new().str("retention","runtime").str("processID",c.id).str("sessionID",c.session).raw("runtimeSessionID","${c.number}").raw("pid","${c.pid}")
+        .str("command",c.command).str("cwd",c.cwd).bool("tty",c.tty).str("status",command_status(c)).raw("exitCode",c.exit)
+        .str("startedAt",c.started).raw("elapsedMs","$ms").raw("output",output).done()
+}
+
+priv fn process_event(mut s: Server,mut db: store.Store,fd: i32,id: str,v: std.json.Value) needs { Needs } fails { store.Error } {
+    if field(v,"event")=="controlled" {
+        let control=s.controls.remove(field(v,"key")) ?? return
+        let c=s.commands.get_view(control.process) ?? { reply(control.fd,problem(404,"process_not_found"))
+            return }
+        reply(control.fd,if yoke.opt_u64(v,"status")==.Some(200) { data(command_json(c)) } else { problem(409,"process_input_failed") })
+        return
+    }
+    let number=yoke.opt_u64(v,"number") ?? return
+    let key="$fd:$number"
+    if field(v,"event")=="forget" {
+        if s.handles.remove(key) is .Some(k) { let _ = s.commands.remove(k) }
+        return
+    }
+    let name=s.handles.lookup(key) ?? "proc_${store.new_entry_id()?}"
+    let m=v.get_view("meta") ?? return
+    let c=s.commands.remove(name) ?? Command {
+        id:name.clone(),session:id.clone(),number,worker:fd,call:field(m,"call"),command:field(m,"command"),
+        cwd:field(m,"cwd"),pid:yoke.opt_u64(v,"pid") ?? 0,tty:yoke.flag(v,"tty"),started:field(m,"startedAt"),
+    }
+    c.elapsed=yoke.opt_u64(v,"elapsed") ?? 0
+    c.observed=tick()
+    c.exit=(v.get("exit") ?? .Null).encode()
+    let chunks=v.get_view("chunks") ?? return
+    let delta: str = ""
+    for i in 0..chunks.len() {
+        let item=chunks.at_view(i) ?? continue
+        let seq=yoke.opt_u64(item,"seq") ?? continue
+        if seq<=c.latest { continue }
+        let text=field(item,"text")
+        if c.latest==0 { c.dropped=seq-1 }
+        c.latest=seq
+        c.bytes+=text.len()
+        c.retained+=text.len()
+        c.tail.push(text)
+        delta.push(text)
+        if c.tail.len()>16384 {
+            let at=c.tail.len()-16384
+            while at<c.tail.len() && c.tail.byte(at)>=128 && c.tail.byte(at)<192 { at+=1 }
+            c.tail=c.tail[at..c.tail.len()].clone()
+        }
+        c.chunks.push(item.encode())
+    }
+    let drop: u64 = 0
+    while drop<c.chunks.len() && (c.retained>1048576 || c.chunks.len()-drop>4096) {
+        let old=std.json.Value.parse(c.chunks[drop]) ?? break
+        c.dropped=yoke.opt_u64(old,"seq") ?? c.dropped
+        c.retained-=field(old,"text").len()
+        drop+=1
+    }
+    if drop>0 { c.chunks=c.chunks.slice(drop,c.chunks.len()) }
+    if delta!="" {
+        let calls=s.live.lookup(id)
+        if calls is .Some(list) {
+            for trace in list {
+                if trace.call.id==c.call && trace.status=="running" {
+                    let payload=identity(runtime(s,id)).str("tool_call_id",c.call).str("tool_name",trace.call.name).str("stream","combined").str("delta",delta).done()
+                    let _ = publish(s,mut db,id,"session.tool.delta",payload,false)?
+                }
+            }
+        }
+    }
+    let _ = publish(s,mut db,id,"session.process.updated",command_json(c),false)?
+    s.handles.insert(key,name.clone())
+    s.commands.insert(name,move c)
+}
+
+priv fn output_page(c: Command,r: Request) -> Response {
+    let after=std.num.parse_u64(r.query.lookup("afterSeq") ?? "0") ?? return bad()
+    let limit=if r.query.contains("limit") { page_limit(r) } else { 200 }
+    let page: Vec<str> = []
+    let next=after
+    for raw in c.chunks {
+        let item=std.json.Value.parse(raw) ?? continue
+        let seq=yoke.opt_u64(item,"seq") ?? continue
+        if seq<=after { continue }
+        page.push(raw.clone())
+        next=seq
+        if page.len()>=limit { break }
+    }
+    let cursor=yoke.Obj.new().raw("next","$next").raw("truncatedBefore","${c.dropped}").done()
+    Response {body:yoke.Obj.new().raw("data",yoke.json_list(page)).raw("cursor",cursor).done()}
+}
+
+priv fn processes(mut s: Server,r: Request) -> Response needs { Needs } fails { store.Error } {
+    let parts=r.path.split("/")
+    if parts.len()==1 && r.method=="GET" {
+        let rows: Vec<(str,str)> = []
+        let id=param(r,"sessionID")
+        let state=param(r,"status")
+        let limit=if r.query.contains("limit") { page_limit(r) } else { 100 }
+        for k in s.commands.keys_view() {
+            let c=s.commands.get_view(k) ?? continue
+            if (id=="" || c.session==id) && (state=="" || state==command_status(c)) { rows.push((c.started.clone(),command_json(c))) }
+        }
+        rows.sort_by({ a,b => b.0.cmp(a.0) })
+        rows.truncate(std.num.min(limit,rows.len()))
+        return data(yoke.json_list(rows.map({ x => x.1.clone() })))
+    }
+    if parts.len()<2 { return missing() }
+    let c=s.commands.get_view(parts[1]) ?? return problem(404,"process_not_found")
+    if parts.len()==2 && r.method=="GET" { return data(command_json(c)) }
+    if parts.len()!=3 { return missing() }
+    if r.method=="GET" && parts[2]=="output" { return output_page(c,r) }
+    if r.method!="POST" || (parts[2]!="signal" && parts[2]!="stdin") { return missing() }
+    if c.exit!="null" { return problem(409,"process_not_running") }
+    let action=if parts[2]=="stdin" { "stdin" } else { field(r.body,"signal") }
+    if parts[2]=="signal" && action!="interrupt" && action!="terminate" { return problem(400,"invalid_process_signal") }
+    let text=field(r.body,"text")
+    if action=="stdin" && text=="" { return problem(400,"empty_process_input") }
+    let key=store.new_entry_id()?
+    let packet=yoke.Obj.new().str("key",key).raw("number","${c.number}").str("action",action).str("text",text).done()
+    if Net.control(c.worker,packet)!=0 { return problem(409,"process_input_failed") }
+    s.controls.insert(key,Control {fd:r.fd,process:parts[1].clone(),until:tick()+5000})
+    Response {status:0}
+}

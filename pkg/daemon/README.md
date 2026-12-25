@@ -2,8 +2,8 @@
 
 Use the dependency and service bindings in `tools/daemonprobe`. Call
 `daemon.command(args)` before parsing workspace options for `serve`,
-`daemon-worker`, `daemon`, `db`, `session-handoff` and `resume`. The hidden
-worker command is required even in a terminal-only build. The standalone
+`daemon-worker`, `daemon`, `db`, `session-handoff` and related admin commands. The hidden
+worker command is required even in a terminal-only build. The probe’s standalone
 resume command lists sessions, prints a transcript or runs a headless prompt.
 Use the attach package for the interactive picker and terminal.
 
@@ -12,7 +12,9 @@ An attach.Discovery implementation can call `daemon.connect()` and return
 local. The blocking client accepts paths such as `/session` relative to
 `/api/v1`. Its stream callback receives the SSE event name and JSON text.
 Returning false closes the stream. Discovery checks the protocol and build.
-The client signals incompatible versions to the caller.
+A normal connection restarts an idle daemon on a build mismatch. It warns
+and attaches if the daemon is busy. A protocol mismatch fails discovery.
+Admin commands use discovery without autostart to inspect the running build.
 
 ## Lifetime and ownership
 
@@ -20,7 +22,11 @@ The listener takes an exclusive file lock before unlinking the old socket.
 It publishes a private record at `~/.yoke-blood/daemon.json`. TCP binds
 127.0.0.1 on 8771 by default, falling back to an ephemeral port. Set
 `YOKE_BLOOD_DAEMON_PORT` or pass `--port` to require a specific port.
-Zero requests an ephemeral port. A foreground serve stays up. Autostart
+Zero requests an ephemeral port. Foreground `serve` prints a loopback URL
+with the token in the fragment. Treat that URL as private. Pass `--open` to
+launch the browser. If a daemon exists, both forms reuse it and exit.
+`daemon status`, `daemon stop` and `daemon restart` accept `--json`.
+A foreground serve stays up. Autostart
 uses `serve --daemon` and exits after five idle seconds without work or
 leases. A delayed restart exits when drained. The next connecting client
 starts the replacement.
@@ -34,14 +40,38 @@ Worker control uses a private socket pair. HTTP headers are limited to
 Each peer can queue 32 MiB for output. Readers that exceed this limit
 disconnect and can reload the snapshot and history.
 
+After a turn the worker waits up to five minutes for another job. At
+capacity the oldest idle worker retires first. A changed workspace or
+captured environment also replaces the worker, so a new owner cannot
+inherit another environment’s connections. Parked workers do not hold
+daemon leases. A worker rebuilds the conversation from committed history
+for each turn and retains commands, web cache, MCP connections and the
+provider. Changing model or effort rebinds the provider. Codex title
+generation uses a separate connection to preserve response continuity.
+
+Commands run in their own process groups. A pipe guard kills the group
+on worker death. Workers watch for daemon death on Linux and macOS.
+Interrupting a turn first cancels its task. After two seconds without
+a response the listener retires the worker. Retirement drops its process
+inventory. While the worker lives, the process inspector supports stdin,
+interrupt, termination and output after an exclusive sequence number.
+Replay retains up to 1 MiB or 4096 chunks per process. Live tool calls
+and command output also appear in the tool inspector.
+
+The client modes are `full-access`, `approval-required`, `auto-accept-edits`
+and `plan`. Denial returns a tool error to the model and the turn continues.
+Clients with kind `acp` can publish plans and ask questions. The daemon
+supports configured MCP servers, session overrides and global and repo
+policy edits. Global changes go to `~/.yoke-blood/mcp.json`. The legacy
+home config is read-only. Menu discovery runs in a separate worker and
+can initialize a second server. Turn workers apply changes on the next job.
+
 The journal is written separately from session and input transactions.
 Recovery settles unfinished ownership and holds runnable queues. A crash
 between writes can leave gaps between a snapshot and its event history.
-Tool inspection uses saved messages. Processes, provider connections and
-web cache live for one worker. Process controls, live output replay,
-MCP, subagent runs, plan mode and automatic edit acceptance are unavailable.
-A denied tool cancels the turn. Some catalog, context, pagination, event
-metadata and validation details still differ from the reference.
+Remaining differences include provider metadata, startup warnings,
+tool reports, event timing and cursor fingerprints for non-ASCII filters.
+There is no subagent runtime or ACP server.
 
 ## Regeneration and checks
 
@@ -54,13 +84,19 @@ python3 pkg/daemon/gen_assets.py "$PYTHON_ROOT/src/yoke/web"
 python3 pkg/daemon/gen_schema.py "$OPENAPI_EXPORT"
 blood check pkg/daemon tools/daemonprobe
 blood lint pkg/daemon tools/daemonprobe
-blood test pkg/store
+blood test pkg/agent pkg/proc pkg/mcpclient pkg/store
 scripts/build_linux.sh daemonprobe.main build/daemonprobe
 python3 -B tests/daemon/parity.py build/daemonprobe "$PYTHON_YOKE"
 python3 -B tests/daemon/stress.py build/daemonprobe "$PYTHON_YOKE"
 python3 -B tests/daemon/lifecycle.py build/daemonprobe
 python3 -B tests/daemon/conversation.py build/daemonprobe
-python3 -B tests/daemon/interactive.py build/daemonprobe
+for test in interactive mcp inspector projections webcache; do
+    python3 -B "tests/daemon/$test.py" build/daemonprobe "$PYTHON_YOKE"
+done
+python3 -B tests/daemon/background.py build/daemonprobe
+python3 -B tests/daemon/continuity.py build/daemonprobe "$YOKE_PYTHON"
+python3 -B tests/daemon/control.py build/daemonprobe
+python3 -B tests/daemon/resident.py build/daemonprobe
 python3 -B tests/daemon/clients.py build/daemonprobe
 python3 -B tests/daemon/uploads.py build/daemonprobe
 python3 -B tests/daemon/web.py build/daemonprobe "$PYTHON_ROOT"
@@ -68,4 +104,7 @@ python3 -B tests/daemon/attach.py build/daemonprobe build/attachprobe
 ```
 
 All harnesses launch disposable services with synthetic homes and explicit
-environments. Stress measurements use Linux procfs. The web tests use Node.
+environments. Use a Python interpreter with the reference provider dependencies for
+`YOKE_PYTHON`. Stress and resident measurements use Linux procfs.
+The Linux control test modifies a private copy of the binary to simulate
+a build upgrade. The background crash case intentionally aborts a worker. The web tests use Node.

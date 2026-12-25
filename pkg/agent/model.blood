@@ -21,6 +21,7 @@ pub layer Chat(move config: Provider): Model needs { WebNeeds, std.tasks.Tasks }
 /// Supply one layer per session for MCP tool calls and pending user input.
 /// Append the matching function definitions to Session.tools before the turn.
 pub service Extensions {
+    fn blocked(_call: ToolCall) -> Option<str> { .None }
     fn invoke(call: ToolCall) -> ToolResult
     fn drain() -> Vec<Message>
 }

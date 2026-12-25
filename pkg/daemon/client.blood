@@ -80,14 +80,27 @@ priv fn detached() needs { Net,std.sys.Env } fails { Error } {
 pub fn connect(autostart: bool = true) -> Client needs { Net,std.sys.Env,std.sys.Clock } fails { Error } {
     let home = std.sys.Env.var("HOME") ?? fail .Unavailable
     let c = Client {socket:"$home/.yoke-blood/daemon.sock"}
-    for i in 0..101 {
+    let restarting = false
+    let spawned = false
+    for _i in 0..101 {
         if (try c.request("GET","/health")) is .Ok(response) {
             let h = response.get_view("data") ?? fail .Invalid
-            if field(h,"protocolVersion")!="3" || field(h,"buildID")!=BUILD { fail .Incompatible }
-            return c
+            if field(h,"protocolVersion")!="3" { fail .Incompatible }
+            if field(h,"buildID")==BUILD || !autostart { return c }
+            if !restarting {
+                match try c.request("POST","/daemon/restart","{}") {
+                    .Ok(_) => restarting=true,
+                    .Err(.Http {status:409,..}) => { Net.warn()
+                        return c },
+                    .Err(e) => fail e.clone(),
+                }
+            }
+            std.time.sleep(std.time.millis(50))
+            continue
         }
         if !autostart { fail .Unavailable }
-        if i==0 { detached()? }
+        if !spawned { detached()?
+            spawned=true }
         std.time.sleep(std.time.millis(50))
     }
     fail .Unavailable

@@ -4,10 +4,42 @@ priv const ASK: str = """
     {"type":"function","function":{"name":"request_user_input","description":"Ask the user a question and wait for their answer. Omit options for a free-text answer.","parameters":{"type":"object","properties":{"question":{"type":"string","minLength":1},"options":{"type":"array","items":{"type":"string"},"maxItems":30},"multiple":{"type":"boolean"}},"required":["question"],"additionalProperties":false}}}
     """
 
-priv layer Human: yoke.Extensions needs { std.sys.Stdio } {
+priv const PLAN: str = """
+    {"type":"function","function":{"name":"update_plan","description":"Publish or replace the task plan shown to the user. At most one step may be in progress.","parameters":{"type":"object","properties":{"plan":{"type":"array","maxItems":100,"items":{"type":"object","properties":{"step":{"type":"string","minLength":1},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["step","status"]}},"explanation":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["plan"],"additionalProperties":false}}}
+    """
+
+priv fn update_plan(v: std.json.Value) -> yoke.ToolResult needs { Net } {
+    let bad=yoke.ToolResult.of(yoke.failure("Invalid plan.").done())
+    let steps=v.get_view("plan") ?? return bad
+    if !steps.is_array() || steps.len()>100 { return bad }
+    let working=false
+    for i in 0..steps.len() {
+        let step=steps.at_view(i) ?? return bad
+        let status=field(step,"status")
+        if field(step,"step")=="" || !["pending","in_progress","completed"].any({ x => x==status }) { return bad }
+        if status=="in_progress" {
+            if working { return yoke.ToolResult.of(yoke.failure("At most one plan step may be in progress").done()) }
+            working=true
+        }
+    }
+    emit(yoke.Obj.new().str("event","session.plan.updated").raw("steps",steps.encode()).raw("explanation",opt(yoke.opt_str(v,"explanation"))).done())
+    yoke.ToolResult.of(yoke.ok().done())
+}
+
+priv layer Human(move mode: str, move manager: mcpclient.Manager): yoke.Extensions needs { Net, std.sys.Stdio, mcpclient.Runtime, std.tasks.Tasks } {
+    defer mcpclient.Manager.close(move manager)
+    fn blocked(call: yoke.ToolCall) -> Option<str> {
+        let read = ["read","extract_file_context","rg","fd","grep","find","ls","web_fetch","web_search","web_research","attach_image","mcp_inspect","process_read","skill","update_plan","request_user_input"]
+        if mode=="full-access" || read.any({ x => x==call.name }) || (mode=="auto-accept-edits" && edit_tool(call.name)) { return .None }
+        if mode=="plan" { return .Some("Plan mode permits read-only tools. Switch mode before executing changes.") }
+        if permission(call) { return .None }
+        .Some("Tool permission denied or cancelled")
+    }
     fn drain() -> Vec<yoke.Message> { [] }
     fn invoke(call: yoke.ToolCall) -> yoke.ToolResult {
+        if call.name=="mcp_call" || call.name=="mcp_inspect" { return scope { manager.run(call,std.tasks.scope_token()) } }
         let v = std.json.Value.parse(call.arguments) ?? .Null
+        if call.name=="update_plan" { return update_plan(v) }
         let question = field(v,"question")
         let options = yoke.str_list(v,"options")
         if call.name!="request_user_input" || question=="" || options.len()>30 {
@@ -15,14 +47,17 @@ priv layer Human: yoke.Extensions needs { std.sys.Stdio } {
         }
         emit(yoke.Obj.new().str("event","question").str("question",question).raw("options",std.json.encode(options)).bool("multiple",yoke.flag(v,"multiple")).done())
         let answer = std.json.Value.parse(read_line()) ?? .Null
-        if yoke.flag(answer,"rejected",true) { return yoke.ToolResult.of(yoke.failure("Question declined.").done()) }
-        yoke.ToolResult.of(yoke.ok().raw("answers",std.json.encode(yoke.str_list(answer,"answers"))).done())
+        let rejected=yoke.flag(answer,"rejected",true)
+        yoke.ToolResult.of(yoke.Obj.new().bool("ok",!rejected).raw("answers",std.json.encode(yoke.str_list(answer,"answers"))).bool("rejected",rejected).done())
     }
 }
 
-priv fn permission(call: yoke.ToolCall) -> bool needs { std.sys.Stdio } {
-    let tool = yoke.Obj.new().str("name",call.name).str("id",call.id).str("arguments",call.arguments).done()
-    emit(yoke.Obj.new().str("event","permission").str("permission",call.name).str("message","Allow ${call.name}?").raw("toolCall",tool).done())
+priv fn edit_tool(name: str) -> bool { ["write","edit","apply_patch"].any({ x => x==name }) }
+
+priv fn permission(call: yoke.ToolCall) -> bool needs { Net, std.sys.Stdio } {
+    let kind = if edit_tool(call.name) { "edit" } else if ["command_exec","python_exec","process_input","process_cancel"].any({ x => x==call.name }) { "execute" } else { "other" }
+    let tool = yoke.Obj.new().str("title",call.name).str("toolCallId",call.id).str("kind",kind).raw("rawInput",(std.json.Value.parse(call.arguments) ?? .Null).encode()).done()
+    emit(yoke.Obj.new().str("event","permission").str("permission",call.name).str("message","Run ${call.name}?").raw("toolCall",tool).done())
     let resolution = std.json.Value.parse(read_line()) ?? return false
     field(resolution,"reply")=="allow"
 }

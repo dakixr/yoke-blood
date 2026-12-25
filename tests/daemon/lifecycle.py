@@ -34,7 +34,7 @@ def run(binary):
                 command("serve", "--daemon", "--port", "0", check=False).returncode == 1
             )
             assert (
-                json.loads(command("daemon", "status").stdout)["data"]["pid"]
+                json.loads(command("daemon", "status", "--json").stdout)["data"]["pid"]
                 == r["pid"]
             )
             command("daemon", "restart")

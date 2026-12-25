@@ -1,0 +1,111 @@
+namespace app
+
+pub const VERSION: str = "0.2.0"
+
+priv const USAGE: str = """
+    Usage: yoke-blood [OPTIONS] [PROMPT]
+           yoke-blood COMMAND [ARGS]
+
+    A coding agent for the terminal and browser. With no command it opens a session
+    in the current directory.
+
+    Options:
+      -p, --headless       Run one turn, print the answer and exit
+          --prompt TEXT    First prompt; a bare argument does the same
+          --model SEL      provider:model[:effort], or just a model name
+          --session ID     Continue this session, or create it
+          --fork ID        Copy a saved session and continue there
+          --root DIR       Workspace, by default the current directory
+          --skill NAME     Activate a skill at startup (repeatable)
+          --image FILE     Attach an image to the first prompt (repeatable)
+
+    Commands:
+      resume [ID]          Continue a saved session (--search TEXT, --all)
+      login codex          Sign in with a ChatGPT subscription
+      models               list, set
+      providers            list, doctor
+      tools                list, activate, deactivate
+      skills               list, show, init
+      serve                Run the web UI and HTTP API in this terminal
+      daemon               status, restart, stop
+      db                   info, check, stats, backup, compact
+      session-handoff ID   Print a portable summary of a session
+      version              Print the version
+    """
+
+/// What to open, from the command line.
+priv struct Options {
+    headless: bool = false
+    help: bool = false
+    prompt: str = ""
+    model: str = ""
+    session: str = ""
+    fork_id: str = ""
+    root: str = ""
+    skills: Vec<str> = []
+    images: Vec<str> = []
+    search: str = ""
+    all: bool = false
+    /// Everything that is not an option.
+    words: Vec<str> = []
+}
+
+/// Reads options that may come before or after the words. `--` ends them.
+priv fn parse_options(args: Vec<str>) -> Result<Options, str> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--" {
+            for k in i..args.len() { o.words.push(args[k].clone()) }
+            break
+        }
+        if arg == "--headless" || arg == "-p" { o.headless = true; continue }
+        if arg == "--help" || arg == "-h" { o.help = true; continue }
+        if arg == "--all" { o.all = true; continue }
+        if !arg.starts_with("--") {
+            o.words.push(arg)
+            continue
+        }
+        let name = arg.clone()
+        let value: Option<str> = .None
+        if (try arg.find("=")) is .Ok(at) {
+            name = arg[0..at].clone()
+            value = .Some(arg[at + 1..arg.len()].clone())
+        }
+        let known: Vec<str> = ["--prompt", "--model", "--session", "--fork", "--root", "--skill", "--image", "--search"]
+        if !known.contains(name) { return .Err("Unknown option $name. Run yoke-blood --help.") }
+        let text = match value {
+            .Some(v) => v,
+            .None => {
+                if i >= args.len() { return .Err("Missing value for $name.") }
+                i += 1
+                args[i - 1].clone()
+            },
+        }
+        if name == "--prompt" { o.prompt = text }
+        else if name == "--model" { o.model = text }
+        else if name == "--session" { o.session = text }
+        else if name == "--fork" { o.fork_id = text }
+        else if name == "--root" { o.root = text }
+        else if name == "--search" { o.search = text }
+        else if name == "--skill" { o.skills.push(text) }
+        else { o.images.push(text) }
+    }
+    if o.session.len() > 0 && o.fork_id.len() > 0 { return .Err("--session cannot be combined with --fork.") }
+    .Ok(o)
+}
+
+test "options may come before and after the prompt" {
+    let .Ok(o) = parse_options(["--model=codex:x", "fix it", "-p", "--image", "a.png", "--image", "b.png"]) else { assert false; return }
+    assert o.headless && o.model == "codex:x" && o.words == ["fix it"] && o.images == ["a.png", "b.png"]
+    let .Ok(raw) = parse_options(["--", "--not-an-option"]) else { assert false; return }
+    assert raw.words == ["--not-an-option"]
+}
+
+test "bad options are refused" {
+    assert parse_options(["--modle", "x"]) is .Err(_)
+    assert parse_options(["--model"]) is .Err(_)
+    assert parse_options(["--session", "a", "--fork", "b"]) is .Err(_)
+}

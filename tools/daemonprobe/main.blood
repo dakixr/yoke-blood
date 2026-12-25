@@ -2,7 +2,7 @@ namespace daemonprobe
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        provide { std.sys.FsSys, daemon.Net, std.tasks.PoolTasks, http.DnsLookup, ossl.Live(true), proc.Live } {
+        provide { std.sys.FsSys, std.os.Libc, daemon.Net, std.tasks.PoolTasks, http.DnsLookup, ossl.Live(true), proc.Live } {
             let args = std.os.args()
             if args.get_cloned(0)==.Some("probe-stream") {
                 let c = daemon.connect() ?? return 1

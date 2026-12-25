@@ -107,7 +107,9 @@ priv fn next_reply(mut s: Session, on_event: Event -> ()) -> Reply needs { Model
             break
         }
     }
-    match move (try ask(projected(s, s.context()), s.tools, on_event)) {
+    let request=projected(s,s.context())
+    on_event(.Request {count:request.len(),estimate:estimate(request,s.provider.model)})
+    match move (try ask(request, s.tools, on_event)) {
         .Ok(reply) => return reply,
         .Err(.Cancelled) => fail .Cancelled,
         .Err(.Failed { message }) => {

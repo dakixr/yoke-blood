@@ -9,7 +9,7 @@ import time
 from parity import call, start
 
 
-def run(binary):
+def run(binary, python=False):
     replies = [
         {
             "calls": [
@@ -23,11 +23,19 @@ def run(binary):
         {"text": "Summary."},
         {"calls": [["read", {"path": "absent"}]]},
         {"text": "Done."},
+        {"calls": [["write", {"path": "allowed", "content": "allowed"}]]},
+        {"text": "Accepted."},
         {"calls": [["write", {"path": "denied", "content": "denied"}]]},
+        {"text": "Continued."},
+        {"calls": [["write", {"path": "auto", "content": "auto"}]]},
+        {"text": "Automatic."},
+        {"calls": [["write", {"path": "plan", "content": "plan"}]]},
+        {"calls":[["update_plan",dict(plan=[dict(step="Check",status="in_progress")])]]},
+        {"text": "Planning."},
     ]
     with (
         tempfile.TemporaryDirectory() as tmp,
-        start(binary, Path(tmp) / "home", replies=replies) as (_, r),
+        start(binary, Path(tmp) / "home", replies=replies, python=python) as (_, r),
     ):
         path = "session/test/"
         assert (
@@ -37,7 +45,7 @@ def run(binary):
                 dict(
                     id="test",
                     location=dict(directory=tmp),
-                    client=dict(owner="cli", kind="cli", mode="approval-required"),
+                    client=dict(owner="cli", kind="acp", mode="approval-required"),
                 ),
             )[0]
             == 200
@@ -50,7 +58,7 @@ def run(binary):
                 ]
                 == 200
             )
-            for _ in range(60):
+            for _ in range(60 if kind else 0):
                 rows = call(r, path + kind)[1]["data"]
                 if rows:
                     assert (
@@ -64,7 +72,8 @@ def run(binary):
                     break
                 time.sleep(0.05)
             else:
-                raise AssertionError(call(r, path + "history"))
+                if kind:
+                    raise AssertionError(call(r, path + "history"))
             assert (
                 call(r, path + "wait?timeoutMs=5000", {})[1]["data"]["state"]
                 == expected
@@ -74,14 +83,26 @@ def run(binary):
         assert call(r, path + "compact", {"reason": "manual"})[0] == 202
         assert call(r, path + "wait?timeoutMs=5000", {})[1]["data"]["state"] == "idle"
         assert "memory_snapshot" in json.dumps(call(r, path + "tree"))
-        ask("permission", dict(reply="allow"))
+        ask("", {})
         rows = call(r, path + "tool-call")[1]["data"]
         assert [x["toolName"] for x in rows] == ["request_user_input", "read"], rows
         assert call(r, path + "tool-call/" + rows[-1]["id"])[0] == 200
-        ask("permission", dict(reply="deny"), "error")
+        ask("permission", dict(reply="allow"))
+        assert (Path(tmp) / "allowed").exists()
+        ask("permission", dict(reply="deny"))
+        assert "Tool permission denied or cancelled" in (Path(tmp) / "home/requests").read_text()
+        for mode in ["auto-accept-edits", "plan"]:
+            assert call(r, path+"client",dict(owner="cli",kind="acp",mode=mode),"PUT")[0]==200
+            ask("", {})
+        assert (Path(tmp) / "auto").exists()
+        assert not (Path(tmp) / "plan").exists()
+        plan=call(r,path+"client?owner=cli")[1]["data"]["plan"]
+        assert plan["steps"]==[dict(step="Check",status="in_progress")],plan
+        assert "Plan mode permits read-only tools" in (Path(tmp) / "home/requests").read_text()
         assert not (Path(tmp) / "denied").exists()
         print("question, compaction, allow, deny and tool traces passed")
 
 
 if __name__ == "__main__":
-    run(sys.argv[1])
+    for i, exe in enumerate(sys.argv[1:]):
+        run(exe, bool(i))

@@ -22,7 +22,6 @@ priv fn session_json(mut db: store.Store,i: store.SessionInfo,snippet: str = "")
         .raw("time",time).raw("selection",selection(i)).raw("contextUsage",i.context_usage ?? "null")
         .str("databasePath",db.path).raw("contextWindowTokens",std.json.encode(i.context_window)).raw("tree",tree).raw("queue",summary).done()
 }
-priv fn cursor(next: str) -> str { yoke.Obj.new().raw("previous","null").raw("next",nullable(next)).done() }
 priv fn list_sessions(mut db: store.Store,r: Request) -> Response needs { Needs } fails { store.Error } {
     let order = param(r,"order")
     let page = db.list(store.ListQuery {
@@ -37,20 +36,23 @@ priv fn list_sessions(mut db: store.Store,r: Request) -> Response needs { Needs 
         items.push(session_json(mut db,item.info,item.excerpt)?)
         if page.more { next = item.info.id.clone() }
     }
-    Response {body:yoke.Obj.new().raw("data",yoke.json_list(items)).raw("cursor",cursor(next)).raw("total","${page.total}").done()}
+    Response {body:yoke.Obj.new().raw("data",yoke.json_list(items)).raw("cursor",cursor(r,next)).raw("total","${page.total}").done()}
 }
 
 priv fn attach(mut s: Server,id: str,b: std.json.Value) -> Response {
     let owner = field(b,"owner")
     if owner=="" || owner.len()>128 || owner.contains("\0") { return bad() }
     let mode = yoke.opt_str(b,"mode") ?? "full-access"
-    if mode!="full-access" && mode!="approval-required" { return problem(400,"unsupported_client_mode") }
+    if mode!="full-access" && mode!="approval-required" && mode!="auto-accept-edits" && mode!="plan" { return problem(400,"unsupported_client_mode") }
     let env: str = ""
     if b.get_view("env") is .Some(values) {
         if values is .Object {keys,..} {
             if keys.len()>4096 { return bad() }
-            for i in 0..keys.len() {
-                let key = keys[i]
+            // Reordered JSON keys must not invalidate a resident worker.
+            let sorted: Vec<str> = []
+            for i in 0..keys.len() { sorted.push(keys[i].clone()) }
+            sorted.sort_by({ a,b => a.cmp(b) })
+            for key in sorted {
                 let value = yoke.opt_str(values,key) ?? return bad()
                 if key=="" || key.contains("=") || key.contains("\0") || value.contains("\0") { return bad() }
                 if key!="HOME" { env.push("$key=$value\0") }
@@ -62,9 +64,10 @@ priv fn attach(mut s: Server,id: str,b: std.json.Value) -> Response {
     let owners = s.owners.remove(id) ?? []
     if !owners.contains(owner) { owners.push(owner.clone()) }
     s.owners.insert(id.clone(),owners.clone())
+    s.interactive.insert("$id:$owner",field(b,"kind")=="acp")
     s.modes.insert("$id:$owner",mode.clone())
     s.clients.insert("$id:$owner",env)
-    data(yoke.Obj.new().str("mode",mode).raw("plan","null").raw("owners",std.json.encode(owners)).done())
+    data(yoke.Obj.new().str("mode",mode).raw("plan",s.plans.lookup("$id:$owner") ?? "null").raw("owners",std.json.encode(owners)).done())
 }
 
 priv fn create(mut s: Server,mut db: store.Store,b: std.json.Value) -> Response needs { Needs } fails { store.Error } {
@@ -95,7 +98,7 @@ priv fn create(mut s: Server,mut db: store.Store,b: std.json.Value) -> Response 
         let sel = b.get("selection") ?? .Null
         let provider = yoke.opt_str(sel,"provider") ?? info.provider ?? "opencode-go"
         let model = yoke.opt_str(sel,"model") ?? info.model ?? default_model(provider)
-        let m = upstream.find_model(models(provider),provider,model) ?? return problem(400,"session_startup_failed")
+        let m = upstream.find_model(available_models(s.home,provider),provider,model) ?? return problem(400,"session_startup_failed")
         let effort = m.effort(.Some(yoke.opt_str(sel,"reasoningEffort") ?? info.effort ?? m.default_effort.clone()))
         info = db.set_model(id,.Some(provider),.Some(model),.Some(effort),.Some(m.context_window))?
         let names = yoke.str_list(b,"skills")
@@ -114,6 +117,7 @@ priv fn session_route(mut s: Server,mut db: store.Store,r: Request) -> Response 
     let b = r.body
     let busy = occupied(runtime(s,id))
     if parts.len()>=3 && (parts[2]=="permission" || parts[2]=="question") { return human(mut s,mut db,id,r,parts)? }
+    if parts.len()==4 && parts[2]=="mcp" && r.method=="PATCH" { return mcp_route(mut s,mut db,r,id,parts[3])? }
     match route {
         "GET " => return data(session_json(mut db,info)?),
         "PATCH " => {
@@ -139,6 +143,10 @@ priv fn session_route(mut s: Server,mut db: store.Store,r: Request) -> Response 
         },
         "POST relocate" => {
             if busy { return problem(409,"session_workspace_busy") }
+            for key in s.commands.keys_view() {
+                let c=s.commands.get_view(key) ?? continue
+                if c.session==id && c.exit=="null" { return problem(409,"session_workspace_busy") }
+            }
             let dir = field(b,"directory")
             if Net.directory(dir)==0 { return problem(400,"workspace_unavailable") }
             let old = info.workspace ?? ""
@@ -150,7 +158,10 @@ priv fn session_route(mut s: Server,mut db: store.Store,r: Request) -> Response 
         "POST selection" => {
             if busy { return problem(409,"session_busy") }
             if field(b,"provider")=="" || field(b,"model")=="" { return bad() }
-            info = db.set_model(id,yoke.opt_str(b,"provider"),yoke.opt_str(b,"model"),yoke.opt_str(b,"reasoningEffort"),.None)?
+            let provider=field(b,"provider")
+            let model=field(b,"model")
+            let selected=upstream.find_model(available_models(s.home,provider),provider,model) ?? return bad()
+            info = db.set_model(id,.Some(provider),.Some(model),.Some(selected.effort(yoke.opt_str(b,"reasoningEffort"))),.Some(selected.context_window))?
             let _ = publish(s,mut db,id,"session.selection.changed",selection(info))?
             return data(yoke.Obj.new().raw("effective",selection(info)).str("applies","immediately").done())
         },
@@ -165,12 +176,14 @@ priv fn session_route(mut s: Server,mut db: store.Store,r: Request) -> Response 
             let owners = s.owners.lookup(id) ?? []
             if owners.len()==0 || (r.query.contains("owner") && !owners.contains(param(r,"owner"))) { return data("null") }
             let owner = r.query.lookup("owner") ?? owners[0].clone()
-            return data(yoke.Obj.new().str("mode",s.modes.lookup("$id:$owner") ?? "full-access").raw("plan","null").raw("owners",std.json.encode(owners)).done())
+            return data(yoke.Obj.new().str("mode",s.modes.lookup("$id:$owner") ?? "full-access").raw("plan",s.plans.lookup("$id:$owner") ?? "null").raw("owners",std.json.encode(owners)).done())
         },
         "PUT client" => return attach(mut s,id,b),
         "DELETE client" => {
             let owner = param(r,"owner")
             if owner=="" { return bad() }
+            let _ = s.plans.remove("$id:$owner")
+            let _ = s.interactive.remove("$id:$owner")
             let _ = s.modes.remove("$id:$owner")
             let _ = s.clients.remove("$id:$owner")
             let owners = s.owners.remove(id) ?? []
@@ -181,7 +194,7 @@ priv fn session_route(mut s: Server,mut db: store.Store,r: Request) -> Response 
         "POST compact" => return compact(mut s,mut db,id)?,
         "GET skill" => return skills(mut s,mut db,r,id,"")?,
         "PATCH tool" => return tools(mut s,mut db,r,id)?,
-        "GET mcp" => return data("[]"),
+        "GET mcp" | "PATCH mcp" => return mcp_route(mut s,mut db,r,id,"")?,
         _ => (),
     }
     if r.method=="POST" && parts.len()==5 && parts[2]=="skill" && parts[4]=="activate" { return skills(mut s,mut db,r,id,parts[3])? }

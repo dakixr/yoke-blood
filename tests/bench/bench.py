@@ -156,7 +156,7 @@ def main() -> None:
     parser.add_argument("blood")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--json")
-    parser.add_argument("--blood-serve", default="", help="arguments that start yoke-blood's daemon")
+    parser.add_argument("--blood-serve", default="serve --daemon --no-idle-exit", help="arguments that start yoke-blood's daemon")
     o = parser.parse_args()
     programs = {"yoke": Bench(o.yoke, ["serve", "--daemon", "--no-idle-exit"]),
                 "yoke-blood": Bench(o.blood, o.blood_serve.split())}

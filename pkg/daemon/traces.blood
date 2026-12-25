@@ -4,6 +4,7 @@ priv struct Trace {
     call: yoke.ToolCall
     started: str
     ended: str = ""
+    output: str = "{\"retainedChars\":0,\"truncated\":false,\"latestSeq\":0}"
     result: str = "null"
     status: str = "pending"
     projection: str = ""
@@ -21,10 +22,10 @@ priv fn trace_json(t: Trace,detail: bool) -> str {
     yoke.Obj.new().str("id",t.call.id).str("toolName",t.call.name).str("status",t.status)
         .raw("turnID","${t.turn}").raw("iteration","${t.iteration}").raw("sequence","${t.sequence}")
         .raw("arguments",args).raw("time",time).raw("result",t.result).raw("resultProjection",if detail { nullable(t.projection) } else { "null" })
-        .raw("output","{\"retainedChars\":0,\"truncated\":false,\"latestSeq\":0}").raw("context",t.before).raw("afterContext",t.after).str("retention","session").done()
+        .raw("output",t.output).raw("context",t.before).raw("afterContext",t.after).str("retention","session").done()
 }
 
-priv fn traces(session: store.Session,r: Request,parts: Vec<str>) -> Response fails { store.Error } {
+priv fn traces(s: Server,session: store.Session,r: Request,parts: Vec<str>) -> Response fails { store.Error } {
     let calls: Vec<Trace> = []
     let pending: Map<str,u64> = Map.new()
     let turn: u64 = 0
@@ -54,6 +55,20 @@ priv fn traces(session: store.Session,r: Request,parts: Vec<str>) -> Response fa
             calls[at].result=if value.is_object() { value.encode() } else { yoke.Obj.new().str("output",m.content).done() }
         }
     }
+    for trace in s.live.lookup(session.info.id) ?? [] {
+        let item=trace.clone()
+        item.sequence=calls.len()+1
+        calls.push(item)
+    }
+    for k in s.commands.keys_view() {
+        let c=s.commands.get_view(k) ?? continue
+        if c.session!=session.info.id { continue }
+        for j in 0..calls.len() {
+            if calls[j].call.id!=c.call { continue }
+            if parts.len()==5 && parts[3]==c.call && parts[4]=="output" { return output_page(c,r) }
+            calls[j].output=yoke.Obj.new().raw("retainedChars","${c.retained}").bool("truncated",c.dropped>0).raw("latestSeq","${c.latest}").done()
+        }
+    }
     if parts.len()>=4 {
         for t in calls {
             if t.call.id!=parts[3] { continue }
@@ -70,11 +85,12 @@ priv fn traces(session: store.Session,r: Request,parts: Vec<str>) -> Response fa
     calls.retain({ t => (status=="" || t.status==status) && (target=="" || "${t.turn}"==target) })
     if param(r,"order")=="latest" { calls.reverse() }
     let start: u64 = 0
-    if r.query.lookup("cursor") is .Some(anchor) { start=(calls.find_index({ t => t.call.id==anchor }) ?? return bad())+1 }
+    if r.query.lookup("cursor") is .Some(anchor) { start=(calls.find_index({ t => t.call.id==anchor }) ?? return problem(400,"invalid_cursor_anchor"))+1 }
     let limit = if r.query.contains("limit") { page_limit(r) } else { 100 }
     let end = std.num.min(start+limit,calls.len())
     let page: Vec<str> = []
     for i in start..end { page.push(trace_json(calls[i],false)) }
+    if param(r,"order")=="latest" { page.reverse() }
     let next = if end>0 && end<calls.len() { calls[end-1].call.id.clone() } else { "" }
-    Response {body:yoke.Obj.new().raw("data",yoke.json_list(page)).raw("cursor",cursor(next)).raw("total","${calls.len()}").done()}
+    Response {body:yoke.Obj.new().raw("data",yoke.json_list(page)).raw("cursor",cursor(r,next)).raw("total","${calls.len()}").done()}
 }

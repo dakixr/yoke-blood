@@ -11,7 +11,7 @@ priv fn read_line() -> str needs { std.sys.Stdio } {
     ""
 }
 
-priv fn emit(json: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$json\n") ?? () }
+priv fn emit(json: str) needs { Net } { Net.emit("$json\n") }
 
 
 priv fn serialized(m: yoke.Message) -> str {
@@ -45,68 +45,15 @@ priv fn unpack(item: std.json.Value) -> yoke.Message fails { store.Error } {
     m
 }
 
-priv fn work() -> u8 needs { Net, yoke.TurnNeeds, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } {
+priv fn work() -> u8 needs { Net, yoke.TurnNeeds, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.os.Libc } {
+    if Net.worker_init()!=0 { return 1 }
     let job = std.json.Value.parse(read_line()) ?? return 1
-    let id = field(job,"id")
-    let root = field(job,"root")
-    let home = std.sys.Env.var("HOME") ?? return 1
-    let files: Vec<str> = ["$home/.yoke-blood/config.json"]
-    let dirs: Vec<str> = []
-    if Net.project(root)!=0 {
-        files.push("$root/.yoke/config.json")
-        dirs.push("$root/.yoke/skills")
+    if field(job,"operation")=="mcp" {
+        let result=provide { mcpclient.Live } { menu(job) }
+        emit(yoke.Obj.new().raw("status","${result.status}").str("body",result.body).done())
+        return 0
     }
-    dirs.push("$home/.yoke-blood/skills")
-    let config = yoke.load_config(files) ?? return 1
-    if job.get_view("policy") is .Some(policy) {
-        if policy is .Object {keys,..} {
-            for i in 0..keys.len() { config.tools.insert(keys[i].clone(),yoke.flag(policy,keys[i])) }
-        }
-    }
-    let provider = yoke.opt_str(job,"provider") ?? "opencode-go"
-    let model = yoke.opt_str(job,"model") ?? default_model(provider)
-    let selected = upstream.find_model(models(provider),provider,model) ?? return 1
-    let path = std.sys.Env.var("PATH") ?? ""
-    let tools = yoke.choose_tools(config,yoke.ToolContext {
-        model:model.clone(),images:selected.images,generation:provider=="codex",rg:yoke.find_search_binary("rg",path).is_some(),fd:yoke.find_search_binary("fd",path).is_some(),
-    })
-    let (skills,_) = yoke.find_skills(dirs)
-    let preamble = yoke.preamble(root,"$home/.yoke-blood","https://github.com/dakixr/yoke-blood")
-    preamble.append_move(tools.messages.clone())
-    if skills.len()>0 {
-        preamble.push(yoke.skill_list(skills))
-        tools.definitions.push(yoke.TOOL_SKILL.clone())
-    }
-    let history: Vec<yoke.Message> = []
-    if job.get_view("messages") is .Some(items) {
-        for i in 0..items.len() { history.push(unpack(items.at_view(i) ?? return 1) ?? return 1) }
-    }
-    if yoke.flag(job,"attached") { tools.definitions.push(ASK.clone()) }
-    let key = match provider {
-        "opencode-go" => std.sys.Env.var("OPENCODE_API_KEY") ?? return 1,
-        "zai" => std.sys.Env.var("ZAI_API_KEY") ?? return 1,
-        "codex" => "",
-        _ => return 1,
-    }
-    let url = if provider=="zai" { std.sys.Env.var("YOKE_ZAI_BASE_URL") ?? "https://api.z.ai/api/coding/paas/v4" }
-        else { std.sys.Env.var("YOKE_OPENCODE_GO_BASE_URL") ?? "https://opencode.ai/zen/go/v1" }
-    let s = yoke.Session {
-        provider:yoke.Provider {
-            name:provider,base_url:url,
-            api_key:key,model,effort:.Some(selected.effort(yoke.opt_str(job,"effort"))),images:selected.images,context_window:selected.context_window,
-            max_tokens:65_536,session_id:id.clone(),max_retries:5,
-        },
-        workspace:yoke.Workspace { root,home,shell:std.sys.Env.var("YOKE_SHELL") ?? std.sys.Env.var("SHELL") ?? "/bin/bash",session_id:id },
-        tools:yoke.json_list(tools.definitions),preamble,messages:history,skills,
-    }
-    for name in yoke.str_list(job,"skills") {
-        for skill in s.skills {
-            if skill.name==name {
-                s.active_skills.push(skill.clone())
-                s.preamble.push(yoke.skill_message(skill))
-            }
-        }
-    }
+    let s = prepare(job) ?? return 1
     let hold = std.sys.Signals.open([.Int, .Term, .Hup]) ?? return 1
     let code = scope {
         let token = std.tasks.scope_token()
@@ -114,8 +61,17 @@ priv fn work() -> u8 needs { Net, yoke.TurnNeeds, std.sys.Env, std.sys.Stdio, st
             wait_for_signal()
             token.cancel()
         }
-        let status = provide { Human } { dispatch(mut s,job) }
+        let monitor = fork { observe_processes() }
+        let status = provide { mcpclient.Live } {
+            let manager=mcpclient.lazy(s.workspace)
+            defer mcpclient.Manager.close(move manager)
+            let current=job.clone()
+            let code: u8 = 2
+            while code==2 { code=dispatch(mut s,mut current,manager) }
+            code
+        }
         token.cancel()
+        std.tasks.Task.join_ok(move monitor)
         std.tasks.Task.join_ok(move watcher)
         status
     }
@@ -140,8 +96,18 @@ priv fn wait_readable(fd: std.os.BorrowedFd) needs { std.sys.Poll, std.sys.Clock
     let _ = http.poll.wait_until(mut poll, mut events, .None)?
 }
 
+/// A title request has unrelated history. Never replace the conversation's response anchor.
+priv fn title_reply(s: yoke.Session,messages: Vec<yoke.Message>) -> yoke.Reply
+    needs { yoke.TurnNeeds,yoke.Model,std.sys.Random,std.sys.Env } fails { yoke.ProviderError } {
+    if s.provider.name!="codex" { return yoke.Model.request(messages,"",{ _ => () })? }
+    let config=codex.Config.from_env("${s.workspace.home}/.yoke-blood",.Some(s.provider.model.clone()),s.provider.effort,{ key => std.sys.Env.var(key) })?
+    let client=codex.open(config)?
+    defer codex.Client.close(move client)
+    codex.complete(mut client,messages,"",{ _ => () })?
+}
+
 priv fn execute(mut s: yoke.Session,job: std.json.Value) -> u8
-    needs { yoke.TurnNeeds, yoke.Extensions, yoke.Model, std.sys.Stdio } {
+    needs { Net, yoke.TurnNeeds, yoke.Extensions, yoke.Model, std.sys.Random, std.sys.Env } {
     let before = s.messages.len()
     let prompt = field(job,"prompt")
     if field(job,"operation")=="compaction" {
@@ -154,7 +120,7 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value) -> u8
     if field(job,"operation")=="title" {
         let context = s.messages.clone()
         context.push(yoke.Message.user(store.TITLE_PROMPT.clone()))
-        let answer = yoke.Model.request(context,"",{ _ => () }) ?? return 1
+        let answer = title_reply(s,context) ?? return 1
         let title = store.generated_title(answer.message.content) ?? return 1
         emit(yoke.Obj.new().str("event","done").str("title",title).done())
         return 0
@@ -165,28 +131,42 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value) -> u8
         else { with_files(s.workspace.home,prompt,job.get("attachments") ?? .Null) ?? return 1 }
     let iteration: u64 = 1
     let response: str = ""
-    let count = s.context().len()+1
-    emit(yoke.Obj.new().str("event","session.model.started").raw("iteration","1").raw("message_count","$count").done())
+    let window=std.num.max(2,s.provider.context_window)
+    let reserve=window-yoke.budget(window).input
+    let turn=yoke.opt_u64(job,"turn") ?? 0
     let result = scope {
-        let cancel = std.tasks.scope_token()
-        try yoke.run_message(mut s,input,{ e =>
+        let token=std.tasks.scope_token()
+        let watcher=fork { watch_cancel(turn,token) }
+        let answer=try yoke.run_message(mut s,input,{ e =>
+        if e is .Request {count,estimate} {
+            if iteration>1 {
+                let total=estimate+reserve
+                emit(yoke.Obj.new().str("event","session.context.updated").str("reason","tool_results").str("accounting_source","estimate")
+                    .raw("iteration","${iteration-1}").raw("message_count","$count").raw("input_tokens","$estimate")
+                    .raw("estimated_input_tokens","$estimate").raw("total_with_reserve","$total").raw("estimated_total_with_reserve","$total")
+                    .raw("max_total_tokens","$window").raw("usage_percent","${(estimate*100+window/2)/window}").done())
+            }
+            emit(yoke.Obj.new().str("event","session.model.started").raw("iteration","$iteration").raw("message_count","$count").done())
+        }
         if e is .Restart { response="" }
         if e is .Text(text) { response.push(text) }
         if e is .ToolStart { call } {
-            if yoke.flag(job,"approval") && call.name!="request_user_input" && !permission(call) { cancel.cancel() }
-            emit(yoke.Obj.new().str("event","session.tool.started").str("tool_name",call.name).str("tool_call_id",call.id).str("tool_arguments",call.arguments).done())
+            emit(yoke.Obj.new().str("event","session.tool.started").raw("iteration","${iteration-1}").str("tool_name",call.name).str("tool_call_id",call.id).str("tool_arguments",call.arguments).done())
         }
         if e is .ToolEnd { call,result } {
-            emit(yoke.Obj.new().str("event","session.tool.ended").str("tool_name",call.name).str("tool_call_id",call.id).bool("ok",result.ok).str("result",result.json).done())
+            emit(yoke.Obj.new().str("event","session.tool.ended").raw("iteration","${iteration-1}").str("tool_name",call.name).str("tool_call_id",call.id).bool("ok",result.ok).raw("executed_arguments",(std.json.Value.parse(call.arguments) ?? .Null).encode()).raw("result",(std.json.Value.parse(result.json) ?? .Null).encode()).done())
         }
-        if e is .Used { usage } {
+        if e is .Used { usage,calls,phase } {
             let total = std.u64.saturating_add(usage.input,usage.output)
             let usage_json = yoke.Obj.new().raw("input_tokens","${usage.input}").raw("output_tokens","${usage.output}").raw("total_tokens","$total").done()
-            emit(yoke.Obj.new().str("event","session.model.ended").raw("iteration","$iteration").raw("usage",usage_json).raw("tool_calls","0").str("content",response).raw("phase","null").done())
+            emit(yoke.Obj.new().str("event","session.model.ended").raw("iteration","$iteration").raw("usage",usage_json).raw("tool_calls","$calls").str("content",response).raw("phase",opt(phase)).done())
             response=""
             iteration+=1
         }
         })
+        token.cancel()
+        std.tasks.Task.join_ok(move watcher)
+        answer
     }
     if result.is_err() { return 1 }
     let messages: Vec<str> = []
@@ -194,7 +174,6 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value) -> u8
         let m = s.messages[i]
         messages.push(yoke.Obj.new().str("message",serialized(m)).str("projection",m.projected).done())
     }
-    yoke.close_processes(mut s.processes)
     let checkpoints: Vec<str> = []
     for c in s.checkpoints {
         if c.offset<before || c.offset>s.messages.len() { continue }
@@ -205,7 +184,7 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value) -> u8
     let title: str = ""
     if yoke.flag(job,"title") {
         let prompt_messages: Vec<yoke.Message> = [yoke.Message.user(prompt.clone()),yoke.Message.user(store.TITLE_PROMPT.clone())]
-        if (try yoke.Model.request(prompt_messages,"",{ _ => () })) is .Ok(answer) {
+        if (try title_reply(s,prompt_messages)) is .Ok(answer) {
             title = store.generated_title(answer.message.content) ?? ""
         }
     }
@@ -213,8 +192,8 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value) -> u8
     0
 }
 
-priv fn dispatch(mut session: yoke.Session, job: std.json.Value) -> u8
-    needs { yoke.TurnNeeds, yoke.Extensions, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+priv fn dispatch(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclient.Manager) -> u8
+    needs { Net, yoke.TurnNeeds, mcpclient.Runtime, std.sys.Random, std.sys.Env, std.sys.Stdio } {
     let p = session.provider.clone()
     try {
         if p.name == "codex" {
@@ -222,16 +201,129 @@ priv fn dispatch(mut session: yoke.Session, job: std.json.Value) -> u8
             config.session_id = .Some(p.session_id.clone())
             let client = codex.open(config)?
             let state = std.sync.Mutex.new<codex.Client>(move client)
-            provide { codex.Model(move state) } { execute(mut session, job) }
+            provide { codex.Model(move state) } { jobs(mut session,mut job,manager) }
         } else if p.name == "zai" {
             let config = zai.Config.new(p.api_key, .Some(p.model.clone()), p.effort)?
             config.base_url = p.base_url.clone()
-            provide { zai.Model(move config) } { execute(mut session, job) }
+            provide { zai.Model(move config) } { jobs(mut session,mut job,manager) }
         } else {
-            provide { yoke.Chat(move p) } { execute(mut session, job) }
+            provide { yoke.Chat(move p) } { jobs(mut session,mut job,manager) }
         }
     } catch {
         yoke.ProviderError.Failed { .. } => 1,
         yoke.ProviderError.Cancelled => 130,
+    }
+}
+
+priv fn prepare(job: std.json.Value) -> Option<yoke.Session> needs { Net,yoke.TurnNeeds,std.sys.Env } {
+    let id = field(job,"id")
+    let root = field(job,"root")
+    let home = std.sys.Env.var("HOME") ?? return .None
+    let files: Vec<str> = ["$home/.yoke-blood/config.json"]
+    let dirs: Vec<str> = []
+    if Net.project(root)!=0 {
+        files.push("$root/.yoke/config.json")
+        dirs.push("$root/.yoke/skills")
+    }
+    dirs.push("$home/.yoke-blood/skills")
+    let config = yoke.load_config(files) ?? return .None
+    if job.get_view("policy") is .Some(policy) {
+        if policy is .Object {keys,..} {
+            for i in 0..keys.len() { config.tools.insert(keys[i].clone(),yoke.flag(policy,keys[i])) }
+        }
+    }
+    let provider = yoke.opt_str(job,"provider") ?? "opencode-go"
+    let model = yoke.opt_str(job,"model") ?? default_model(provider)
+    let selected = upstream.find_model(available_models(home,provider),provider,model) ?? return .None
+    let path = std.sys.Env.var("PATH") ?? ""
+    let tools = yoke.choose_tools(config,yoke.ToolContext {
+        model:model.clone(),images:selected.images,generation:provider=="codex",rg:yoke.find_search_binary("rg",path).is_some(),fd:yoke.find_search_binary("fd",path).is_some(),
+    })
+    let (skills,_) = yoke.find_skills(dirs)
+    let preamble = yoke.preamble(root,"$home/.yoke-blood","https://github.com/dakixr/yoke-blood")
+    preamble.append_move(tools.messages.clone())
+    if skills.len()>0 {
+        preamble.push(yoke.skill_list(skills))
+        tools.definitions.push(yoke.TOOL_SKILL.clone())
+    }
+    let history: Vec<yoke.Message> = []
+    if job.get_view("messages") is .Some(items) {
+        for i in 0..items.len() { history.push(unpack(items.at_view(i) ?? return .None) ?? return .None) }
+    }
+    if yoke.flag(job,"attached") {
+        tools.definitions.push(PLAN.clone())
+        tools.definitions.push(ASK.clone())
+        if field(job,"mode")=="plan" {
+            preamble.push(yoke.Message.system("The client selected plan mode. Inspect files and develop a plan. File mutations, command execution, and unclassified MCP calls are blocked until the client switches mode."))
+        }
+    }
+    let gateway=gateways(home).get(provider) ?? .Null
+    let key = match provider {
+        "opencode-go" => std.sys.Env.var("OPENCODE_API_KEY") ?? return .None,
+        "zai" => std.sys.Env.var("ZAI_API_KEY") ?? return .None,
+        "codex" => "",
+        _ => if field(gateway,"api_key_env")=="" { "" } else { std.sys.Env.var(field(gateway,"api_key_env")) ?? return .None },
+    }
+    let url = if models(provider).len()==0 { field(gateway,"base_url") } else if provider=="zai" { std.sys.Env.var("YOKE_ZAI_BASE_URL") ?? "https://api.z.ai/api/coding/paas/v4" }
+        else { std.sys.Env.var("YOKE_OPENCODE_GO_BASE_URL") ?? "https://opencode.ai/zen/go/v1" }
+    let workspace = yoke.Workspace { root,home,shell:std.sys.Env.var("YOKE_SHELL") ?? std.sys.Env.var("SHELL") ?? "/bin/bash",session_id:id.clone() }
+    if (try mcpclient.load(workspace,overrides(job.get("mcp") ?? .Null))) is .Ok(mc) {
+        if mc.catalog() is .Some(message) {
+            if config.allows("mcp","mcp_inspect") { preamble.push(message.clone()) }
+            let definitions = std.json.Value.parse(mcpclient.DEFINITIONS) ?? .Null
+            for i in 0..definitions.len() {
+                let def = definitions.at_view(i) ?? continue
+                let f = def.get_view("function") ?? continue
+                if config.allows("mcp",field(f,"name")) { tools.definitions.push(def.encode()) }
+            }
+        }
+    }
+    let s = yoke.Session {
+        provider:yoke.Provider {
+            name:provider,base_url:url,
+            api_key:key,model,effort:.Some(selected.effort(yoke.opt_str(job,"effort"))),images:selected.images,context_window:selected.context_window,
+            max_tokens:65_536,session_id:id.clone(),max_retries:5,
+        },
+        workspace,
+        tools:yoke.json_list(tools.definitions),preamble,messages:history,skills,
+    }
+    for name in yoke.str_list(job,"skills") {
+        for skill in s.skills {
+            if skill.name==name {
+                s.active_skills.push(skill.clone())
+                s.preamble.push(yoke.skill_message(skill))
+            }
+        }
+    }
+    .Some(s)
+}
+
+/// Rebuild the projection from the committed branch, keeping only runtime resources.
+priv fn jobs(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclient.Manager) -> u8
+    needs { Net,yoke.TurnNeeds,yoke.Model,mcpclient.Runtime,std.sys.Random,std.sys.Env,std.sys.Stdio } {
+    while true {
+        manager.set_policy(overrides(job.get("mcp") ?? .Null))
+        let mode = field(job,"mode")
+        let handle = mcpclient.attach(manager.handle())
+        let code=provide { Human(move mode,move handle) } { execute(mut session,job) }
+        if code!=0 { emit(yoke.Obj.new().str("event","failed").done()) }
+        job=std.json.Value.parse(read_line()) ?? return 0
+        let fresh = prepare(job) ?? return 1
+        let a=session.provider
+        let b=fresh.provider
+        let changed=a.name!=b.name || a.model!=b.model || a.effort!=b.effort || a.base_url!=b.base_url || a.api_key!=b.api_key
+        fresh.processes=std.mem.replace(mut session.processes,fresh.processes.clone())
+        fresh.web=std.mem.replace(mut session.web,fresh.web.clone())
+        session=move fresh
+        if changed { return 2 }
+    }
+    0
+}
+
+priv fn watch_cancel(turn: u64,token: std.tasks.CancelToken) needs { Net,std.tasks.Tasks } {
+    while turn>0 && !std.tasks.scope_cancelled() {
+        if Net.stopped()==turn { token.cancel()
+            break }
+        std.tasks.sleep(std.time.millis(25)) ?? break
     }
 }
