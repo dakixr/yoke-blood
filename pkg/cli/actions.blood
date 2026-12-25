@@ -120,7 +120,6 @@ priv const MENU_WIDTH: u64 = 1000
 
 priv fn menu_cancelled(mut u: Ui, purpose: Purpose) needs { Backend } {
     match purpose {
-        .SwitchModel => u.note("Model switch cancelled."),
         .PickTools | .ToolScope { .. } => u.note("Tool changes cancelled."),
         .McpServer => u.note("MCP menu closed."),
         .McpAction { .. } | .McpTool { .. } => u.open_menu(mcp_menu(u.servers)),
@@ -128,7 +127,7 @@ priv fn menu_cancelled(mut u: Ui, purpose: Purpose) needs { Backend } {
         .BranchSummary { entry } => u.load(.Tree { at: entry.clone() }, .Tree),
         .Permission { id } => Backend.send(.ReplyPermission { id: id.clone(), allow: false }),
         .Question { id, .. } => Backend.send(.RejectQuestion { id: id.clone() }),
-        .None => {},
+        .None | .SwitchModel => {},
     }
 }
 

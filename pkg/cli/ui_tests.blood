@@ -81,6 +81,23 @@ test "Tab queues, Esc Esc stops, and a queued prompt shows when it starts" {
     Shared.release_mutex(move fake)
 }
 
+test "closing the model picker returns silently to the prompt" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = started()
+        let _ = output(mut u)
+        for key in ["q", "escape"] {
+            write(mut u, "/model", "enter", SECOND)
+            u.on(.Models([Model { provider: "a", id: "m1" }]), SECOND)
+            assert u.mode == .Menu
+            keys(mut u, key, SECOND)
+            assert u.mode == .Prompt
+            assert output(mut u) == ""
+        }
+    }
+    Shared.release_mutex(move fake)
+}
+
 test "slash commands report usage, ask for data, and refuse while busy" {
     let fake = Shared.new_mutex(FakeState {})
     provide { Backend.Fake(fake.share()), std.sys.Host } {

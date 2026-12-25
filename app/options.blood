@@ -1,6 +1,6 @@
 namespace app
 
-pub const VERSION: str = "0.5.1"
+pub const VERSION: str = "0.5.2"
 
 priv const USAGE: str = """
     Usage: yoke-blood [OPTIONS] [PROMPT]
