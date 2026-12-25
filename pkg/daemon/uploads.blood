@@ -76,7 +76,7 @@ priv fn with_files(home: str,prompt: str,items: std.json.Value) -> Option<yoke.M
     for i in 0..items.len() {
         let item = items.at_view(i) ?? return .None
         let key = upload_id(field(item,"uri")) ?? return .None
-        let path = "$home/.yoke-blood/uploads/$key"
+        let path = "$home/.byoke/uploads/$key"
         if field(item,"mime").starts_with("image/") {
             let bytes = std.sys.Fs.read(path) ?? return .None
             let url = yoke.image_url(bytes.view_of()) ?? return .None

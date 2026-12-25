@@ -1,0 +1,218 @@
+/// Byoke uses a single native window. Only explicit actions create or mutate sessions.
+namespace desktop
+
+priv enum Msg {
+    Tick, Refresh, Theme, New, Browse, Create, Folder(str), Search(str), Open(str),
+    Draft(str), Send, Stop, TogglePanel(str), Tool(u64), Model(u64), Effort(str),
+    Delegate, Cancel(str), Result(str), Cold, Pin, Rename(str), SaveTitle, Compact,
+    Permission(str, bool), Older, Latest, Copy(str), Reveal, Close, Archive, Fork, Web, Post, Peer(str),
+}
+
+priv struct State {
+    sessions: Vec<nativeclient.Session> = []
+    data: nativeclient.Snapshot = nativeclient.Snapshot {}
+    models: Vec<nativeclient.Model> = []
+    mail: Vec<nativeclient.Mail> = []
+    peer: str = ""
+    note: str = ""
+    drafts: Map<str,str> = Map.new()
+    folder: str = ""
+    search: str = ""
+    searched: str = ""
+    draft: str = ""
+    title: str = ""
+    panel: str = ""
+    detail: str = ""
+    error: str = ""
+    copy: str = ""
+    expanded: u64 = 0
+    count: u64 = 8
+    tick: u64 = 0
+    light: bool = false
+}
+
+priv bundle Needs = { std.sys.Env, std.sys.Fs, nativeclient.Socket, ui.desktop.Host }
+
+priv fn set_session(mut s: State, move snap: nativeclient.Snapshot) {
+    let old=s.data.session.id.clone()
+    if s.draft!="" { s.drafts.insert(old,s.draft.clone()) }
+    s.data=move snap
+    s.draft=s.drafts.remove(s.data.session.id) ?? ""
+    s.panel=""
+    s.detail=""
+    s.peer=""
+    s.note=""
+    s.mail=[]
+    s.expanded=0
+    s.count=8
+}
+
+priv fn reload(mut s: State,list: bool) needs { Needs } fails { nativeclient.Error } {
+    if list || s.search!=s.searched {
+        s.sessions=nativeclient.sessions(s.search.trim())?
+        s.searched=s.search.clone()
+    }
+    let id=s.data.session.id.clone()
+    if id!="" { s.data=nativeclient.snapshot(id,s.data)? }
+    if id!="" && s.panel=="inbox" { s.mail=nativeclient.inbox(id)? }
+}
+
+priv fn action(mut s: State, move msg: Msg) needs { Needs } fails { nativeclient.Error } {
+    let info=s.data.session.clone()
+    let id=info.id
+    match move msg {
+        .Tick => {
+            s.tick=(s.tick+1)%2
+            reload(mut s,s.tick==0)?
+            return
+        }
+        .Refresh => {}
+        .Theme => {
+            s.light=!s.light
+            let home=std.sys.Env.var("HOME") ?? return
+            std.sys.write_text("$home/.byoke/appearance",if s.light { "light" } else { "dark" }) catch { _ => fail nativeclient.Error {text:"Could not save your appearance preference."} }
+            return
+        }
+        .New => {
+            if info.directory!="" { s.folder=info.directory.clone() }
+            set_session(mut s,nativeclient.Snapshot {})
+            return
+        }
+        .Browse => {
+            let options=ui.desktop.OpenFileOptions { title:.Some("Choose a workspace"),prompt:.Some("Use workspace"),
+                can_choose_files:false,can_choose_directories:true }
+            let paths=ui.desktop.open_files(options) catch { _ => fail nativeclient.Error {text:"Could not open the folder picker."} }
+            if paths is .Some(files) && files.len()>0 { s.folder=files[0].clone() }
+            return
+        }
+        .Create => {
+            let new_id=nativeclient.create(s.folder.trim())?
+            s.data.session.id=new_id.clone()
+            s.data=nativeclient.snapshot(new_id)?
+            s.panel=""
+        }
+        .Folder(value) => { s.folder=value; return }
+        .Search(value) => { s.search=value; return }
+        .Open(key) => { set_session(mut s,nativeclient.snapshot(key)?); return }
+        .Draft(value) => {
+            if s.panel=="inbox" { s.note=value } else { s.draft=value }
+            return
+        }
+        .Send => {
+            if s.draft.trim()=="" { return }
+            if id=="" {
+                let key=nativeclient.create(s.folder.trim())?
+                s.data.session.id=key
+            }
+            nativeclient.send(s.data.session.id,s.draft)?
+            s.draft=""
+            s.count=8
+            s.panel=""
+        }
+        .Stop => { if id!="" { nativeclient.stop(id)? } }
+        .TogglePanel(name) => {
+            s.detail=""
+            if s.panel==name { s.panel=""; return }
+            if name=="inbox" { s.mail=nativeclient.inbox(id)? }
+            if name=="models" { s.models=nativeclient.models(info.directory)? }
+            if name=="options" { s.title=info.title.clone() }
+            s.panel=name
+            return
+        }
+        .Close => { s.panel=""; s.detail=""; return }
+        .Tool(index) => { s.expanded=if s.expanded==index+1 { 0 } else { index+1 }; return }
+        .Model(index) => {
+            let model=s.models.get_cloned(index) ?? return
+            nativeclient.select(id,model)?
+            s.panel=""
+        }
+        .Effort(effort) => { nativeclient.select(id,nativeclient.Model {provider:info.provider,model:info.model},effort)?; s.panel="" }
+        .Delegate => {
+            if s.draft.trim()=="" { return }
+            let _=nativeclient.delegate(id,s.draft)?
+            s.draft=""
+            s.panel="tasks"
+        }
+        .Cancel(task) => nativeclient.cancel(id,task)?
+        .Result(task) => { s.detail=nativeclient.result(id,task)?; return }
+        .Cold => nativeclient.cold(id,!info.cold)?
+        .Pin => nativeclient.pin(id,!info.pinned)?
+        .Rename(value) => { s.title=value; return }
+        .SaveTitle => { nativeclient.rename(id,s.title.trim())?; s.panel="" }
+        .Compact => { nativeclient.compact(id)?; s.panel="" }
+        .Permission(request,allow) => nativeclient.permission(id,request,allow)?
+        .Older => {
+            if s.count+12>s.data.messages.len() && s.data.more {
+                nativeclient.older(mut s.data)?
+                s.expanded=0
+            }
+            s.count=std.num.min(s.count+12,s.data.messages.len())
+            return
+        }
+        .Latest => { s.count=8; return }
+        .Copy(value) => { s.copy=value; return }
+        .Reveal => {
+            ui.desktop.reveal_file(info.directory) catch { _ => fail nativeclient.Error {text:"Workspace unavailable."} }
+            return
+        }
+        .Web => {
+            let url=nativeclient.web_url(id)?
+            ui.desktop.open_url(url) catch { _ => fail nativeclient.Error {text:"Could not open Byoke in your browser."} }
+            return
+        }
+        .Fork => {
+            let child=nativeclient.fork_session(id)?
+            set_session(mut s,nativeclient.snapshot(child)?)
+        }
+        .Peer(peer) => { s.peer=peer; return }
+        .Post => {
+            if s.peer.trim()=="" || s.note.trim()=="" { fail nativeclient.Error {text:"Enter a recipient and a message."} }
+            nativeclient.post(id,s.peer.trim(),s.note)?
+            s.note=""
+        }
+        .Archive => { nativeclient.archive(id,true)?; set_session(mut s,nativeclient.Snapshot {}) }
+    }
+    reload(mut s,true)?
+}
+
+priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Needs } {
+    let tick=msg is .Tick
+    let focus=msg is .Open(_) || msg is .Create || msg is .New || msg is .Send
+    if !tick { s.error="" }
+    action(mut s,move msg) catch { e => {
+        s.error=e.text.clone()
+        return
+    } }
+    if focus { cmds.focus(ui.key("root").child("chat").child("composer").child("prompt-${s.data.session.id}")) }
+}
+
+priv fn shell(s: State, mut sh: ui.app.Shell<u64,Msg>) {
+    sh.window_with(1,"Byoke",ui.app.WindowSpec {
+        kind:.Standard { initial_size:ui.app.Size.new(1160.0,780.0), min:.Some(ui.app.Size.new(870.0,610.0)) },
+        theme:if s.light { .Light } else { .Dark }
+        capacity:512
+    })
+    sh.every("sync",std.time.millis(if s.data.running { 550 } else if s.search!=s.searched { 200 } else { 1900 }),.Tick)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, nativeclient.Socket } {
+        let home=std.sys.Env.var("HOME") ?? return 1
+        let s=State {folder:home.clone(),light:(std.sys.Fs.read_text("$home/.byoke/appearance") ?? "")=="light"}
+        reload(mut s,true) catch { e => s.error=e.text.clone() }
+        let args=std.os.args()
+        if args.len()>=2 && args[0]=="--session" {
+            action(mut s,.Open(args[1].clone())) catch { e => s.error=e.text.clone() }
+        }
+        let r=ui.app.Runner.open<u64,Msg>()
+        defer r.close()
+        while r.next(mut s,shell,draw,{mut state,move msg,mut cmds => update(mut state,move msg,mut cmds)}) {
+            if s.copy!="" {
+                let _=r.with_window(1) {mut window => let _=window.clipboard_write(s.copy) }
+                s.copy=""
+            }
+            if r.open_error_count()>0 { return 2 }
+        }
+        0
+    }
+}

@@ -92,7 +92,8 @@ priv fn submit(mut s: Server,mut db: store.Store,id: str,b: std.json.Value) -> R
         fresh = db.input(id,k)?.is_none()
     }
     if fresh && owner.is_some() && s.bindings.len()>=512 { return problem(429,"queue_full") }
-    let n = store.NewInput { id:key,prompt,delivery,client_id:owner,attachments,continuation:yoke.flag(p,"continuation") }
+    let skip=if b.get_view("coldCompaction") is .Some(value) { !(value.as_bool() ?? return bad()) } else { false }
+    let n = store.NewInput { id:key,prompt,delivery,skill:if skip { .Some("yoke:skip-cold") } else { .None },client_id:owner,attachments,continuation:yoke.flag(p,"continuation") }
     let input = db.admit(id,n,resume && fresh)?
     let seq = input.seq
     if fresh {
@@ -182,7 +183,11 @@ priv fn edit(mut s: Server,mut db: store.Store,id: str,b: std.json.Value) -> Res
                     if check.status!=200 { return check }
                     files = items.encode()
                 }
-                .Update {id:key,prompt:text,attachments:files,skill:yoke.opt_str(p,"skill")}
+                let old=db.input(id,key)? ?? return missing()
+                if old.skill==.Some("yoke:coordination") { return problem(409,"internal_notice") }
+                let skill=yoke.opt_str(p,"skill")
+                if skill==.Some("yoke:coordination") { return bad() }
+                .Update {id:key,prompt:text,attachments:files,skill:if old.skill==.Some("yoke:skip-cold") { old.skill } else { skill }}
             },
             _ => return bad(),
         }

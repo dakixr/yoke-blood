@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Records both implementations on every scenario and compares them: run.sh YOKE YOKE_BLOOD
+# Records both implementations on every scenario and compares them: run.sh YOKE BYOKE
 set -uo pipefail
 cd "$(dirname "$0")"; mkdir -p ../../build; failed=0
 # More at once can push Python Yoke's daemon past its 5-second startup limit.

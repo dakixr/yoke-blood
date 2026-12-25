@@ -1,0 +1,112 @@
+namespace nativeclient
+
+priv fn q(s: str) -> str { std.json.encode(s) }
+priv fn base(id: str) -> str { "/session/${escape(id)}" }
+
+/// Default to the configured model. If absent, use the first ready provider.
+pub fn create(directory: str) -> str needs { Needs } fails { Error } {
+    let path = directory.trim()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let dir = if path=="~" { home } else if path.starts_with("~/") { std.path.join(home,path[2..path.len()].clone()) } else { path }
+    if !dir.starts_with("/") { fail Error {text:"Choose an absolute workspace path."} }
+    let catalog = request("GET","/provider?directory=${escape(dir)}")?
+    let selection = catalog.get("defaultSelection") ?? .Null
+    let providers = catalog.get("data") ?? .Null
+    if !selection.is_object() {
+        for i in 0..providers.len() {
+            let item = providers.at_view(i) ?? continue
+            if (item.get("ready") ?? .Null).as_bool()!=.Some(true) { continue }
+            let provider = field(item,"id")
+            let model = field(item,"currentModel")
+            if provider=="" || model=="" { continue }
+            selection = std.json.Value.parse("{\"provider\":${q(provider)},\"model\":${q(model)}}") ?? fail invalid()
+            break
+        }
+    }
+    let body = "{\"origin\":\"desktop\",\"startup\":true,\"location\":{\"directory\":${q(dir)}},\"selection\":${selection.encode()}}"
+    let id = field(data("/session","POST",body)?,"id")
+    if id=="" { fail invalid() }
+    id
+}
+
+pub fn send(id: str,text: str) needs { Needs } fails { Error } {
+    if text.trim()=="" { fail Error {text:"Enter a prompt."} }
+    let _ = data("${base(id)}/prompt","POST","{\"prompt\":{\"text\":${q(text)}},\"delivery\":\"queue\"}")?
+}
+
+pub fn stop(id: str) needs { Needs } fails { Error } {
+    let _ = data("${base(id)}/interrupt","POST","{}")?
+}
+
+pub fn select(id: str,selection: Model,effort: str = "") needs { Needs } fails { Error } {
+    let provider=selection.provider
+    let model=selection.model
+    let reason = if effort=="" { "null" } else { q(effort) }
+    let body = "{\"provider\":${q(provider)},\"model\":${q(model)},\"reasoningEffort\":$reason}"
+    let _ = data("${base(id)}/selection","POST",body)?
+}
+
+pub fn cold(id: str,enabled: bool) needs { Needs } fails { Error } {
+    let _ = data("${base(id)}/cold","PATCH","{\"enabled\":$enabled}")?
+}
+
+pub fn delegate(id: str,text: str) -> str needs { Needs } fails { Error } {
+    let child = field(data("${base(id)}/task","POST","{\"task\":${q(text)}}")?,"childSessionID")
+    if child=="" { fail invalid() }
+    child
+}
+
+pub fn cancel(id: str,task: str) needs { Needs } fails { Error } {
+    let _ = data("${base(id)}/task/${escape(task)}/cancel","POST","{}")?
+}
+
+pub fn result(id: str,task: str) -> str needs { Needs } fails { Error } {
+    field(data("${base(id)}/task/${escape(task)}")?,"summary")
+}
+
+pub fn permission(id: str,request: str,allow: bool) needs { Needs } fails { Error } {
+    let reply: str = if allow { "allow" } else { "deny" }
+    let _ = data("${base(id)}/permission/${escape(request)}/reply","POST","{\"reply\":${q(reply)}}")?
+}
+
+pub fn rename(id: str,title: str) needs { Needs } fails { Error } {
+    let _ = data(base(id),"PATCH","{\"title\":${q(title)}}")?
+}
+
+pub fn pin(id: str,on: bool) needs { Needs } fails { Error } {
+    let _ = data(base(id),"PATCH","{\"pinned\":$on}")?
+}
+
+pub fn archive(id: str,on: bool) needs { Needs } fails { Error } {
+    let _ = data(base(id),"PATCH","{\"archived\":$on}")?
+}
+
+pub fn compact(id: str) needs { Needs } fails { Error } {
+    let _ = data("${base(id)}/compact","POST","{}")?
+}
+
+pub fn post(id: str,peer: str,text: str) needs { Needs } fails { Error } {
+    let _ = data("${base(id)}/mailbox","POST","{\"session_id\":${q(peer)},\"text\":${q(text)}}")?
+}
+
+pub fn fork_session(id: str) -> str needs { Needs } fails { Error } {
+    let child = field(data("${base(id)}/fork","POST","{}")?,"id")
+    if child=="" { fail invalid() }
+    child
+}
+
+/// Construct a URL for the local web UI. The fragment must never be logged.
+pub fn web_url(id: str) -> str needs { Needs, std.sys.Fs } fails { Error } {
+    let active = data("/daemon")?
+    let home = std.sys.Env.var("HOME") ?? fail invalid()
+    let record = std.json.Value.parse(std.sys.Fs.read_text("$home/.byoke/daemon.json") ?? fail invalid()) ?? fail invalid()
+    let port = number(active,"port")
+    let token = field(record,"token")
+    if port==0 || port>65535 || port!=number(record,"port") || number(active,"pid")!=number(record,"pid") || token.len()!=64 { fail invalid() }
+    for i in 0..token.len() {
+        let c = token.byte(i)
+        if !(c>=48 && c<=57 || c>=97 && c<=102) { fail invalid() }
+    }
+    let route = if id=="" { "/" } else { base(id) }
+    "http://127.0.0.1:$port$route#token=$token"
+}

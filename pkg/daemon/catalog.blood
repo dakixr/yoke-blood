@@ -16,7 +16,7 @@ priv fn default_model(provider: str) -> str {
 }
 /// Endpoint addresses and key names are trusted only in global configuration.
 priv fn gateways(home: str) -> std.json.Value needs { std.sys.Fs } {
-    let c=yoke.load_config(["$home/.yoke-blood/config.json"]) ?? return .Null
+    let c=yoke.load_config(["$home/.byoke/config.json"]) ?? return .Null
     std.json.Value.parse(c.providers) ?? .Null
 }
 
@@ -35,7 +35,7 @@ priv fn available_models(home: str,provider: str) -> Vec<upstream.Model> needs {
 priv fn catalog_models(home: str,dir: str,r: Request) -> Response needs { Net,std.sys.Env,std.sys.Fs } {
     let list: Vec<str> = []
     let selection: str = "null"
-    let files: Vec<str> = ["$home/.yoke-blood/config.json"]
+    let files: Vec<str> = ["$home/.byoke/config.json"]
     if Net.project(dir)!=0 { files.push("$dir/.yoke/config.json") }
     let config=yoke.load_config(files) ?? yoke.Config.default()
     let endpoints: Vec<(str,str)> = [("codex","YOKE_CODEX_API_KEY"),("opencode-go","OPENCODE_API_KEY"),("zai","ZAI_API_KEY")]
@@ -49,7 +49,7 @@ priv fn catalog_models(home: str,dir: str,r: Request) -> Response needs { Net,st
         if r.query.contains("provider") && param(r,"provider")!=name { continue }
         let ready = key=="" || (std.sys.Env.var(key) ?? "").len()>0
         if name=="codex" && !ready {
-            if (try codex.Config.new("$home/.yoke-blood",codex.DEFAULT_MODEL,.None)) is .Ok(c) { ready=codex.ready(c) }
+            if (try codex.Config.new("$home/.byoke",codex.DEFAULT_MODEL,.None)) is .Ok(c) { ready=codex.ready(c) }
         }
         for model in available_models(home,name) {
             if r.path=="provider" {
@@ -67,7 +67,7 @@ priv fn catalog_models(home: str,dir: str,r: Request) -> Response needs { Net,st
                 if name=="codex" && model.id==yoke.ASTRA { caps=caps.bool("audio",true) }
                 list.push(yoke.Obj.new().str("id",model.id).str("name",model.name).str("provider",name)
                     .raw("reasoningEfforts",std.json.encode(model.efforts)).str("defaultReasoningEffort",model.default_effort)
-                    .raw("capabilities",caps.done()).raw("contextWindowTokens","${model.context_window}").done())
+                    .raw("compactionInputTokens","${yoke.budget(model.context_window).input*95/100}").raw("capabilities",caps.done()).raw("contextWindowTokens","${model.context_window}").done())
             }
         }
     }
@@ -79,7 +79,7 @@ priv fn catalog_models(home: str,dir: str,r: Request) -> Response needs { Net,st
 priv fn skills_at(home: str,dir: str) -> Vec<yoke.Skill> needs { std.sys.Fs, Net } {
     let dirs: Vec<str> = []
     if dir!="" && Net.project(dir)!=0 { dirs.push("$dir/.yoke/skills") }
-    dirs.push("$home/.yoke-blood/skills")
+    dirs.push("$home/.byoke/skills")
     let (skills,_) = yoke.find_skills(dirs)
     skills
 }
@@ -126,7 +126,7 @@ priv fn skills(mut s: Server,mut db: store.Store,r: Request,id: str,name: str) -
 priv fn tools(mut s: Server,mut db: store.Store,r: Request,id: str) -> Response needs { Needs } fails { store.Error } {
     let dir = r.query.lookup("directory") ?? s.home.clone()
     if id!="" { dir=db.info(id)?.workspace ?? "" }
-    let files: Vec<str> = ["${s.home}/.yoke-blood/config.json"]
+    let files: Vec<str> = ["${s.home}/.byoke/config.json"]
     if Net.project(dir)!=0 { files.push("$dir/.yoke/config.json") }
     let config = yoke.load_config(files) ?? return bad()
     let policy = s.policies.lookup(id) ?? Map.new()
@@ -148,7 +148,7 @@ priv fn tools(mut s: Server,mut db: store.Store,r: Request,id: str) -> Response 
     let all = config.clone()
     for (_,name,_) in yoke.tool_policies(config) { all.tools.insert(name.clone(),true) }
     for model in ["gpt",""] {
-        for raw in yoke.choose_tools(all,yoke.ToolContext {model:model.clone(),generation:true,media:true}).definitions {
+        for raw in yoke.choose_tools(all,yoke.ToolContext {model:model.clone(),generation:true,media:true,cooperation:true}).definitions {
             let item = std.json.Value.parse(raw) ?? continue
             let f = item.get("function") ?? continue
             definitions.insert(field(f,"name"),f)

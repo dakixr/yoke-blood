@@ -1,0 +1,156 @@
+namespace desktop
+
+priv fn draw(_window: u64,s: State,mut v: ui.View<Msg>) {
+    let p=palette(s.light)
+    let bg=v.style(ui.Style {bg:.Some(p.base)})
+    v.key(.Char {ch:110},ui.Mods {cmd:true},.New)
+    v.key(.Char {ch:114},ui.Mods {cmd:true},.Refresh)
+    v.key(.Escape,ui.Mods {},.Close)
+    v.row("root",ui.Box {h:.Fill,style:bg}) {mut v =>
+        rail(mut v,s,p)
+        v.rect("line",ui.Box {w:.Fixed(1.0),h:.Fill,style:v.style(ui.Style {bg:.Some(p.line)})})
+        v.col("chat",ui.Box {h:.Fill,pad:ui.Insets.xy(26.0,18.0),gap:14.0}) {mut v =>
+            if s.data.session.id=="" { welcome(mut v,s,p) }
+            else {
+                header(mut v,s,p)
+                divider(mut v,p,"line")
+                if s.panel!="" { panel(mut v,s,p) }
+                else { transcript(mut v,s,p) }
+            }
+            if s.error!="" {
+                v.row("error",ui.Box {gap:8.0,align:.Center}) {mut v =>
+                    v.text_box("reason",compact(s.error,220),.Fill,.Hug,label_style(mut v,p.danger,13.0))
+                    button(mut v,p,"refresh","Retry",.Refresh)
+                }
+            }
+            if s.data.permission!="" {
+                v.col("permission",ui.Box {gap:8.0,style:panel_style(mut v,p),pad:ui.Insets.all(12.0)}) {mut v =>
+                    v.scroll("request",ui.Box {h:.Fixed(95.0)}) {mut v =>
+                        v.text("question",s.data.question,label_style(mut v,p.text,13.0))
+                    }
+                    v.row("choices",ui.Box {gap:8.0}) {mut v =>
+                        button(mut v,p,"allow","Allow once",.Permission(s.data.permission.clone(),true),"primary")
+                        button(mut v,p,"deny","Deny",.Permission(s.data.permission.clone(),false))
+                    }
+                }
+            }
+            composer(mut v,s,p)
+        }
+    }
+}
+
+priv fn rail(mut v: ui.View<Msg>,s: State,p: Palette) {
+    let bg=v.style(ui.Style {bg:.Some(p.rail)})
+    v.col("rail",ui.Box {w:.Fixed(246.0),h:.Fill,style:bg,pad:ui.Insets.xy(13.0,16.0),gap:14.0}) {mut v =>
+        v.row("brand",ui.Box {gap:7.0,align:.Center,pad:ui.Insets.xy(5.0,2.0)}) {mut v =>
+            symbol(mut v,"point.3.connected.trianglepath.dotted",26.0,p.accent)
+            v.text("word","Byoke",label_style(mut v,p.text,19.0,ui.FACE_BOLD))
+            v.space()
+            button(mut v,p,"new","+  New",.New,"active")
+        }
+        v.field("search","Search sessions",s.search,field_style(mut v,p),{move text => .Search(move text)})
+        v.row("section",ui.Box {align:.Center,pad:ui.Insets.xy(7.0,0.0)}) {mut v =>
+            v.text("name","Sessions",label_style(mut v,p.muted,12.0,ui.FACE_SEMIBOLD))
+            v.space()
+            v.text("number","${s.sessions.len()}",label_style(mut v,p.muted,12.0))
+        }
+        v.scroll("sessions",ui.Box {h:.Fill,gap:3.0}) {mut v =>
+            if s.sessions.len()==0 {
+                v.text("empty",if s.search=="" { "Your conversations will appear here." } else { "No matching sessions." },label_style(mut v,p.muted,13.0))
+            }
+            for item in s.sessions {
+                let active=s.data.session.id==item.id
+                let style=v.style(ui.Style {bg:.Some(if active { p.tint } else { ui.Color.clear() }),
+                    hover_bg:.Some(p.elevated),radius:9.0,clip_children:true})
+                v.col(item.id,ui.Box {gap:4.0,style,pad:ui.Insets.xy(11.0,9.0)}) {mut v =>
+                    let title=if item.title=="" { "Untitled session" } else { item.title.clone() }
+                    let project=compact(workspace(item.directory),29)
+                    let ink=if active { p.accent } else { p.text }
+                    v.text_box("title",compact(title,27),.Fill,.Fixed(18.0),label_style(mut v,ink,13.0,ui.FACE_MEDIUM))
+                    v.text_box("path",if item.pinned { "★   $project" } else { project.clone() },.Fill,.Fixed(15.0),label_style(mut v,p.muted,11.5))
+                }
+                v.on_click(.Open(item.id.clone()))
+            }
+        }
+        divider(mut v,p,"sep")
+        v.row("controls",ui.Box {align:.Center,gap:6.0}) {mut v =>
+            button(mut v,p,"theme",if s.light { "Dark mode" } else { "Light mode" },.Theme,"subtle")
+            v.space()
+            button(mut v,p,"reload","Refresh",.Refresh,"subtle")
+        }
+    }
+}
+
+priv fn welcome(mut v: ui.View<Msg>,s: State,p: Palette) {
+    v.col("welcome",ui.Box {h:.Fill,align:.Center,justify:.Center,gap:20.0}) {mut v =>
+        v.col("intro",ui.Box {max_w:528.0,gap:12.0}) {mut v =>
+            symbol(mut v,"square.and.pencil",42.0,p.accent)
+            v.text("title","New session",label_style(mut v,p.text,30.0,ui.FACE_SEMIBOLD))
+            v.text("help","Choose a workspace for the agent to read, edit and run commands in.",label_style(mut v,p.muted,14.0))
+        }
+        v.col("location",ui.Box {max_w:528.0,gap:10.0}) {mut v =>
+            v.row("path",ui.Box {align:.Center,gap:8.0}) {mut v =>
+                v.field("folder","Workspace directory",s.folder,field_style(mut v,p),{move text => .Folder(move text)})
+                v.on_key(.Enter,ui.Mods {},.Create)
+                button(mut v,p,"choose","Browse…",.Browse)
+            }
+            v.row("open",ui.Box {align:.Center,gap:8.0}) {mut v =>
+                button(mut v,p,"begin","Start session",.Create,"primary")
+                v.text("help","Or send a prompt below",label_style(mut v,p.muted,12.5))
+            }
+        }
+    }
+}
+
+priv fn header(mut v: ui.View<Msg>,s: State,p: Palette) {
+    let info=s.data.session
+    let width=v.width()
+    v.row("header",ui.Box {align:.Center,gap:8.0}) {mut v =>
+        v.col("identity",ui.Box {gap:3.0,style:v.style(ui.Style {clip_children:true})}) {mut v =>
+            let title=if info.title=="" { "New session" } else { compact(info.title,if width<1050.0 { 26 } else { 45 }) }
+            v.text_box("title",title,.Fill,.Fixed(23.0),label_style(mut v,p.text,17.0,ui.FACE_SEMIBOLD))
+            v.text_box("workspace",compact(info.directory,55),.Fill,.Fixed(16.0),label_style(mut v,p.muted,12.0))
+            v.on_click(.Reveal)
+        }
+        let count: u64=0
+        for task in s.data.tasks {
+            if task.status=="running" || task.status=="waiting_for_children" { count+=1 }
+        }
+        button(mut v,p,"tasks",if count>0 { "Delegates · $count" } else { "Delegates" },.TogglePanel("tasks"),if s.panel=="tasks" { "active" } else { "" })
+        button(mut v,p,"options","Session",.TogglePanel("options"),if s.panel=="options" { "active" } else { "" })
+    }
+}
+
+priv fn composer(mut v: ui.View<Msg>,s: State,p: Palette) {
+    let info=s.data.session
+    let fresh=info.id==""
+    let peer=s.panel=="inbox"
+    if s.data.running {
+        v.row("status",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            symbol(mut v,"waveform",19.0,p.accent)
+            v.text_box("activity",if s.data.activity!="" { compact(s.data.activity,100) } else { "Working…" },.Fill,.Hug,label_style(mut v,p.accent,13.0))
+            button(mut v,p,"stop","Stop",.Stop,"danger")
+        }
+    }
+    v.col("composer",ui.Box {gap:6.0,pad:ui.Insets.all(10.0),style:panel_style(mut v,p)}) {mut v =>
+        v.field(if peer { "peer-message" } else { "prompt-${info.id}" },if peer { "Write a peer message…" } else { "Ask Byoke to do something…" },if peer { s.note.clone() } else { s.draft.clone() },field_style(mut v,p,true),{move value => .Draft(move value)})
+        v.on_key(.Enter,ui.Mods {},if peer { .Post } else { .Send })
+        v.on_key(.Enter,ui.Mods {cmd:true},if peer { .Post } else { .Send })
+        v.row("controls",ui.Box {gap:6.0,align:.Center}) {mut v =>
+            if peer {
+                v.field("peer","Recipient session ID",s.peer,field_style(mut v,p),{move text => .Peer(move text)})
+            } else if !fresh {
+                let model=if info.model=="" { "Choose model" } else if info.effort=="" { compact(info.model,27) } else { "${compact(info.model,23)} · ${info.effort}" }
+                button(mut v,p,"model","$model  ⌄",.TogglePanel("models"),"active")
+                if info.limit>0 && v.width()>990.0 {
+                    v.text("usage","${info.used} / ${info.limit}",label_style(mut v,p.muted,11.0))
+                }
+            } else {
+                v.text("workspace",compact(workspace(s.folder),28),label_style(mut v,p.muted,12.0))
+            }
+            if !peer { v.space() }
+            if !fresh && !peer { button(mut v,p,"delegate","Delegate",.Delegate,"subtle") }
+            button(mut v,p,"send",if peer { "Send message" } else if s.data.running { "Queue  ↑" } else { "Send  ↑" },if peer { .Post } else { .Send },"primary")
+        }
+    }
+}

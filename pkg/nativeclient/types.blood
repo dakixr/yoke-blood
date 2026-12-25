@@ -1,0 +1,32 @@
+namespace nativeclient
+
+pub struct Error { text: str }
+pub struct Session {
+    id: str = ""
+    title: str = ""
+    directory: str = ""
+    provider: str = ""
+    model: str = ""
+    effort: str = ""
+    cold: bool = true
+    parent: str = ""
+    used: u64 = 0
+    limit: u64 = 0
+    pinned: bool = false
+    updated: str = ""
+    leaf: str = ""
+}
+pub struct Model { provider: str, model: str, efforts: Vec<str> = [] }
+pub struct Message { role: str, text: str, detail: str = "", artifact: bool = false, child: str = "", pending: bool = false }
+pub struct Task { id: str, title: str, status: str, child: str }
+pub struct Snapshot {
+    session: Session = Session {}
+    messages: Vec<Message> = []
+    running: bool = false
+    activity: str = ""
+    tasks: Vec<Task> = []
+    permission: str = ""
+    question: str = ""
+    more: bool = false
+    cursor: str = ""
+}

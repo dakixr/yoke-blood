@@ -8,6 +8,10 @@ Package {
         macos: Link { c_sources: ["transport.c", "files.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
     }
     deps: [
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "bfd", caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "bgrep", caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio], allow_ffi: true }
+
         Dep { name: "store", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "upstream", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "zai", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }

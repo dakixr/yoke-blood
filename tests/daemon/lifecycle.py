@@ -14,7 +14,7 @@ def run(binary):
     exe = Path(binary).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)
-        env = dict(HOME=tmp, PATH="/usr/bin:/bin", YOKE_BLOOD_DAEMON_PORT="0")
+        env = dict(HOME=tmp, PATH="/usr/bin:/bin", BYOKE_DAEMON_PORT="0")
 
         def command(*args, check=True):
             return subprocess.run(
@@ -26,7 +26,7 @@ def run(binary):
                 timeout=10,
             )
 
-        record = home / ".yoke-blood/daemon.json"
+        record = home / ".byoke/daemon.json"
         try:
             assert b"server.connected" in command("probe-stream").stderr
             r = json.loads(record.read_text())

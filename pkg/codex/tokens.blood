@@ -1,7 +1,7 @@
 /// OAuth tokens.
 namespace codex
 
-pub const SIGN_IN: str = "Codex is not signed in. Run `yoke-blood login codex`."
+pub const SIGN_IN: str = "Codex is not signed in. Run `byoke login codex`."
 priv const CLIENT_ID: str = "app_EMoamEEZ73f0CkXaXp7hrann"
 
 pub struct Credentials { pub access: str, pub refresh: str, pub expires_ms: u64, pub account_id: str }

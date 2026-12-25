@@ -159,5 +159,5 @@ priv fn check_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Erro
 }
 
 priv fn not_ours() -> Error {
-    Error.WrongSchema { message: "This is not a yoke-blood session database. Import a Python Yoke database instead of opening it." }
+    Error.WrongSchema { message: "This is not a byoke session database. Import a Python Yoke database instead of opening it." }
 }

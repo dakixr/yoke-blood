@@ -15,6 +15,8 @@ pub struct Workspace {
     root: str
     home: str
     shell: str
+    /// Absolute path of this Byoke executable, used to isolate the embedded search engines.
+    search_binary: str = ""
     /// The environment of the processes tools start, as `KEY=VALUE`. `.None` is this program's.
     env: Option<Vec<str>> = .None
     /// Those processes get it as `YOKE_ROOT_SESSION_ID`.

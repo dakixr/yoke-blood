@@ -105,7 +105,7 @@ priv fn on_servers(mut u: Ui, list: Vec<McpServer>) {
     u.ask = .None
     u.servers = list.clone()
     if list.len() == 0 {
-        u.note("No MCP servers configured. Add one to .yoke/mcp.json or ~/.yoke-blood/mcp.json.")
+        u.note("No MCP servers configured. Add one to .yoke/mcp.json or ~/.byoke/mcp.json.")
         return
     }
     if why is .McpTools { server } {

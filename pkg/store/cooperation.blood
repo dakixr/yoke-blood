@@ -1,0 +1,187 @@
+namespace store
+
+/// Additive tables, installed once by the daemon on both new and existing stores.
+pub fn Store.open_cooperation(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    exec(mut s.db, """
+        CREATE TABLE IF NOT EXISTS model_clock (
+            session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+            completed TEXT, enabled INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS background_modes (
+            session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+            mode TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS coordination_receipts (
+            session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            request TEXT NOT NULL, intent TEXT NOT NULL, status INTEGER, body TEXT,
+            PRIMARY KEY(session,request)
+        );
+        CREATE TABLE IF NOT EXISTS delegated (
+            child TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+            owner TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            task TEXT UNIQUE NOT NULL, callback INTEGER NOT NULL, state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '',
+            created TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS delegated_owner ON delegated(owner,created);
+        CREATE TABLE IF NOT EXISTS mailbox (
+            id INTEGER PRIMARY KEY, sender TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            recipient TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            body TEXT NOT NULL, created TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, notified INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS mailbox_recipient ON mailbox(recipient,id);
+        """)?
+}
+
+/// Keep only the mode on disk. A detached client's environment must stay private.
+pub fn Store.remember_mode(mut s: Store,id: str,mode: str) needs { std.sys.Fs } fails { Error } {
+    let _=run(mut s.db,"INSERT INTO background_modes(session,mode) VALUES (?,?) ON CONFLICT(session) DO UPDATE SET mode=excluded.mode WHERE mode<>excluded.mode",[text(id),text(mode)])?
+}
+
+pub fn Store.background_mode(mut s: Store,id: str) -> str needs { std.sys.Fs } fails { Error } {
+    let r=first(mut s.db,"SELECT mode FROM background_modes WHERE session=?",[text(id)])? ?? return "full-access"
+    row_text(r,0)?
+}
+
+pub fn Store.model_finished(mut s: Store,id: str) needs { std.sys.Fs,std.sys.Clock } fails { Error } {
+    let _=run(mut s.db,"INSERT INTO model_clock(session,completed) VALUES (?,?) ON CONFLICT(session) DO UPDATE SET completed=excluded.completed",[text(id),text(now())])?
+}
+
+pub fn Store.set_cold(mut s: Store,id: str,on: bool) needs { std.sys.Fs } fails { Error } {
+    let _=run(mut s.db,"INSERT INTO model_clock(session,enabled) VALUES (?,?) ON CONFLICT(session) DO UPDATE SET enabled=excluded.enabled",[text(id),flag(on)])?
+}
+
+pub struct Cold { enabled: bool = true, after: str = "", due: bool = false }
+
+pub fn Store.cold(mut s: Store,id: str) -> Cold needs { std.sys.Fs,std.sys.Clock } fails { Error } {
+    let r=first(mut s.db,"SELECT completed,enabled FROM model_clock WHERE session=?",[text(id)])? ?? return Cold {}
+    let c=Cold {enabled:row_int(r,1)?==1}
+    let at=parse_time(row_opt_text(r,0)? ?? "") ?? return c
+    let after=std.time.Timestamp {ns:at.ns+1_800_000_000_000}
+    c.after=format_time(after)
+    c.due=c.enabled && std.sys.Clock.wall().ns>=after.ns
+    c
+}
+
+/// Only the count and immediate parent are needed by session headers.
+pub fn Store.task_header(mut s: Store,id: str) -> (u64,str,str) needs { std.sys.Fs } fails { Error } {
+    let r=first(mut s.db,"""
+        SELECT (SELECT count(*) FROM delegated WHERE owner=? AND state IN ('running','waiting_for_children')),
+               d.owner,p.title
+        FROM sessions s LEFT JOIN delegated d ON d.child=s.id
+        LEFT JOIN sessions p ON p.id=d.owner WHERE s.id=?
+        """,[text(id),text(id)])? ?? return (0,"","")
+    (row_int(r,0)?,row_opt_text(r,1)? ?? "",row_opt_text(r,2)? ?? "")
+}
+
+pub struct TaskRecord {
+    child: str
+    owner: str
+    id: str
+    state: str
+    summary: str
+    created: str
+    delivered: bool
+}
+
+pub fn Store.delegate(mut s: Store,owner: str,child: str,id: str,callback: bool) needs { std.sys.Fs,std.sys.Clock } fails { Error } {
+    let _=run(mut s.db,"INSERT INTO delegated(child,owner,task,callback,state,created) VALUES (?,?,?,?,'running',?)",[text(child),text(owner),text(id),flag(callback),text(now())])?
+}
+
+/// A user-started task may wait for the next turn. A yielding worker needs its callback.
+pub fn Store.awaiting_result(mut s: Store,id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    first(mut s.db,"SELECT 1 FROM delegated WHERE (owner=? AND callback=1 AND delivered=0 AND state IN ('completed','failed','cancelled')) OR (child=? AND state='waiting_for_children') LIMIT 1",[text(id),text(id)])?.is_some()
+}
+
+/// Reserve before starting work. An interrupted write needs review, never blind replay.
+pub fn Store.reserve_request(mut s: Store,id: str,key: str,intent: str) -> Option<(u64,str)> needs { std.sys.Fs } fails { Error } {
+    let digest=sha256_hex(std.bytes.of_str(intent).view_of())
+    if first(mut s.db,"SELECT intent,status,body FROM coordination_receipts WHERE session=? AND request=?",[text(id),text(key)])? is .Some(r) {
+        if row_text(r,0)?!=digest { return .Some((409,"request_conflict")) }
+        let body=row_opt_text(r,2)? ?? return .Some((409,"request_needs_review"))
+        return .Some((row_int(r,1)?,body))
+    }
+    let _=run(mut s.db,"INSERT INTO coordination_receipts(session,request,intent) VALUES (?,?,?)",[text(id),text(key),text(digest)])?
+    .None
+}
+
+pub fn Store.save_receipt(mut s: Store,id: str,key: str,status: u64,body: str) needs { std.sys.Fs } fails { Error } {
+    let _=run(mut s.db,"UPDATE coordination_receipts SET status=?,body=? WHERE session=? AND request=?",[int(status),text(body),text(id),text(key)])?
+}
+
+/// Read exact results only for a named task. Lists never pull large results into memory.
+pub fn Store.tasks(mut s: Store,owner: str,task: str = "",active: bool = false,pending: bool = false) -> Vec<TaskRecord> needs { std.sys.Fs } fails { Error } {
+    let projection: str=if task=="" { "''" } else { "result" }
+    let sql: str="SELECT child,owner,task,state,$projection,created,delivered FROM delegated WHERE (owner=? OR child=?)"
+    let args: Vec<bsqlite.OwnedVal> = [text(owner),text(owner)]
+    if task!="" { sql.push(" AND task=?")
+        args.push(text(task)) }
+    if active { sql.push(" AND state IN ('running','waiting_for_children')") }
+    if pending { sql.push(" AND ((delivered=0 AND state IN ('completed','failed','cancelled')) OR (child=? AND state='cancelled'))")
+        args.push(text(owner)) }
+    sql.push(" ORDER BY created DESC")
+    let out: Vec<TaskRecord> = []
+    for r in rows(mut s.db,sql,args)? {
+        out.push(TaskRecord {child:row_text(r,0)?,owner:row_text(r,1)?,id:row_text(r,2)?,state:row_text(r,3)?,
+            summary:row_text(r,4)?,created:row_text(r,5)?,delivered:row_int(r,6)?==1})
+    }
+    out
+}
+
+pub fn Store.task_state(mut s: Store,id: str,state: str,summary: str) needs { std.sys.Fs } fails { Error } {
+    let _=run(mut s.db,"UPDATE delegated SET state=?,result=? WHERE task=? AND state IN ('running','waiting_for_children')",[text(state),text(summary),text(id)])?
+}
+
+pub fn Store.ack_task(mut s: Store,id: str) needs { std.sys.Fs } fails { Error } {
+    let _=run(mut s.db,"UPDATE delegated SET delivered=1 WHERE task=? AND state NOT IN ('running','waiting_for_children')",[text(id)])?
+}
+
+pub fn Store.send_mail(mut s: Store,sender: str,recipient: str,body: str) -> u64 needs { std.sys.Fs,std.sys.Clock } fails { Error } {
+    let _=run(mut s.db,"INSERT INTO mailbox(sender,recipient,body,created) VALUES (?,?,?,?)",[text(sender),text(recipient),text(body),text(now())])?
+    number(mut s.db,"SELECT max(id) FROM mailbox WHERE recipient=?",[text(recipient)])?
+}
+
+pub fn Store.mail(mut s: Store,id: str,peer: str,before: u64,consume: bool) -> str needs { std.sys.Fs } fails { Error } {
+    let sql: str="SELECT id,sender,recipient,body,created,consumed FROM mailbox WHERE "
+    let args: Vec<bsqlite.OwnedVal> = [text(id)]
+    if peer=="" { sql.push("recipient=?") } else {
+        sql.push("((recipient=? AND sender=?) OR (sender=? AND recipient=?))")
+        args.push(text(peer))
+        args.push(text(id))
+        args.push(text(peer))
+    }
+    if before>0 { sql.push(" AND id<?")
+        args.push(int(std.num.min(before,9_223_372_036_854_775_807))) }
+    sql.push(" ORDER BY id DESC LIMIT 21")
+    let list: Vec<str> = []
+    let cursor: u64=0
+    let more=false
+    for r in rows(mut s.db,sql,args)? {
+        if list.len()==20 { more=true
+            break }
+        cursor=row_int(r,0)?
+        let recipient=row_text(r,2)?
+        list.push(yoke.Obj.new().raw("id","$cursor").str("from",row_text(r,1)?).str("to",recipient)
+            .str("text",row_text(r,3)?).str("createdAt",row_text(r,4)?).bool("read",row_int(r,5)?==1).done())
+        if consume && recipient==id {
+            let _=run(mut s.db,"UPDATE mailbox SET consumed=1 WHERE id=?",[int(cursor)])?
+        }
+    }
+    yoke.Obj.new().raw("messages",yoke.json_list(list)).raw("nextBefore",if more { "$cursor" } else { "null" }).done()
+}
+
+pub fn Store.pending_mail(mut s: Store,id: str) -> Vec<u64> needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<u64> = []
+    for r in rows(mut s.db,"SELECT id FROM mailbox WHERE recipient=? AND consumed=0 AND notified=0 ORDER BY id LIMIT 32",[text(id)])? {
+        ids.push(row_int(r,0)?)
+    }
+    ids
+}
+
+pub fn Store.notified(mut s: Store,id: str,through: u64) needs { std.sys.Fs } fails { Error } {
+    let _=run(mut s.db,"UPDATE mailbox SET notified=1 WHERE recipient=? AND id<=? AND notified=0",[text(id),int(through)])?
+}
+
+/// A stopped daemon cannot keep executing the old task. Keep the child for inspection.
+pub fn Store.recover_tasks(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    let _=run(mut s.db,"UPDATE delegated SET state='failed',result='Daemon restarted. Inspect the child session before retrying.',delivered=1 WHERE state IN ('running','waiting_for_children')")?
+}

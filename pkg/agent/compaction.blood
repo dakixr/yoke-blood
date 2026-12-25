@@ -58,6 +58,21 @@ pub fn compact(mut s: Session, reason: str = "manual") needs { Model } fails { P
     s.last_usage = Usage {}
 }
 
+/// Run before adding the new prompt. Preserve the previous epoch on any unusable reply.
+pub fn cold_compact(mut s: Session) -> bool needs { Model } {
+    if s.messages.len()==0 { return false }
+    let previous=s.last_usage
+    let count=s.checkpoints.len()
+    if (try compact(mut s,"cold")).is_err() { return false }
+    let summary=s.checkpoints[count].summary
+    if summary.role!=.Assistant || summary.calls.len()>0 || summary.phase==.Some("commentary") || estimate(s.context(),s.provider.model)>=budget(s.provider.context_window).input {
+        s.checkpoints.truncate(count)
+        s.last_usage=previous
+        return false
+    }
+    true
+}
+
 /// Call under the current provider layer before binding the replacement.
 pub fn prepare_switch(mut s: Session, target: Provider) needs { Model } fails { ProviderError } {
     let limit = budget(target.context_window).input

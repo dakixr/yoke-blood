@@ -14,7 +14,7 @@ priv fn manage(args: Vec<str>, endpoints: Vec<Endpoint>, config: yoke.Config, sk
     if group == "providers" && (action == "list" || action == "doctor") {
         let out: str = ""
         for e in endpoints {
-            let status = if ready(e, data) { "ready" } else if e.name == "codex" { "run yoke-blood login codex" } else { "set ${e.key}" }
+            let status = if ready(e, data) { "ready" } else if e.name == "codex" { "run byoke login codex" } else { "set ${e.key}" }
             out.push("${e.name}  $status")
             if action == "doctor" { out.push("  ${e.models.len()} models, default ${e.default_model}") }
             out.push("\n")

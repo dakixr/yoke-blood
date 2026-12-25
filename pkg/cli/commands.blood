@@ -2,7 +2,7 @@
 namespace cli
 
 @derive(Copy, Eq, Show) pub enum Slash {
-    Compact, Shortcuts, New, Pin, Info, Fork, Title, RegenerateTitle, Tree, Model, Tools, Mcp, Queue, Ps, Agents, Image, Skill, Help,
+    Coordinate, Compact, Shortcuts, New, Pin, Info, Fork, Title, RegenerateTitle, Tree, Model, Tools, Mcp, Queue, Ps, Agents, Image, Skill, Help,
 }
 
 pub struct SlashCommand {
@@ -24,6 +24,15 @@ pub struct SlashCommand {
 
 pub fn slash_commands() -> Vec<SlashCommand> {
     [
+        SlashCommand { id: .Coordinate, name: "/cold", about: "Automatic compaction after 30 minutes idle.", usage: "[on|off]", takes_args: true },
+        SlashCommand { id: .Coordinate, name: "/tasks", about: "List delegates and the parent task." },
+        SlashCommand { id: .Coordinate, name: "/task", about: "Read a delegate result.", usage: "<task-id>", takes_args: true, needs_arg: true },
+        SlashCommand { id: .Coordinate, name: "/delegate", about: "Start a delegate.", usage: "<task>", takes_args: true, needs_arg: true },
+        SlashCommand { id: .Coordinate, name: "/cancel", about: "Cancel an owned delegate.", usage: "<task-id>", takes_args: true, needs_arg: true },
+        SlashCommand { id: .Coordinate, name: "/parent", about: "Open the parent session." },
+        SlashCommand { id: .Coordinate, name: "/open", about: "Open a session.", usage: "<session-id>", takes_args: true, needs_arg: true },
+        SlashCommand { id: .Coordinate, name: "/send", about: "Send a peer message.", usage: "<session-id> <message>", takes_args: true, needs_arg: true },
+        SlashCommand { id: .Coordinate, name: "/inbox", about: "Read peer messages." },
         SlashCommand { id: .Compact, name: "/compact", about: "Summarize older conversation context into memory." },
         SlashCommand { id: .Shortcuts, name: "/shortcuts", about: "Show interactive keyboard shortcuts.", alias: "?" },
         SlashCommand { id: .New, name: "/new", about: "Start a fresh session in the current workspace.", changes_session: true },

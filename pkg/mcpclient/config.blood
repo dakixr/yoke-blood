@@ -113,11 +113,11 @@ priv fn parse_server(w: yoke.Workspace, path: str, name: str, v: std.json.Value)
 }
 
 /// A workspace definition replaces the entire global entry. When HOME is the
-/// workspace, never let the legacy path shadow an edit in .yoke-blood.
+/// workspace, never let the legacy path shadow an edit in .byoke.
 pub fn load(w: yoke.Workspace, policy: Vec<Policy> = []) -> Config needs { std.sys.Fs } fails { Error } {
     let merged: Map<str, Server> = Map.new()
     let config = Config {}
-    for path in ["${w.home}/.yoke/mcp.json", "${w.home}/.yoke-blood/mcp.json", "${w.root}/.yoke/mcp.json"] {
+    for path in ["${w.home}/.yoke/mcp.json", "${w.home}/.byoke/mcp.json", "${w.root}/.yoke/mcp.json"] {
         if config.paths.contains(path) || !(std.sys.Fs.exists(path) ?? false) { continue }
         config.paths.push(path.clone())
         let group = entries(read_config(path)?, path)?
@@ -172,7 +172,7 @@ priv fn patched(v: std.json.Value, p: Policy) -> std.json.Value fails { Error } 
 /// unknown fields and leaving the Python global file alone.
 priv fn persist_edit(w: yoke.Workspace, scope: Scope, p: Policy) needs { std.sys.Fs, Sys } fails { Error } {
     let config = load(w)?
-    let dir = if scope == .Repo { "${w.root}/.yoke" } else { "${w.home}/.yoke-blood" }
+    let dir = if scope == .Repo { "${w.root}/.yoke" } else { "${w.home}/.byoke" }
     let path = "$dir/mcp.json"
     let doc: std.json.Value = if config.paths.contains(path) { read_config(path)? } else { .Null }
     let group = entries(doc, path)?

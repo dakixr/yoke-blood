@@ -126,30 +126,45 @@ priv fn strings(v: Vec<str>) -> str { json_list(v.map({ s => json_str(s) })) }
 priv fn builtins() -> Vec<Skill> {
     [
         Skill {
+            name: "inline-html", file: "builtin:inline-html",
+            description: "Preview and publish an interactive visualization in web chat.",
+            body: """
+                Build a self-contained, responsive HTML document with inline styles, JavaScript and SVG.
+                Use var(--foreground), var(--background), var(--card), var(--accent), var(--border)
+                and var(--chart-1) through var(--chart-6). Keep the outer background transparent.
+                Use semantic controls, visible keyboard focus and labels. Size to content. Avoid 100vh.
+                Network, forms, parent access and external scripts are blocked. Use data URLs or quoted
+                absolute workspace paths in img src. The saved document including images must fit 512000 characters.
+                Check html_preview at widths 760 and 390. Inspect the screenshot and console, then publish
+                with html_render using the measured contentHeight and a useful title. Chat frames cap at
+                2000 px with scrolling. CLI users need a short text explanation of the result.
+                """,
+        },
+        Skill {
             name: "create-skill", file: "builtin:create-skill",
-            description: "Scaffold a Yoke skill with `yoke-blood skills init` and write predictable instructions.",
+            description: "Scaffold a Byoke skill with `byoke skills init` and write predictable instructions.",
             body: """
                 # Create Skill
 
                 1. Choose a lowercase kebab-case name and confirm the intended scope if unclear.
-                2. Run `yoke-blood skills init NAME` in the workspace or use `--root DIR` to choose another workspace.
-                   Append `--global` for a personal skill under ~/.yoke-blood/skills.
+                2. Run `byoke skills init NAME` in the workspace or use `--root DIR` to choose another workspace.
+                   Append `--global` for a personal skill under ~/.byoke/skills.
                 3. Edit the reported SKILL.md. Preserve the name and replace both placeholders.
                    Write a one-line description with clear triggers, then numbered steps and concrete completion checks.
                    Keep branch-specific reference material in linked sibling files. Remove instructions that
                    do not change what an agent would do.
-                4. Check discovery with `yoke-blood skills show NAME` and report the path and scope.
+                4. Check discovery with `byoke skills show NAME` and report the path and scope.
                 """,
         },
         Skill {
             name: "yoke-sessions", file: "builtin:yoke-sessions",
-            description: "Launch a separate Yoke CLI process or inspect its command output and progress.",
+            description: "Launch a separate Byoke CLI process or inspect its command output and progress.",
             body: """
-                # Yoke sessions
+                # Byoke sessions
 
-                Use command_exec with argv to start a separate headless turn. Pass yoke-blood, --root,
+                Use command_exec with argv to start a separate headless turn. Pass byoke, --root,
                 the workspace directory, --headless and the prompt as separate arguments. Select a model
-                with --model provider:model:effort when requested. Check readiness with yoke-blood providers doctor.
+                with --model provider:model:effort when requested. Check readiness with byoke providers doctor.
                 Assign concurrent writers separate worktrees or disjoint files.
                 A command_exec session_id identifies a child process. Read it with process_read,
                 passing each returned opaque cursor unchanged beside its session_id in sessions.

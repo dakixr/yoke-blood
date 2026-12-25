@@ -1,0 +1,273 @@
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #fafafa;
+  --panel: #fff;
+  --panel-2: #f3f4f6;
+  --raised: #fff;
+  --input-bg: #fff;
+  --border: #dfe3e8;
+  --border-strong: #c6cbd2;
+  --text: #191c22;
+  --muted: #545e6d;
+  --faint: #606b7a;
+  --sidebar-bg: #f0f2f5;
+  --sidebar-text: #202630;
+  --sidebar-muted: #606b7a;
+  --sidebar-control: #fff;
+  --sidebar-hover: #e3e7ed;
+  --sidebar-active: #dce6f9;
+  --sidebar-selected: #e2ebfb;
+  --sidebar-border: #d1d8e4;
+  --shadow: 0 10px 28px #14274d1f;
+  --accent: #255cca;
+  --accent-bg: #e1ebff;
+  --working: #245bba;
+  --attention: #955707;
+  --danger: #b02433;
+  --done: #147444;
+  --done-bg: #e1f3e7;
+  --attention-bg: #fff1cf;
+  --danger-bg: #ffe8eb;
+}
+.cold-choice,
+.artifact header,
+.collab header,
+.collab nav {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.cold-choice {
+  font-size: 13px;
+  padding: 5px 0 10px;
+  color: var(--text);
+  cursor: pointer;
+}
+.cold-choice input {
+  accent-color: var(--accent);
+}
+.cold-choice span,
+.collab small,
+.child-link small {
+  font-size: 12px;
+  color: var(--muted);
+}
+.collab,
+.artifact,
+.child-link {
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  overflow-wrap: anywhere;
+}
+.collab {
+  width: min(540px, 94vw);
+  max-height: 85dvh;
+  margin: auto;
+  padding: 20px;
+  box-shadow: 0 12px 64px #0004;
+}
+.collab::backdrop {
+  background: #080b1077;
+  backdrop-filter: blur(4px);
+}
+.collab header,
+.artifact header {
+  justify-content: space-between;
+}
+.collab nav {
+  padding: 12px 0;
+}
+.collab button,
+.artifact button {
+  background: var(--raised);
+  border: 1px solid var(--border-strong);
+  color: inherit;
+  border-radius: 8px;
+  cursor: pointer;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+.collab button:hover,
+.collab button[aria-pressed="true"],
+.artifact button:hover,
+.child-link:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.collab section {
+  border-bottom: 1px solid var(--border);
+  padding: 12px 0;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.collab section button:first-child {
+  text-align: left;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.collab pre {
+  width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.collab form {
+  display: grid;
+  gap: 10px;
+  margin-top: 18px;
+}
+.collab :is(textarea, input) {
+  font: inherit;
+  padding: 12px;
+  background: var(--input-bg);
+  color: inherit;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  min-width: 0;
+}
+.collab .send-work {
+  background: var(--accent);
+  color: white;
+  justify-self: end;
+  padding: 9px 15px;
+}
+.collab button:disabled {
+  opacity: 0.5;
+}
+.artifact,
+.child-link {
+  display: block;
+  width: 100%;
+  margin: 8px 0;
+  min-width: 0;
+}
+.child-link {
+  padding: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+.child-link strong {
+  display: block;
+  margin-top: 4px;
+}
+.artifact {
+  overflow: hidden;
+  grid-column: 1/-1;
+}
+.artifact header {
+  padding: 8px 12px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--border);
+}
+.artifact iframe {
+  display: block;
+  width: 100%;
+  border: 0;
+}
+.artifact:fullscreen {
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  border: none;
+  border-radius: 0;
+}
+.artifact:fullscreen iframe {
+  flex: 1;
+}
+@media (max-width: 600px) {
+  .cold-choice span {
+    display: none;
+  }
+  .session-header__actions {
+    gap: 4px;
+  }
+  .collab {
+    padding: 14px;
+  }
+}
+.tool-call-list {
+  gap: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.turn--assistant.is-tool-run-continuation {
+  margin-bottom: 0;
+}
+button.tool-line {
+  min-height: 21px;
+  height: 21px;
+  align-items: center;
+  padding: 0 2px;
+  gap: 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+}
+button.tool-line--live {
+  margin-bottom: 0;
+}
+button.tool-line::after {
+  content: "›";
+  margin-left: auto;
+  font-size: 15px;
+}
+button.tool-line code {
+  max-width: none;
+  flex: 0 1 auto;
+  font-size: 11px;
+}
+button.tool-line .tool-line__state {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+button.tool-line:hover,
+button.tool-line:hover :is(code, span) {
+  background: transparent;
+  color: var(--text);
+}
+.parent-link {
+  max-width: 42%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  padding: 0;
+}
+.parent-link:hover {
+  color: var(--accent);
+}
+.task-count {
+  margin-left: 5px;
+  border-radius: 20px;
+  padding: 1px 5px;
+  background: var(--accent-bg);
+  color: var(--working);
+  font-size: 11px;
+}
+.collab .session-key {
+  display: block;
+  margin-bottom: 12px;
+  user-select: all;
+}
+.collab label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.collab section button:first-child {
+  flex: 1;
+}
+.collab nav button[aria-pressed="true"] {
+  background: var(--accent-bg);
+  color: var(--working);
+}

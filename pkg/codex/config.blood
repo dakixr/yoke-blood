@@ -47,7 +47,7 @@ pub struct Config {
     pub token_url: str = "https://auth.openai.com/oauth/token"
 }
 
-/// Default settings for one model. `data_dir` is `~/.yoke-blood`.
+/// Default settings for one model. `data_dir` is `~/.byoke`.
 pub fn Config.new(data_dir: str, model_id: str, effort: Option<str>) -> Config fails { yoke.ProviderError } {
     let m = find_model(model_id)?
     Config {

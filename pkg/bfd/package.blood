@@ -1,0 +1,10 @@
+/// `bfd`: a fast file finder with `fd`'s ergonomics, in Blood only. One listing per directory
+/// (each entry carries its kind from the kernel), ignore rules read from that same listing, a
+/// plain pattern that never compiles a regex, and work-stealing parallel traversal via `pkg/walk`.
+Package {
+    name: "bfd"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    deps: [Dep { name: "regex", source: .Blood }, Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
+    ffi: Ffi {}
+}

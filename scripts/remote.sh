@@ -5,7 +5,7 @@
 set -euo pipefail
 host=${YOKE_BUILD_HOST:?set YOKE_BUILD_HOST to an SSH host that has Blood installed}
 root=$(cd "$(dirname "$0")/.." && pwd)
-dir=${YOKE_BUILD_DIR:-.cache/yoke-blood/src}
+dir=${YOKE_BUILD_DIR:-.cache/byoke/src}
 ssh -o BatchMode=yes "$host" "mkdir -p '$dir'"
 rsync -a --delete --exclude .git --exclude .blood --exclude build "$root/" "$host:$dir/"
 status=0

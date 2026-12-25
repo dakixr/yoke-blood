@@ -22,12 +22,16 @@ pub fn Ui.run_line(mut u: Ui, line: str, queue: bool, now: u64) needs { Backend,
     } else if c.id == .Skill && queue && (u.busy() || u.view.queue.items.len() > 0) {
         u.submit(line, true, now)
     } else {
-        run_slash(mut u, c.id, rest)
+        if c.id==.Coordinate {
+            if c.name=="/open" { Backend.send(.OpenSession {id:rest.clone()}) }
+            else { Backend.send(.Coordinate {command:c.name.clone(),argument:rest.clone()}) }
+        } else { run_slash(mut u, c.id, rest) }
     }
 }
 
 priv fn run_slash(mut u: Ui, id: Slash, rest: str) needs { Backend, std.sys.Fs } {
     match id {
+        .Coordinate => {},
         .Help => u.note(command_help(u.setup.basic)),
         .Shortcuts => u.note(shortcut_help(u.setup.basic)),
         .Compact => {

@@ -63,3 +63,20 @@ test "usage covers output reasoning tokens and newly cached input" {
     assert u.input == 19 && u.output == 6 && u.total == 25
     assert u.cache_creation == 4 && u.cached == 5 && u.reasoning == 2
 }
+
+priv layer NoSummary: Model {
+    fn start_turn() {}
+    fn keep_alive() {}
+    fn request(messages: Vec<Message>, tools: str, emit: Delta -> ()) -> Reply {
+        Reply {message:Message {role:.Assistant,content:"not a final answer",phase:.Some("commentary")},usage:Usage {}}
+    }
+}
+
+test "cold compaction rejects commentary and preserves the previous checkpoint and usage" {
+    let s=history_session()
+    provide { Summary } { assert cold_compact(mut s) }
+    s.last_usage=Usage {input:123}
+    let before=s.context()
+    provide { NoSummary } { assert !cold_compact(mut s) }
+    assert s.context()==before && s.checkpoints.len()==1 && s.last_usage.input==123
+}

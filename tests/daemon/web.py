@@ -7,7 +7,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-from parity import start
+from parity import ROOT, start
+
+sys.path.insert(0, str(ROOT / "pkg/daemon"))
+from gen_assets import integrate
 
 
 def run(binary, python_root):
@@ -17,10 +20,11 @@ def run(binary, python_root):
     ):
         base = Path(tmp)
         web = Path("src/yoke/web")
-        for path in (python_root / web).rglob("*"):
+        roots = [python_root / web, ROOT / "pkg/daemon/web"]
+        for root, path in [(src, file) for src in roots for file in src.rglob("*")]:
             if not path.is_file():
                 continue
-            rel = path.relative_to(python_root / web)
+            rel = path.relative_to(root)
             c = http.client.HTTPConnection("127.0.0.1", rec["port"], timeout=4)
             c.request("GET", "/" if str(rel) == "index.html" else "/" + rel.as_posix())
             r = c.getresponse()
@@ -28,7 +32,7 @@ def run(binary, python_root):
             data = r.read()
             c.close()
             if path.name not in ("session-view.js", "inspector.js"):
-                assert data == path.read_bytes(), rel
+                assert data == integrate("/" + rel.as_posix(), path.read_bytes()), rel
             target = base / web / rel
             target.parent.mkdir(exist_ok=True, parents=True)
             target.write_bytes(data)

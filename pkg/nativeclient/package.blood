@@ -1,0 +1,10 @@
+Package {
+    name: "nativeclient"
+    src: "."
+    caps: [.Env, .Process, .Net, .Fs]
+    ffi: Ffi {
+        symbols: ["bn_*"]
+        linux: Link { c_sources: ["client.c"], c_flags: ["-std=gnu11", "-Wall", "-Wextra"] }
+        macos: Link { c_sources: ["client.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+    }
+}

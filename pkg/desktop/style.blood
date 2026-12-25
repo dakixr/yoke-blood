@@ -1,0 +1,76 @@
+namespace desktop
+
+priv struct Palette {
+    base: ui.Color
+    rail: ui.Color
+    surface: ui.Color
+    elevated: ui.Color
+    line: ui.Color
+    text: ui.Color
+    muted: ui.Color
+    tint: ui.Color
+    accent: ui.Color
+    ink: ui.Color
+    danger: ui.Color
+}
+
+priv fn rgb(x: u32) -> ui.Color { ui.Color.from_rgb(x,1.0) }
+
+priv fn palette(light: bool) -> Palette {
+    if light {
+        return Palette {
+            base:rgb(0xffffff),rail:rgb(0xf4f5f8),surface:rgb(0xf8f9fb),elevated:rgb(0xeceef3),
+            line:rgb(0xdfe2e9),text:rgb(0x191c24),muted:rgb(0x62697a),tint:rgb(0xe3ebff),
+            accent:rgb(0x305cc9),ink:rgb(0xffffff),danger:rgb(0xb22d2d)
+        }
+    }
+    Palette {
+        base:rgb(0x15171b),rail:rgb(0x101216),surface:rgb(0x1d2027),elevated:rgb(0x292d37),
+        line:rgb(0x303540),text:rgb(0xeef1f6),muted:rgb(0x9ca5b5),tint:rgb(0x25324d),
+        accent:rgb(0x94b1ff),ink:rgb(0x101a34),danger:rgb(0xff9f9a)
+    }
+}
+
+priv fn label_style(mut v: ui.View<Msg>,color: ui.Color,size: f32,face: u8=ui.FACE_REGULAR) -> ui.StyleId {
+    v.style(ui.Style {color:.Some(color),font:ui.Font.sized(size,face)})
+}
+
+priv fn panel_style(mut v: ui.View<Msg>,p: Palette) -> ui.StyleId {
+    v.style(ui.Style {bg:.Some(p.surface),radius:14.0,border:.Some(p.line),border_w:1.0,clip_children:true})
+}
+
+priv fn field_style(mut v: ui.View<Msg>,p: Palette,flat: bool=false) -> ui.FieldSpec {
+    let style=v.style(ui.Style {bg:.Some(p.surface),radius:8.0,color:.Some(p.text),caret_ink:.Some(p.accent),
+        font:ui.Font.sized(if flat { 15.0 } else { 13.0 },ui.FACE_REGULAR),
+        border:.Some(p.line),border_w:if flat { 0.0 } else { 1.0 },pad:ui.Insets.xy(10.0,6.0)})
+    ui.FieldSpec {style,h:.Fixed(if flat { 44.0 } else { 34.0 })}
+}
+
+priv fn button(mut v: ui.View<Msg>,p: Palette,key: str,text: str,move msg: Msg,kind: str="") {
+    let primary=kind=="primary"
+    let ink=if primary { p.ink } else if kind=="danger" { p.danger } else if kind=="active" { p.accent } else { p.text }
+    let bg=if primary { p.accent } else if kind=="active" { p.tint } else if kind=="subtle" { ui.Color.clear() } else { p.surface }
+    let hover=if primary { ui.Color.mix_srgb(p.accent,p.ink,0.12) } else { p.elevated }
+    let style=v.style(ui.Style {bg:.Some(bg),hover_bg:.Some(hover),color:.Some(ink),radius:8.0,
+        pad:ui.Insets.xy(11.0,6.0),font:ui.Font.sized(13.0,ui.FACE_MEDIUM)})
+    v.button_box(key,text,.Hug,.Fixed(32.0),style,move msg)
+}
+
+priv fn compact(text: str,cap: u64) -> str {
+    let short=text[0..text.floor_char_boundary(std.num.min(cap,text.len()))].clone().replace("\n"," ").replace("\r"," ")
+    if text.len()>cap { "$short…" } else { short }
+}
+
+priv fn workspace(path: str) -> str {
+    let parts=path.split("/")
+    if parts.len()==0 || parts[parts.len()-1]=="" { return "/" }
+    parts[parts.len()-1].clone()
+}
+
+priv fn divider(mut v: ui.View<Msg>,p: Palette,key: str) {
+    v.rect(key,ui.Box {h:.Fixed(1.0),style:v.style(ui.Style {bg:.Some(p.line)})})
+}
+
+priv fn symbol(mut v: ui.View<Msg>,name: str,size: f32,color: ui.Color) {
+    v.system_symbol("icon",name,size,size*0.78,ui.FACE_MEDIUM,.Color {color})
+}

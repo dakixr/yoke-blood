@@ -15,11 +15,15 @@ priv fn session_json(mut db: store.Store,i: store.SessionInfo,snippet: str = "")
     for item in queue.items {
         if item.phase is .Paused(_) { paused+=1 } else if item.delivery==.Steer { steer+=1 }
     }
+    let cold=db.cold(i.id)?
+    let (active,parent,parent_title)=db.task_header(i.id)?
     let summary = yoke.Obj.new().raw("total","${queue.items.len()}").raw("steering","$steer")
         .raw("queued","${queue.items.len()-steer-paused}").raw("paused","$paused").raw("revision","${queue.revision}").done()
     yoke.Obj.new().str("id",i.id).str("origin",i.origin).raw("searchSnippet",nullable(snippet)).raw("title",opt(i.title))
         .bool("pinned",i.pinned).raw("archivedAt",opt(i.archived_at)).raw("location",location(dir)).raw("workspace",status)
         .raw("time",time).raw("selection",selection(i)).raw("contextUsage",i.context_usage ?? "null")
+        .raw("activeDelegates","$active").raw("parentSessionID",nullable(parent)).raw("parentTitle",nullable(parent_title))
+        .raw("coldCompaction",yoke.Obj.new().bool("enabled",cold.enabled).raw("eligibleAfter",nullable(cold.after)).done())
         .str("databasePath",db.path).raw("contextWindowTokens",std.json.encode(i.context_window)).raw("tree",tree).raw("queue",summary).done()
 }
 priv fn list_sessions(mut db: store.Store,r: Request) -> Response needs { Needs } fails { store.Error } {
@@ -116,10 +120,44 @@ priv fn session_route(mut s: Server,mut db: store.Store,r: Request) -> Response 
     let route = "${r.method} ${std.text.join(parts.slice(2,parts.len()),"/")}"
     let b = r.body
     let busy = occupied(runtime(s,id))
+    if parts.len()>=4 && parts[2]=="task" {
+        let a=std.json.Value.parse(yoke.Obj.new().str("task_id",parts[3]).done()) ?? return bad()
+        if parts.len()==4 && r.method=="GET" { return coordinate(mut s,mut db,id,"task_status",a,"",false)? }
+        if parts.len()==5 && parts[4]=="cancel" && r.method=="POST" { return coordinate(mut s,mut db,id,"task_cancel",a,"",false)? }
+        return missing()
+    }
     if parts.len()>=3 && (parts[2]=="permission" || parts[2]=="question") { return human(mut s,mut db,id,r,parts)? }
     if parts.len()==4 && parts[2]=="mcp" && r.method=="PATCH" { return mcp_route(mut s,mut db,r,id,parts[3])? }
     match route {
         "GET " => return data(session_json(mut db,info)?),
+        "POST coordinate" => {
+            let command=field(b,"command")
+            let arg=field(b,"argument")
+            if command=="/send" {
+                let pieces=arg.split(" ")
+                if pieces.len()<2 { return bad() }
+                let args=std.json.Value.parse(yoke.Obj.new().str("session_id",pieces[0]).str("text",arg[pieces[0].len()+1..]).done()) ?? return bad()
+                return coordinate(mut s,mut db,id,"thread_send",args,"",false)?
+            }
+            let name: str=match command[0..] {
+                "/tasks" | "/task" | "/parent" => "task_status",
+                "/cancel" => "task_cancel", "/delegate" => "delegate_task", "/inbox" => "thread_read",
+                _ => return bad(),
+            }
+            let a=std.json.Value.parse(yoke.Obj.new().str("task_id",arg).str("task",arg).done()) ?? return bad()
+            return coordinate(mut s,mut db,id,name,a,field(b,"clientID"),false)?
+        },
+        "GET task" => return task_list(s,mut db,id)?,
+        "POST task" => return coordinate(mut s,mut db,id,"delegate_task",b,field(b,"clientID"),false)?,
+        "POST create" => return coordinate(mut s,mut db,id,"session_create",b,field(b,"clientID"),false)?,
+        "GET mailbox" => return data(db.mail(id,param(r,"peer"),std.num.parse_u64(param(r,"before")) ?? 0,false)?),
+        "POST mailbox" => return coordinate(mut s,mut db,id,"thread_send",b,"",false)?,
+        "PATCH cold" => {
+            let enabled=b.get_view("enabled") ?? return bad()
+            db.set_cold(id,enabled.as_bool() ?? return bad())?
+            let _=publish(s,mut db,id,"session.updated",update_json(info))?
+            return data(session_json(mut db,info)?)
+        },
         "PATCH " => {
             if b.get_view("title").is_none() && b.get_view("archived").is_none() && b.get_view("pinned").is_none() { return problem(400,"empty_mutation") }
             if b.get_view("archived") is .Some(a) {

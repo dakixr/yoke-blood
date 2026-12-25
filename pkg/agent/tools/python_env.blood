@@ -17,7 +17,11 @@ priv fn env_set(mut e: EnvList, key: str, value: str) {
 
 priv fn base_env(w: Workspace) -> EnvList needs { Processes } {
     let e = EnvList { items: match w.env { .Some(items) => items.clone(), .None => Processes.environment() } }
-    if w.session_id.len() > 0 { env_set(mut e, "YOKE_ROOT_SESSION_ID", w.session_id) }
+    if w.session_id.len() > 0 {
+        env_set(mut e, "YOKE_ROOT_SESSION_ID", w.session_id)
+        env_set(mut e, "YOKE_SESSION_ID", w.session_id)
+        env_set(mut e, "BYOKE_SESSION_ID", w.session_id)
+    }
     e
 }
 
@@ -59,7 +63,7 @@ priv fn python_shims(w: Workspace, python: str) -> Option<str> needs { std.sys.F
     let digest = std.crypto.sha256(std.bytes.of_str(python).view_of())
     let name: str = ""
     std.enc.push_hex(mut name, digest, 8)
-    let dir = "${w.home}/.yoke-blood/python/$name"
+    let dir = "${w.home}/.byoke/python/$name"
     let text = "#!/bin/sh\nexec ${shell_quote(python)} \"$$@\"\n"
     try {
         for file in ["$dir/python", "$dir/python3"] {

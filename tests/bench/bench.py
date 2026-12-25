@@ -1,6 +1,6 @@
-"""Compares speed and memory of Yoke and yoke-blood on the same scripted work. Linux only.
+"""Compares speed and memory of Yoke and byoke on the same scripted work. Linux only.
 
-    python3 tests/bench/bench.py YOKE YOKE_BLOOD [--runs N] [--json FILE]
+    python3 tests/bench/bench.py YOKE BYOKE [--runs N] [--json FILE]
 
 Both talk to tests/parity/fake_model.py, so the model costs the same for both. Each
 measurement uses a new HOME. Runs alternate between the two programs, so background load
@@ -76,7 +76,7 @@ class Bench:
     def run(self, replies: list[dict] | None, warm: bool) -> dict[str, float]:
         base = Path(tempfile.mkdtemp(prefix="yoke-bench-"))
         home, project = base / "home", base / "project"
-        for d in (home / ".yoke", home / ".yoke-blood", project / "src", base / "run"):
+        for d in (home / ".yoke", home / ".byoke", project / "src", base / "run"):
             d.mkdir(parents=True, mode=0o700)
         for name in "abcdefgh":
             lines = (f"{i} needle" if i % 40 == 0 else f"{i} some text" for i in range(2000))
@@ -156,10 +156,10 @@ def main() -> None:
     parser.add_argument("blood")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--json")
-    parser.add_argument("--blood-serve", default="serve --daemon --no-idle-exit", help="arguments that start yoke-blood's daemon")
+    parser.add_argument("--blood-serve", default="serve --daemon --no-idle-exit", help="arguments that start byoke's daemon")
     o = parser.parse_args()
     programs = {"yoke": Bench(o.yoke, ["serve", "--daemon", "--no-idle-exit"]),
-                "yoke-blood": Bench(o.blood, o.blood_serve.split())}
+                "byoke": Bench(o.blood, o.blood_serve.split())}
     cases = [("start", "Print the version", None, False)]
     cases += [("cold answer", "One short answer, nothing running yet", SCENARIOS["answer"][1], False)]
     cases += [(name, text, replies, True) for name, (text, replies) in SCENARIOS.items()]

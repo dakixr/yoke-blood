@@ -1,8 +1,8 @@
 namespace daemon
 
-priv const BUILD: str = "yoke-blood-0.5.3"
+priv const BUILD: str = "byoke-0.6.0"
 priv const FEATURES: str = """
-    {"protocolVersion":"3","features":{"globalEvents":true,"promptAdmission":true,"inputLifecycle":true,"steering":true,"queueEditor":true,"sessionTree":true,"toolInspector":true,"processInspector":true,"pty":false,"permissions":true,"questions":true,"mcp":true,"skills":true,"images":true,"sessionArchive":true,"sessionTitleRegeneration":true},"limits":{"maxPromptBytes":1048576,"maxAttachmentBytes":20971520,"historyPageMax":200}}
+    {"protocolVersion":"3","features":{"globalEvents":true,"promptAdmission":true,"inputLifecycle":true,"steering":true,"queueEditor":true,"sessionTree":true,"toolInspector":true,"processInspector":true,"pty":false,"permissions":true,"questions":true,"mcp":true,"skills":true,"images":true,"sessionArchive":true,"sessionTitleRegeneration":true,"delegation":true,"coldCompaction":true,"inlineHTML":true},"limits":{"maxPromptBytes":1048576,"maxAttachmentBytes":20971520,"historyPageMax":200}}
     """
 priv fn leases(s: Server) -> Vec<str> {
     let list: Vec<str> = []
@@ -19,7 +19,7 @@ priv fn status(s: Server,mut db: store.Store) -> Response needs { Needs } fails 
     let work = yoke.Obj.new().raw("runningSessions",std.json.encode(running)).raw("runnableQueues",std.json.encode(db.runnable_sessions()?))
         .raw("heldQueues",std.json.encode(db.held_sessions()?)).raw("mutations","0").bool("admissionChanged",false).done()
     data(yoke.Obj.new().raw("pid","${Net.pid()}").str("buildID",BUILD).str("protocolVersion","3").str("databasePath",db.path)
-        .str("socket","${s.home}/.yoke-blood/daemon.sock").raw("port","${s.port}").bool("idleExit",s.idle>0)
+        .str("socket","${s.home}/.byoke/daemon.sock").raw("port","${s.port}").bool("idleExit",s.idle>0)
         .bool("busy",busy(s)).bool("restartPending",s.exit=="restart").raw("leases",yoke.json_list(leases(s)))
         .str("phase",if s.exit=="" { "serving" } else { "draining" }).raw("pendingExit",nullable(s.exit)).raw("exitReason","null").raw("work",work).done())
 }
@@ -30,7 +30,7 @@ priv fn route(mut s: Server,mut db: store.Store,r: Request) -> Response needs { 
     if r.path=="process" || r.path.starts_with("process/") { return processes(mut s,r)? }
     let method = "${r.method} ${r.path}"
     match method {
-        "GET health" => return data(yoke.Obj.new().bool("healthy",true).str("version","0.5.3").str("protocolVersion","3").str("buildID",BUILD).done()),
+        "GET health" => return data(yoke.Obj.new().bool("healthy",true).str("version","0.6.0").str("protocolVersion","3").str("buildID",BUILD).done()),
         "GET openapi.json" => return Response {body:SCHEMA.clone()},
         "GET daemon/identity" => {
             let nonce = param(r,"nonce")
@@ -226,9 +226,10 @@ priv fn announce(port: u64,token: str,browser: bool) -> u8 needs { Net,std.sys.S
 
 priv fn serve_loop(mut s: Server,mut db: store.Store,args: Vec<str>) needs { Needs } fails { store.Error } {
     db.open_journal()?
+    db.open_cooperation()?
     recover(s,mut db)?
     let record = yoke.Obj.new().raw("pid","${Net.pid()}").str("build_id",BUILD).str("protocol_version","3")
-        .str("socket","${s.home}/.yoke-blood/daemon.sock").raw("port","${s.port}").str("token",s.token).bool("idle_exit",s.idle>0).raw("started_at",stamp()).done()
+        .str("socket","${s.home}/.byoke/daemon.sock").raw("port","${s.port}").str("token",s.token).bool("idle_exit",s.idle>0).raw("started_at",stamp()).done()
     if Net.publish(record)!=0 { fail store.Error.Failed {message:"Discovery failed."} }
     if !args.contains("--daemon") && announce(s.port.to_u64(),s.token,args.contains("--open"))!=0 {
         fail store.Error.Failed {message:"Cannot announce web UI."}
@@ -254,12 +255,12 @@ priv fn serve_loop(mut s: Server,mut db: store.Store,args: Vec<str>) needs { Nee
 
 pub fn serve(args: Vec<str>) -> u8 needs { Needs } {
     let home = std.sys.Env.var("HOME") ?? return 1
-    let base = "$home/.yoke-blood"
+    let base = "$home/.byoke"
     if !args.contains("--daemon") && (try connect(false)).is_ok() {
         let record = std.json.Value.parse(std.sys.Fs.read_text("$base/daemon.json") ?? return 1) ?? return 1
         return announce(yoke.opt_u64(record,"port") ?? return 1,field(record,"token"),args.contains("--open"))
     }
-    let requested = std.sys.Env.var("YOKE_BLOOD_DAEMON_PORT")
+    let requested = std.sys.Env.var("BYOKE_DAEMON_PORT")
     if args.find_index({ x => x=="--port" }) is .Some(i) {
         if i+1>=args.len() { return 2 }
         requested = .Some(args[i+1].clone())

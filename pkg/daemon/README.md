@@ -19,9 +19,9 @@ Admin commands use discovery without autostart to inspect the running build.
 ## Lifetime and ownership
 
 The listener takes an exclusive file lock before unlinking the old socket.
-It publishes a private record at `~/.yoke-blood/daemon.json`. TCP binds
+It publishes a private record at `~/.byoke/daemon.json`. TCP binds
 127.0.0.1 on 8771 by default, falling back to an ephemeral port. Set
-`YOKE_BLOOD_DAEMON_PORT` or pass `--port` to require a specific port.
+`BYOKE_DAEMON_PORT` or pass `--port` to require a specific port.
 Zero requests an ephemeral port. Foreground `serve` prints a loopback URL
 with the token in the fragment. Treat that URL as private. Pass `--open` to
 launch the browser. If a daemon exists, both forms reuse it and exit.
@@ -61,7 +61,7 @@ and command output also appear in the tool inspector.
 The client modes are `full-access`, `approval-required`, `auto-accept-edits`
 and `plan`. Denial returns a tool error to the model and the turn continues.
 The daemon supports configured MCP servers, session overrides and global and repo
-policy edits. Global changes go to `~/.yoke-blood/mcp.json`. The legacy
+policy edits. Global changes go to `~/.byoke/mcp.json`. The legacy
 home config is read-only. Menu discovery runs in a separate worker and
 can initialize a second server. Turn workers apply changes on the next job.
 
@@ -70,10 +70,31 @@ Recovery settles unfinished ownership and holds runnable queues. A crash
 between writes can leave gaps between a snapshot and its event history.
 Remaining differences include provider metadata, startup warnings,
 tool reports, event timing and cursor fingerprints for non-ASCII filters.
-There is no subagent runtime or ACP server.
+Native delegates run as daemon sessions. ACP is excluded.
+
+Use the authenticated `/api/v1/session/{id}` routes below.
+
+- `PATCH cold` stores a boolean `enabled`. A prompt may set `coldCompaction: false`
+  for one submission.
+- `POST task` accepts `task`, plus optional `directory`, `role`, `title` and
+  `target` with `provider`, `model` and `reasoning_effort`. Use `GET task` to list,
+  `GET task/{task_id}` for details and `POST task/{task_id}/cancel` to stop.
+- `POST create` starts an independent session with an optional `prompt`.
+- `POST mailbox` accepts `session_id` and `text`. `GET mailbox` supports
+  `peer` and `before`. Reading from the UI leaves model delivery pending.
+- Include a stable `requestID` on create, delegate and send requests to replay
+  a saved receipt. Reuse with changed arguments returns 409. An interrupted
+  reservation requires manual review. Worker requests use input and call IDs.
+
+Provider credentials for the built-in providers and their endpoint settings
+are captured at daemon startup. Restart after changing them. Per-input
+client environments take precedence and are never stored in the ledger.
 
 ## Regeneration and checks
 
+The asset generator layers `pkg/daemon/web` on the reference web directory.
+It fails when expected integration points move. Regenerate the shared HTML
+preview source with `python3 scripts/gen_assets.py` after editing document.js.
 Generate the web table from the reference web directory and the schema
 from the public OpenAPI JSON of an isolated reference daemon. Preserve the
 vendor licences in `licenses` along with the embedded copies.
@@ -94,10 +115,14 @@ for test in interactive mcp inspector projections webcache; do
 done
 python3 -B tests/daemon/background.py build/daemonprobe
 python3 -B tests/daemon/continuity.py build/daemonprobe "$YOKE_PYTHON"
+python3 -B tests/daemon/cooperation.py build/daemonprobe
+python3 -B tests/daemon/search.py build/daemonprobe
 python3 -B tests/daemon/control.py build/daemonprobe
 python3 -B tests/daemon/resident.py build/daemonprobe
 python3 -B tests/daemon/clients.py build/daemonprobe
 python3 -B tests/daemon/uploads.py build/daemonprobe
+# Chrome, Node.js and the html_preview dependency are needed for this browser test.
+python3 -B tests/daemon/artifacts.py build/daemonprobe
 python3 -B tests/daemon/web.py build/daemonprobe "$PYTHON_ROOT"
 python3 -B tests/daemon/attach.py build/daemonprobe build/attachprobe
 ```

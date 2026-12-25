@@ -149,3 +149,14 @@ test "audio duration counts at ten tokens a second without counting the data URL
     assert estimate([m.clone()], "gpt-6.2-sol") == plain
     assert !m.to_chat_json().contains("base64")
 }
+
+test "the daemon advertises coordination only when allowed" {
+    let c=Config.default()
+    let x=ToolContext {model:"gpt",cooperation:true}
+    let all=names(choose_tools(c,x))
+    assert all.contains("delegate_task") && all.contains("thread_send") && all.contains("html_render")
+    c.capabilities.insert("session.cooperate",false)
+    let restricted=names(choose_tools(c,x))
+    assert !restricted.contains("delegate_task") && !restricted.contains("thread_read")
+    assert !names(choose_tools(Config.default(),context("gpt"))).contains("delegate_task")
+}

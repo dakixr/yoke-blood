@@ -1,7 +1,8 @@
-# yoke-blood
+# byoke
 
-A rewrite of [Yoke](https://github.com/dakixr/yoke), a coding agent for the
-terminal and browser, in [Blood](https://github.com/anomalyco/blood).
+Byoke is a coding agent for the terminal, browser and macOS desktop.
+It is a rewrite of [Yoke](https://github.com/dakixr/yoke) in
+[Blood](https://github.com/anomalyco/blood).
 
 It includes the terminal UI, per-user daemon, embedded web UI, SQLite session
 store, MCP client, compaction, steering, process inspector, and OpenCode Go,
@@ -10,19 +11,101 @@ All built-in capabilities (including shell commands and MCP) are enabled by
 default.
 
 ```sh
-yoke-blood providers doctor
-yoke-blood login codex
-yoke-blood models list
-yoke-blood models set codex:gpt-6.1-sol:high
-yoke-blood                          # open the terminal UI
-yoke-blood serve --open             # open the web UI
-yoke-blood resume                   # pick a saved session
-yoke-blood "fix the failing test"   # send the prompt and stay interactive
-yoke-blood --headless "review this" # print the answer and exit
+byoke providers doctor
+byoke login codex
+byoke models list
+byoke models set codex:gpt-6.1-sol:high
+byoke                          # open the terminal UI
+byoke serve --open             # open the web UI
+open ~/Applications/Byoke.app  # open the native macOS app
+byoke resume                   # pick a saved session
+byoke "fix the failing test"   # send the prompt and stay interactive
+byoke --headless "review this" # print the answer and exit
 ```
 
 A positional prompt works like `--prompt "prompt"`. Use `--headless` or `-p`
 for a single turn. Omit the prompt in headless mode to read from a pipe.
+
+## Native Mac app
+
+Open **Byoke** from Spotlight, or run `open ~/Applications/Byoke.app`.
+The [native app](pkg/desktop/README.md) uses Blood UI, AppKit, CoreText and
+Metal. It shares the terminal and browser session database. Choose a folder
+with **Browse** and press **Start session** to select a model. Press Return
+to send a prompt. Open **Session** for settings or **Delegates** for tasks
+and messages. Interactive HTML, attachments, multiline input and advanced
+inspectors are available in the web client.
+
+To install from source on Apple silicon after building the CLI below, run
+
+```sh
+mkdir -p "$HOME/.local/bin"
+install -m 755 build/byoke "$HOME/.local/bin/byoke"
+scripts/desktop.sh --install
+```
+
+Byoke stores personal data in `~/.byoke`. When upgrading from the previous
+name, stop the old daemon after its work finishes and move its private data
+directory to `~/.byoke` before first launch. Keep the existing `.yoke` project
+configuration and `YOKE_CODEX_*` environment settings, including proxy routes.
+
+## Working across sessions
+
+The web header opens **Delegates** and **Inbox**. The terminal has the same
+task controls. A delegate gets the task text, workspace and model selection.
+It starts with its own conversation. Concurrent writers share files, so give
+each writer distinct paths or specify a different checkout with `directory`.
+
+```text
+/delegate Review the parser changes and report edge cases. Read only.
+/tasks
+/task TASK_ID
+/cancel TASK_ID
+/open SESSION_ID
+/parent
+/send SESSION_ID What did you find?
+/inbox
+```
+
+The `session.cooperate` capability enables `orchestrator_capabilities`,
+`session_create`, `delegate_task`, `task_status`, `task_cancel`, `task_question`,
+`thread_list`, `thread_send` and `thread_read`. Use `BYOKE_SESSION_ID` in commands.
+Agents receive compact result references and fetch the exact answer when needed.
+An agent-started delegate can wake its parent. A manually started task waits
+for the next turn. Mail can wake an idle recipient and use provider tokens.
+Independent sessions have no callback. Cancelling a task stops its descendants.
+If a daemon restarts during a task, inspect the child before retrying.
+Permission decisions stay with the user.
+
+## Cold compaction
+
+After 30 minutes from the last completed model request, the next prompt first
+asks the session model to summarize the previous context. There is no timer
+request while idle. The extra request can incur provider charges. The original
+transcript stays available. A failed or unusable summary leaves the old context
+in place. Title generation does not reset the clock.
+
+Use `/cold off` to opt out for this session, `/cold on` to restore the default,
+or `/cold` to check. The web composer shows a checkbox when eligible.
+Normal context-limit compaction still applies. The web ring measures the
+threshold for automatic compaction and shows the full window in its tooltip.
+
+## Inline HTML
+
+Ask for an interactive chart or diagram in web chat. The `inline-html` skill
+explains `html_preview` and `html_render`. Saved cards use sandboxed frames
+with inline JavaScript, CSS, SVG and data URLs. The content policy blocks
+remote scripts, fetches and external assets. Use quoted absolute workspace
+image paths in `img src` to snapshot local images up to 384,000 bytes each.
+The document including snapshots is limited to 512,000 characters.
+The terminal indicates when an interactive card is available in the browser.
+
+Only the preview tool needs Google Chrome, Node.js and Playwright Core.
+It sends a screenshot to a vision-capable model and reports console messages.
+
+```sh
+npm install --prefix "$HOME/.local/share/byoke" --ignore-scripts playwright-core@1.58.2
+```
 
 ## Audio and video with GPT-6.3 Astra
 
@@ -32,8 +115,8 @@ budget as the other Codex models. Astra defaults to low reasoning effort
 and accepts `low`, `medium`, `high`, `xhigh` and `max`.
 
 ```sh
-yoke-blood --model codex:gpt-6.3-astra "Listen to interview.wav and summarize the decisions"
-yoke-blood --model codex:gpt-6.3-astra "Inspect demo.mp4 and check the narration against the screen"
+byoke --model codex:gpt-6.3-astra "Listen to interview.wav and summarize the decisions"
+byoke --model codex:gpt-6.3-astra "Inspect demo.mp4 and check the narration against the screen"
 ```
 
 Install FFmpeg with `ffprobe` and the MP3 encoder `libmp3lame` for local files.
@@ -46,12 +129,12 @@ at the workspace root.
   or `include_audio` to false. Sampling can miss brief events.
 - Both tools accept `start_ms` and `duration_ms`. The default window is
   60 seconds and the maximum is 120 seconds per call. Longer files can be
-  inspected in successive windows. Use `yoke-blood tools deactivate video.view`
-  or `yoke-blood tools deactivate audio.listen` to disable each tool separately.
+  inspected in successive windows. Use `byoke tools deactivate video.view`
+  or `byoke tools deactivate audio.listen` to disable each tool separately.
   Disable both to prevent either local tool from sending audio.
 
 The [Codex model catalog](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/models-manager/models.json)
-lists text, images and audio for Astra. Yoke sends frames as `input_image`
+lists text, images and audio for Astra. Byoke sends frames as `input_image`
 and audio as `input_audio` in a Responses function result. Compatible inline
 images and audio from MCP tools also reach Astra. The selected media is
 sent to the provider and stored with the session for replay. Switching to
@@ -63,7 +146,7 @@ session when active tool media reaches 12 MiB of encoded data.
 Use `--image FILE` to attach an image to a prompt. Repeat it for multiple images.
 Use `--model provider:model:effort` for one run. The effort and model can
 both be omitted. `models list` shows each model's supported efforts.
-`models set` saves the default in `~/.yoke-blood/config.json`. Add `--repo`
+`models set` saves the default in `~/.byoke/config.json`. Add `--repo`
 to save in the workspace's `.yoke/config.json`, which takes precedence.
 `providers list` and `providers doctor` check local configuration without
 contacting the providers. Set `OPENCODE_API_KEY`, `ZAI_API_KEY` or
@@ -74,7 +157,7 @@ redirect). Codex provides the hosted `image_generation` tool.
 ### Codex and CLIProxy
 
 Codex uses a single subscription sign-in in
-`~/.yoke-blood/providers/codex-auth/auth.json`. A nonempty
+`~/.byoke/providers/codex-auth/auth.json`. A nonempty
 `YOKE_CODEX_API_KEY` takes precedence. Retries keep the same sign-in.
 The provider ignores old account directories, quota selections and
 `YOKE_CODEX_WEBSOCKETS_*` aliases. It no longer writes per-request logs.
@@ -88,7 +171,7 @@ defaults to the ChatGPT `/backend-api` path. `YOKE_CODEX_DOMAIN` overrides
 both endpoint variables and the API key before starting the daemon.
 
 Conversation streaming uses WebSockets. Hosted image generation and editing
-still use HTTP streaming. Only models in `yoke-blood models list` are supported.
+still use HTTP streaming. Only models in `byoke models list` are supported.
 
 ### Other endpoints
 
@@ -118,18 +201,18 @@ default. The context window defaults to 400,000 tokens and image support
 defaults to false. Use HTTPS for remote endpoints.
 
 ```sh
-yoke-blood tools list
-yoke-blood tools activate shell
-yoke-blood tools deactivate command_exec --tool --global
-yoke-blood skills list
-yoke-blood skills show create-skill
-yoke-blood skills init repo-style
+byoke tools list
+byoke tools activate shell
+byoke tools deactivate command_exec --tool --global
+byoke skills list
+byoke skills show create-skill
+byoke skills init repo-style
 ```
 
 Tool policy and skill scaffolding default to the workspace. Use `--global`
 for personal settings and `--root DIR` to select a workspace. Exact tool
 rules override capability rules. Workspace skills take precedence over
-personal skills and the built-in `create-skill` and `yoke-sessions` skills.
+personal skills and the built-in `create-skill`, `inline-html` and `yoke-sessions` skills.
 
 ## Differences from Yoke
 
@@ -140,9 +223,26 @@ personal skills and the built-in `create-skill` and `yoke-sessions` skills.
 - Agents have no `extract_file_context`, `update_plan` or `request_user_input`
   tools. Permission prompts and read-only plan mode still work.
 - All built-in capabilities (`shell` and `mcp` included) are enabled by default.
-- Data lives in `~/.yoke-blood`. It never writes to `~/.yoke`.
+- Data lives in `~/.byoke`. It never writes to `~/.yoke`.
+
+## Built-in search
+
+The `fd` and `rg` tools run Blood's `bfd` and `bgrep` inside the Byoke executable.
+Neither tool needs an installed search utility. Each invocation gets an isolated
+working directory and a 20-second timeout. The `rg` tool ignores machine-specific
+ripgrep configuration. Malformed regular expressions return a tool error with
+the byte range from Blood's regex engine. Use `byoke tools deactivate file.search`
+to disable both tools. Shell commands still use the programs on your PATH.
 
 ## Third-party code
+
+[Blood search sources](https://github.com/anomalyco/blood/tree/182c781cf99f6dff2822cdf5dd47ad72533c06f0/apps)
+are vendored under the MIT license in [pkg/bfd](pkg/bfd/LICENSE) and
+[pkg/bgrep](pkg/bgrep/LICENSE). The CLI entry points are adapted to
+`run_search` functions. Byoke omits the upstream tests, Git index traversal,
+command execution, account lookup and archive decompressors. It disables
+the optional search cache and configuration file expansion. The manifests
+use the workspace's pinned Blood packages.
 
 `pkg/cli/diagram` is ported from
 [grok-mermaid](https://github.com/xl0/grok-mermaid) under the Apache License 2.0.
@@ -156,9 +256,9 @@ You need Blood 0.0.23, Clang and OpenSSL 3 with its headers.
 ```sh
 . scripts/env.sh          # macOS only: finds Homebrew's OpenSSL 3
 blood check
-blood build app.main -o build/yoke-blood
-uv run --with websockets tests/parity/providers/auth.py build/yoke-blood
-uv run --with websockets tests/parity/providers/media.py build/yoke-blood
+blood build app.main -o build/byoke
+uv run --with websockets tests/parity/providers/auth.py build/byoke
+uv run --with websockets tests/parity/providers/media.py build/byoke
 blood build fetch.main -o build/fetch
 scripts/test_tls.sh build/fetch
 ```

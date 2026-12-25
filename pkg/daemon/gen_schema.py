@@ -7,12 +7,61 @@ import sys
 
 
 def generate(schema):
+    schema["info"]["title"] = "Byoke HTTP API"
     paths = schema["paths"]
     for path in list(paths):
         if any(
             segment in path.split("/") for segment in ("process", "mcp", "agent-run")
         ):
             del paths[path]
+    for route, method, summary, required in [
+        ("cold", "patch", "Set idle compaction for this session", ["enabled"]),
+        ("task", "get", "List delegates and parent", []),
+        ("task", "post", "Start a delegated task", ["task"]),
+        ("task/{task_id}", "get", "Read a task and its result", []),
+        ("task/{task_id}/cancel", "post", "Cancel a task and its descendants", []),
+        ("create", "post", "Create an independent session", []),
+        ("mailbox", "get", "Read peer messages", []),
+        ("mailbox", "post", "Send a peer message", ["session_id", "text"]),
+        ("coordinate", "post", "Run a terminal coordination command", ["command"]),
+    ]:
+        path = "/api/v1/session/{session_id}/" + route
+        op = {
+            "summary": summary,
+            "parameters": [
+                {
+                    "name": key,
+                    "in": "path",
+                    "required": True,
+                    "schema": {"type": "string"},
+                }
+                for key in re.findall(r"{(\w+)}", path)
+            ],
+            "responses": {"200": {"description": "Successful response"}},
+        }
+        if method != "get":
+            fields = {
+                key: {"type": "boolean" if key == "enabled" else "string"}
+                for key in required
+            }
+            if route in ("create", "task", "mailbox"):
+                fields["requestID"] = {
+                    "type": "string",
+                    "description": "Optional stable retry ID scoped to the sending session.",
+                }
+            op["requestBody"] = {
+                "required": bool(required),
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "properties": fields,
+                            "required": required,
+                        }
+                    }
+                },
+            }
+        paths.setdefault(path, {})[method] = op
     components = schema["components"]["schemas"]
     used = set()
     queue = [paths]

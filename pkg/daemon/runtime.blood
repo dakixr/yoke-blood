@@ -75,12 +75,16 @@ priv fn schedule(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
         let id = s.ready[0].clone()
         s.ready = s.ready.slice(1,s.ready.len())
         let t = runtime(s,id)
+        let skip_cold=false
+        let internal=false
         let continuation = false
         let prompt: str = ""
         let attachments: str = "[]"
         let owner = (s.owners.lookup(id) ?? []).get_cloned(0) ?? ""
         if t.operation=="" {
             let input = db.input(id,t.input)? ?? continue
+            skip_cold=input.skill==.Some("yoke:skip-cold")
+            internal=input.skill==.Some("yoke:coordination")
             continuation=input.continuation
             prompt=input.prompt.clone()
             attachments=input.attachments.clone()
@@ -89,7 +93,7 @@ priv fn schedule(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
         let env = s.clients.lookup("$id:$owner") ?? ""
         let interactive=s.interactive.lookup("$id:$owner") ?? false
         let approval = s.modes.lookup("$id:$owner") ?? "full-access"
-        if s.bindings.remove("$id:${t.input}") is .Some(binding) {
+        if s.bindings.lookup("$id:${t.input}") is .Some(binding) {
             env=binding.0.clone()
             approval=binding.1
             interactive=binding.2
@@ -97,15 +101,18 @@ priv fn schedule(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
             finish_turn(mut s,mut db,id,.Null)?
             continue
         }
+        if internal && owner=="" { approval=db.background_mode(id)? }
+        if !internal && t.operation=="" { db.remember_mode(id,approval)? }
         t.owner=owner.clone()
         let session = db.load(id)?
         let messages = session.tree.context()?.map({ m => yoke.Obj.new().str("message",m.message).str("projection",m.projected).done() })
         let info = session.info
-        let job = yoke.Obj.new().str("id",id).raw("turn","${t.turn}").str("root",info.workspace ?? "").str("prompt",prompt)
+        let cold=t.operation=="" && !skip_cold && !internal && !continuation && messages.len()>0 && db.cold(id)?.due
+        let job = yoke.Obj.new().bool("cold",cold).bool("internal",internal).str("id",id).raw("turn","${t.turn}").str("root",info.workspace ?? "").str("prompt",prompt)
             .raw("mcp",yoke.json_list(s.mcp.lookup(id) ?? [])).raw("skills",info.active_skills).raw("policy",std.json.encode(s.policies.lookup(id) ?? Map.new()))
             .raw("attachments",attachments).bool("continuation",continuation)
             .bool("attached",interactive).str("mode",approval).str("operation",if t.operation.starts_with("title_") { "title" } else if t.operation!="" { "compaction" } else { "" })
-            .bool("title",info.title.is_none()).raw("provider",opt(info.provider)).raw("model",opt(info.model)).raw("effort",opt(info.effort))
+            .bool("title",!internal && info.title.is_none()).raw("provider",opt(info.provider)).raw("model",opt(info.model)).raw("effort",opt(info.effort))
             .raw("messages",yoke.json_list(messages)).done()
         let profile = "${info.workspace ?? ""}\0$env"
         let fd = s.parked.remove(id) ?? -1
@@ -144,6 +151,7 @@ priv fn finish_turn(mut s: Server,mut db: store.Store,id: str,result: std.json.V
         }
         if s.titles.remove(id) is .Some(fd) { reply(fd,response) }
         transition(mut s,mut db,id,Runtime {})?
+        let _=deliver_results(mut s,mut db,id)?
         wake(mut s,mut db,id)?
         return
     }
@@ -152,10 +160,12 @@ priv fn finish_turn(mut s: Server,mut db: store.Store,id: str,result: std.json.V
         if summary!="" && session.tree.len()>0 {
             let _ = session.tree.append_checkpoint(store.Compaction {summary:summary.clone(),retained:yoke.str_list(result,"retained")})?
             db.save(mut session)?
+            db.model_finished(id)?
         }
         let payload = yoke.Obj.new().str("operationID",t.operation).bool("ok",summary!="").str("reason","manual").done()
         let _ = publish(s,mut db,id,"session.compaction.ended",payload)?
         transition(mut s,mut db,id,Runtime {})?
+        let _=deliver_results(mut s,mut db,id)?
         wake(mut s,mut db,id)?
         return
     }
@@ -165,7 +175,7 @@ priv fn finish_turn(mut s: Server,mut db: store.Store,id: str,result: std.json.V
     let error: str = ""
     if t.reason!="" {
         outcome = .Stopped
-        session.tree.interrupt(if input.continuation { .None } else { .Some(store.message_json(yoke.Message.user(input.prompt.clone()))) })?
+        session.tree.interrupt(if input.continuation || input.skill==.Some("yoke:coordination") { .None } else { .Some(store.message_json(yoke.Message.user(input.prompt.clone()))) })?
     } else if field(result,"event")!="done" {
         outcome = .Failed
         error = "Turn worker failed. Check the provider configuration."
@@ -186,7 +196,9 @@ priv fn finish_turn(mut s: Server,mut db: store.Store,id: str,result: std.json.V
             let item = items.at_view(index) ?? continue
             let m = unpack(item)?
             let meta = if input.continuation && m.role==.Assistant { yoke.Obj.new().str("input_id",t.input).done() } else if m.role==.User { yoke.Obj.new().str("input_id",t.input).raw("attachments",input.attachments).done() } else { "{}" }
-            if m.parts.len()>0 {
+            if m.tool_context && m.role==.User {
+                let _ = session.tree.append_json(.ToolContext,field(item,"message"),meta)?
+            } else if m.parts.len()>0 {
                 let _ = session.tree.append_json(if m.tool_context { .ToolContext } else { .User },field(item,"message"),meta)?
             } else if m.role==.System {
                 let _ = session.tree.append_system(m.content,meta)?
@@ -201,7 +213,7 @@ priv fn finish_turn(mut s: Server,mut db: store.Store,id: str,result: std.json.V
         }
     }
     if session.tree.is_dirty() { db.save(mut session)? }
-    if outcome==.Completed && session.info.title.is_none() {
+    if outcome==.Completed && session.info.title.is_none() && input.skill!=.Some("yoke:coordination") {
         let title = field(result,"title")
         let updated = db.set_title(id,if title=="" { store.fallback_title(input.prompt) } else { title })?
         let _ = publish(s,mut db,id,"session.updated",update_json(updated))?
@@ -220,6 +232,9 @@ priv fn finish_turn(mut s: Server,mut db: store.Store,id: str,result: std.json.V
         let _ = publish(s,mut db,id,"session.context.updated",t.usage)?
     }
     transition(mut s,mut db,id,Runtime {error})?
+    if t.reason!="steering" { finish_task(mut s,mut db,id,outcome,result)? }
+    if outcome==.Completed { let _=deliver_results(mut s,mut db,id)? }
+    if outcome==.Stopped && t.reason!="steering" { cancel_children(mut s,mut db,id)? }
     wake(mut s,mut db,id)?
 }
 
@@ -280,19 +295,33 @@ priv fn worker_bytes(mut s: Server,mut db: store.Store,fd: i32,id: str,buf: [u8]
             if !s.workers.contains(fd) { return }
             continue
         }
+        if kind=="drain" {
+            let notice=if t.reason=="" { deliver_results(mut s,mut db,id,true)? } else { "" }
+            let _=Net.send(fd,"${yoke.Obj.new().str("notice",notice).done()}\n",0)
+            continue
+        }
+        if kind=="coordinate" {
+            let args=std.json.Value.parse(field(v,"args")) ?? .Null
+            let reply=if t.reason!="" { problem(409,"stopped") } else {
+                coordinate(mut s,mut db,id,field(v,"name"),args,t.owner,true,field(v,"callID")) catch { e => db_error(e) }
+            }
+            if Net.send(fd,"${reply.body}\n",0)!=0 { stop_turn(mut s,mut db,id,"coordination_failed")? }
+            continue
+        }
         if kind=="question" || kind=="permission" {
             if t.reason!="" { let _ = Net.send(fd,"{}\n",0) } else { ask(mut s,mut db,id,kind,v)? }
             continue
         }
         if t.reason!="" || !kind.starts_with("session.") { continue }
         if kind=="session.model.ended" {
+            db.model_finished(id)?
             let usage = v.get_view("usage") ?? continue
             let input = std.num.min(yoke.opt_u64(usage,"input_tokens") ?? 0,1_000_000_000)
             let output = std.num.min(yoke.opt_u64(usage,"output_tokens") ?? 0,1_000_000_000)
             let window = std.num.max(1,db.info(id)?.context_window ?? 400000)
             let iteration=yoke.opt_u64(v,"iteration") ?? 1
-            t.usage = identity(t).str("reason","provider_response").raw("input_tokens","$input").raw("provider_reported_input_tokens","$input")
-                .raw("max_total_tokens","$window").raw("usage_percent","${input*100/window}").str("accounting_source","provider")
+            t.usage = identity(t).str("last_model_request_at",store.now()).str("reason","provider_response").raw("input_tokens","$input").raw("provider_reported_input_tokens","$input")
+                .raw("compaction_input_tokens","${yoke.budget(window).input*95/100}").raw("max_total_tokens","$window").raw("usage_percent","${input*100/window}").str("accounting_source","provider")
                 .raw("iteration","$iteration").raw("output_tokens","$output").raw("provider_reported_total_tokens","${input+output}").done()
             t.activity = "Streaming"
             transition(mut s,mut db,id,t.clone())?
@@ -318,6 +347,7 @@ priv fn worker_bytes(mut s: Server,mut db: store.Store,fd: i32,id: str,buf: [u8]
 
 priv fn recover(s: Server,mut db: store.Store) needs { Needs } fails { store.Error } {
     let _ = db.hold_stranded()?
+    db.recover_tasks()?
     for id in db.unfinished_sessions()? {
         while db.unsettled_input(id)? is .Some(i) {
             let settled = db.settle_input(id,i.id,.Recovered)?

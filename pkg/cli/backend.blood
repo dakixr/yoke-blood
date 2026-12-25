@@ -39,6 +39,7 @@ pub service Backend {
     SetEffort { effort: str },
     /// Answered by `ModelSwitched`.
     SwitchModel { provider: str, model: str },
+    Coordinate { command: str, argument: str },
     /// Answered by `Compacted`.
     Compact,
     /// These three are answered by `Opened`.

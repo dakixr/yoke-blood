@@ -1,13 +1,13 @@
 namespace app
 
-/// `yoke-blood`: the command line. Turns run in the per-user daemon, which this starts when needed.
+/// `byoke`: the command line. Turns run in the per-user daemon, which this starts when needed.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         // The variable means the same as in Python Yoke: it turns off certificate checks.
         let off = std.text.ascii_lower_str(std.sys.Env.var("YOKE_DISABLE_TLS") ?? "")
         let verify = ["", "0", "false", "no", "off"].any({ v => v == off })
         provide {
-            std.sys.FsSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+            walk.DarwinBulkSys, std.sys.FsSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
             std.tasks.PoolTasks, http.DnsLookup, ossl.Live(verify), proc.Live, daemon.Net, attach.Socket, Running(std.sys.Env.vars()),
         } { start(std.os.args()) }
     }
@@ -30,14 +30,14 @@ priv layer Running(move vars: Vec<(str, str)>): attach.Discovery needs { daemon.
 priv bundle AppNeeds = {
     yoke.TurnNeeds, std.sys.Random, std.sys.FsSys, std.sys.Signals, std.sys.Stdio, std.sys.Env,
     std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
-    daemon.Net, attach.Socket, attach.Discovery,
+    walk.DarwinBulkSys, daemon.Net, attach.Socket, attach.Discovery,
 }
 
 fn start(args: Vec<str>) -> u8 needs { AppNeeds } {
     let first = args.get_cloned(0) ?? ""
     if first == "version" || first == "--version" { return say("$VERSION\n") }
     // These never read the workspace, and the daemon starts its own workers this way.
-    if ["serve", "daemon", "daemon-worker", "db", "session-handoff"].any({ c => c == first }) { return daemon.command(args) }
+    if ["serve", "daemon", "daemon-worker", "daemon-search", "db", "session-handoff"].any({ c => c == first }) { return daemon.command(args) }
     let home = std.sys.Env.var("HOME") ?? ""
     if home.len() == 0 { return complain("HOME is required.") }
     let managing = ["models", "providers", "login", "tools", "skills"].any({ c => c == first })
@@ -53,7 +53,7 @@ fn start(args: Vec<str>) -> u8 needs { AppNeeds } {
     let cwd = std.sys.cwd() ?? "/"
     let root = if o.root.len() == 0 { cwd.clone() } else if o.root.starts_with("/") { std.path.normalize(o.root) } else { std.path.normalize(std.path.join(cwd, o.root)) }
     if !((try std.sys.Fs.stat(root)) is .Ok(s) && s.kind == .Dir) { return complain("Not a directory: $root") }
-    let data = "$home/.yoke-blood"
+    let data = "$home/.byoke"
     let global = try { yoke.load_config(["$data/config.json"])? } catch { yoke.ConfigError { message } => return complain(message) }
     let local = root != std.path.normalize(home)
     let files: Vec<str> = ["$data/config.json"]
@@ -91,7 +91,7 @@ fn open(move o: Options, config: yoke.Config, endpoints: Vec<Endpoint>, home: st
     }
     // A saved session keeps its model unless --model says otherwise.
     if o.model.len() > 0 || (options.resume.len() == 0 && !resuming && o.fork_id.len() == 0 && o.session.len() == 0) {
-        let p = match choose_model(o.model, config, endpoints, "$home/.yoke-blood") { .Ok(p) => p, .Err(e) => return complain(e) }
+        let p = match choose_model(o.model, config, endpoints, "$home/.byoke") { .Ok(p) => p, .Err(e) => return complain(e) }
         options.provider = p.name.clone()
         options.model = p.model.clone()
         options.effort = p.effort.clone() ?? ""
@@ -124,14 +124,14 @@ fn choose_model(given: str, config: yoke.Config, endpoints: Vec<Endpoint>, data:
         }
     }
     if selector.len() == 0 {
-        return .Err("No provider is ready. Run `yoke-blood login codex`, or set OPENCODE_API_KEY or ZAI_API_KEY.")
+        return .Err("No provider is ready. Run `byoke login codex`, or set OPENCODE_API_KEY or ZAI_API_KEY.")
     }
     let p = try { select_model(endpoints, selector, "")? } catch {
         yoke.ProviderError.Failed { message } => return .Err(message), yoke.ProviderError.Cancelled => return .Err("Cancelled."),
     }
     for e in endpoints {
         if e.name == p.name && !ready(e, data) {
-            return .Err(if e.name == "codex" { "Run `yoke-blood login codex` first." } else { "Set ${e.key} first." })
+            return .Err(if e.name == "codex" { "Run `byoke login codex` first." } else { "Set ${e.key} first." })
         }
     }
     .Ok(p)

@@ -1,10 +1,10 @@
 namespace app
 
-pub const VERSION: str = "0.5.3"
+pub const VERSION: str = "0.6.0"
 
 priv const USAGE: str = """
-    Usage: yoke-blood [OPTIONS] [PROMPT]
-           yoke-blood COMMAND [ARGS]
+    Usage: byoke [OPTIONS] [PROMPT]
+           byoke COMMAND [ARGS]
 
     A coding agent for the terminal and browser. A positional prompt starts an
     interactive session. Use --headless to exit after one answer.
@@ -75,7 +75,7 @@ priv fn parse_options(args: Vec<str>) -> Result<Options, str> {
             value = .Some(arg[at + 1..arg.len()].clone())
         }
         let known: Vec<str> = ["--prompt", "--model", "--session", "--fork", "--root", "--skill", "--image", "--search"]
-        if !known.contains(name) { return .Err("Unknown option $name. Run yoke-blood --help.") }
+        if !known.contains(name) { return .Err("Unknown option $name. Run byoke --help.") }
         let text = match value {
             .Some(v) => v,
             .None => {

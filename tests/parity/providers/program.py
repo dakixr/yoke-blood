@@ -30,7 +30,7 @@ def run(model, steps, *, window=400000, interrupt=False, code=0, image=False):
         spec, log = root / "script.json", root / "log"
         spec.write_text(json.dumps({"server": steps}))
         (root / "pixel.png").write_bytes(base64.b64decode(PNG))
-        data = root / ".yoke-blood"
+        data = root / ".byoke"
         data.mkdir()
         env = {"HOME": tmp, "PATH": os.environ["PATH"], "LANG": "C.UTF-8"}
         server = subprocess.Popen([sys.executable, "-B", SERVER, spec, log], cwd=root,

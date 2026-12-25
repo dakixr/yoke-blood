@@ -178,7 +178,7 @@ def suite(home):
     edit = {"name": "edit", "server": "test", "global": True, "enabled": True}
     assert probe(root, [edit, {"name": "catalog"}])[0].endswith("- test")
     assert legacy.read_bytes() == before
-    assert (home / ".yoke-blood/mcp.json").stat().st_mode & 0o777 == 0o600
+    assert (home / ".byoke/mcp.json").stat().st_mode & 0o777 == 0o600
     print("reconnect, process group shutdown and read-only legacy config passed")
 
 

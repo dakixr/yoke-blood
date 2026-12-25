@@ -1,5 +1,24 @@
 namespace attach
 
+priv fn coordination_text(command: str,v: std.json.Value) -> str {
+    if command=="/send" { return "Message sent." }
+    if command=="/parent" { return "This session has no parent." }
+    if command=="/delegate" { return "Delegated ${field(v,"taskID")} · /open ${field(v,"childSessionID")}" }
+    if command=="/cancel" { return "Cancellation requested for ${field(v,"taskID")}." }
+    if command=="/task" { return "${field(v,"title")} · ${field(v,"status")}\n${field(v,"summary")}" }
+    let lines: Vec<str> = []
+    if command=="/inbox" {
+        for m in rows(get(v,"messages")) { lines.push("${field(m,"from")} · ${field(m,"text")}") }
+        if lines.len()==0 { return "Inbox is empty." }
+    } else {
+        for t in rows(get(v,"tasks")) {
+            lines.push("${field(t,"taskID")} · ${field(t,"status")} · ${field(t,"title")} · /open ${field(t,"childSessionID")}")
+        }
+        if lines.len()==0 { return "No delegated tasks." }
+    }
+    std.text.join(lines,"\n")
+}
+
 priv fn scope_text(scope: cli.Scope) -> str { match scope { .Session => "session", .Repo => "repo", .Global => "global" } }
 
 priv fn mcp_tool(s: Session,server: str,tool: str,scope: cli.Scope,on: bool) -> str needs { Socket } fails { Error } {
@@ -48,7 +67,7 @@ priv fn policies(s: Session,scope: cli.Scope,on: Vec<str>,off: Vec<str>) needs {
             }
         }
     }
-    let dir = if scope == .Repo { "$root/.yoke" } else { "$root/.yoke-blood" }
+    let dir = if scope == .Repo { "$root/.yoke" } else { "$root/.byoke" }
     let path = "$dir/config.json"
     let err = Error { text: "Could not update $path." }
     if (try std.sys.Fs.lstat(dir)) is .Ok(st) { if !(st.kind is .Dir) { fail err } }
@@ -138,6 +157,24 @@ priv fn handle(mut s: Session,r: cli.Request) needs { Needs } fails { Error } {
             refresh(mut s)?
         },
         .SwitchModel { provider,model } => return switch_model(mut s,provider,model)?,
+        .Coordinate { command,argument } => {
+            if command=="/cold" {
+                if argument!="" && argument!="on" && argument!="off" {
+                    s.out.push(.Notice("Usage: /cold [on|off]"))
+                    return
+                }
+                let info=if argument=="" { get_data(s.ep,b)? }
+                    else { get(request(s.ep,"PATCH","$b/cold",yoke.Obj.new().bool("enabled",argument=="on").done())?,"data") }
+                let cold=info.get("coldCompaction") ?? .Null
+                s.out.push(.Notice(if yoke.flag(cold,"enabled") { "Cold compaction on after 30 minutes." } else { "Cold compaction off." }))
+            } else {
+                let body=yoke.Obj.new().str("command",command).str("argument",argument).str("clientID",s.owner).done()
+                let result=get(request(s.ep,"POST","$b/coordinate",body)?,"data")
+                if command=="/parent" && field(result,"parentSessionID")!="" { return replace_session(mut s,field(result,"parentSessionID"),.Resumed)? }
+                s.out.push(.Notice(coordination_text(command,result)))
+            }
+            return
+        },
         .Compact => {
             let _ = request(s.ep,"POST","$b/compact",yoke.Obj.new().str("reason","manual").done())?
             s.compacting = true

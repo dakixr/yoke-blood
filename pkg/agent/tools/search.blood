@@ -1,4 +1,4 @@
-/// `rg`, and what it shares with `fd`: running the binary, limits and the table for the model.
+/// `rg`, and what it shares with `fd`: running embedded search, limits and the table for the model.
 namespace yoke
 
 priv const TIMEOUT_NS: u64 = 20_000_000_000
@@ -8,7 +8,7 @@ struct Ran { out: str, err: str, code: i64 }
 /// Programs that macOS starts outside a terminal get a `PATH` without Homebrew's directories.
 priv const HOMEBREW: [str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"]
 
-/// Where a search binary is, given a `PATH`. `.None` when it is not installed.
+/// Where an optional program is, given a `PATH`. `.None` when it is not installed.
 pub fn find_search_binary(name: str, path: str) -> Option<str> needs { std.sys.Fs } {
     let dirs = path.split(":")
     if std.os.target() is .MacOs { for d in HOMEBREW { dirs.push(d.clone()) } }
@@ -21,25 +21,21 @@ pub fn find_search_binary(name: str, path: str) -> Option<str> needs { std.sys.F
     .None
 }
 
-/// Runs a search binary in `dir`, or explains why it did not finish.
-priv fn search(name: str, move args: Vec<str>, dir: str) -> Result<Ran, str> needs { std.sys.Process, std.sys.Fs } {
-    let first = run_search(name, name, args, dir)
-    if (first is .Err(_)) && std.os.target() is .MacOs {
-        if find_search_binary(name, "") is .Some(found) { return run_search(name, found, args, dir) }
-    }
-    first
-}
-
-priv fn run_search(name: str, binary: str, args: Vec<str>, dir: str) -> Result<Ran, str> needs { std.sys.Process } {
-    let cmd = std.sys.command(binary)
-    cmd.args = args.clone()
+/// Re-execute this binary with a private command. Each search can use its own working
+/// directory, timeout and worker pool, including when a tool batch runs concurrently.
+priv fn search(w: Workspace, name: str, move args: Vec<str>, dir: str) -> Result<Ran, str> needs { std.sys.Process } {
+    if !w.search_binary.starts_with("/") { return .Err("Cannot locate the Byoke executable for $name") }
+    let cmd = std.sys.command(w.search_binary)
+    let argv: Vec<str> = ["daemon-search", name.clone()]
+    argv.append_move(move args)
+    cmd.args = move argv
     cmd.cwd = dir.clone()
     cmd.timeout_ns = TIMEOUT_NS
     try {
         let runs = std.sys.run_capture_batch([cmd], 1)?
         let r = runs[0]
         if r.timed_out { return .Err("$name timed out after 20 seconds") }
-        if r.spawn.is_some() { return .Err(if name == "rg" { "ripgrep binary 'rg' was not found on PATH" } else { "$name binary was not found on PATH" }) }
+        if r.spawn.is_some() { return .Err("Cannot start the embedded $name search") }
         let code: i64 = match r.status { .Code { code } => code.to_i64(), .Signal { number } => -number.to_i64(), .Unknown => -1 }
         .Ok(Ran { out: std.text.from_utf8_lossy(r.stdout.view_of()), err: std.text.from_utf8_lossy(r.stderr.view_of()), code })
     } catch { e => .Err("$e") }
@@ -181,7 +177,7 @@ pub fn rg(w: Workspace, args: std.json.Value) -> ToolResult needs { std.sys.Fs, 
     let paths = str_list(args, "paths")
     if paths.len() == 0 { a.push(dir.clone()) }
     for p in paths { a.push(p.clone()) }
-    let ran = match search("rg", move a, dir) {
+    let ran = match search(w, "rg", move a, dir) {
         .Ok(r) => r,
         .Err(e) => return ToolResult.of(failure(e).done()),
     }

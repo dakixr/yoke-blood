@@ -127,6 +127,8 @@ priv fn run_with_state(mut s: Session, call: ToolCall, mut context: Vec<Message>
             "image_generation" => generate(s, args, mut context)?,
             "listen_audio" => inspect_media(s.workspace, args, false)?,
             "view_video" => inspect_media(s.workspace, args, true)?,
+            "html_render" => render_html(s.workspace,args)?,
+            "html_preview" => preview_html(s.workspace,args,mut context)?,
             "view_img" => {
                 let number = std.u64.saturating_add(next_image_number(s.messages), next_image_number(context) - 1)
                 let (result, message) = view_img(s.workspace, number, args)?

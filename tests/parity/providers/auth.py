@@ -13,7 +13,7 @@ peer = Path(__file__).with_name("fake_provider.py").resolve()
 
 
 def check(root, api, rejected=False):
-    providers = root / ".yoke-blood/providers"
+    providers = root / ".byoke/providers"
     auth = providers / "codex-auth"
     old = auth / "accounts/old/auth.json"
     old.parent.mkdir(parents=True)

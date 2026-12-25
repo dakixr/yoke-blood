@@ -93,6 +93,8 @@ pub fn Block.plain_text(b: Block) -> str {
 
 /// `name key="value" ...`, short enough for a line or three.
 pub fn tool_line(name: str, arguments: str) -> str {
+    if name=="html_render" { return "[Inline HTML available in Byoke Web]" }
+    if name=="html_preview" { return "html_preview" }
     let shown = arguments_line(arguments)
     if shown.len() == 0 { name.clone() } else { "$name $shown" }
 }

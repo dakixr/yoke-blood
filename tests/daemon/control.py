@@ -15,7 +15,7 @@ def run(binary):
         home = root / "home"
         home.mkdir()
         env = dict(
-            PATH=f"{tmp}:/usr/bin:/bin", HOME=str(home), YOKE_BLOOD_DAEMON_PORT="0"
+            PATH=f"{tmp}:/usr/bin:/bin", HOME=str(home), BYOKE_DAEMON_PORT="0"
         )
         for cmd in ["open", "xdg-open"]:
             browser = root / cmd
@@ -33,7 +33,7 @@ def run(binary):
                 text=True,
             )
 
-        record = home / ".yoke-blood/daemon.json"
+        record = home / ".byoke/daemon.json"
         assert command("daemon", "status", check=False).stderr
         with subprocess.Popen(
             [exe, "serve", "--port", "0"],
@@ -65,8 +65,8 @@ def run(binary):
                     p.terminate()
         old = root / "previous"
         raw = exe.read_bytes()
-        assert b"yoke-blood-0.5.3" in raw
-        old.write_bytes(raw.replace(b"yoke-blood-0.5.3", b"yoke-blood-0.0.9"))
+        assert b"byoke-0.6.0" in raw
+        old.write_bytes(raw.replace(b"byoke-0.6.0", b"byoke-0.0.9"))
         old.chmod(0o700)
         with start(
             old, home, replies=[dict(text="slow text", chunks=3, delay=0.5)]

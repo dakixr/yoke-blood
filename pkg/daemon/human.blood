@@ -3,15 +3,27 @@ namespace daemon
 priv layer Human(move mode: str, move manager: mcpclient.Manager): yoke.Extensions needs { Net, std.sys.Stdio, mcpclient.Runtime, std.tasks.Tasks } {
     defer mcpclient.Manager.close(move manager)
     fn blocked(call: yoke.ToolCall) -> Option<str> {
-        let read = ["read","rg","fd","grep","find","ls","web_fetch","web_search","web_research","view_img","listen_audio","view_video","mcp_inspect","process_read","skill"]
+        let read = ["read","rg","fd","grep","find","ls","web_fetch","web_search","web_research","view_img","listen_audio","view_video","mcp_inspect","process_read","skill","thread_list","thread_read","task_status","orchestrator_capabilities"]
         if mode=="full-access" || read.any({ x => x==call.name }) || (mode=="auto-accept-edits" && edit_tool(call.name)) { return .None }
         if mode=="plan" { return .Some("Plan mode permits read-only tools. Switch mode before executing changes.") }
         if permission(call) { return .None }
         .Some("Tool permission denied or cancelled")
     }
-    fn drain() -> Vec<yoke.Message> { [] }
+    fn drain() -> Vec<yoke.Message> {
+        emit(yoke.Obj.new().str("event","drain").done())
+        let reply=std.json.Value.parse(read_line()) ?? return []
+        let text=field(reply,"notice")
+        if text=="" { return [] }
+        [yoke.Message {role:.User,tool_context:true,content:text}]
+    }
     fn invoke(call: yoke.ToolCall) -> yoke.ToolResult {
         if call.name=="mcp_call" || call.name=="mcp_inspect" { return scope { manager.run(call,std.tasks.scope_token()) } }
+        if ["delegate_task","task_status","task_cancel","task_question","thread_list","thread_read","thread_send","session_create","orchestrator_capabilities"].any({ n => n==call.name }) {
+            emit(yoke.Obj.new().str("event","coordinate").str("name",call.name).str("callID",call.id).str("args",call.arguments).done())
+            let reply=std.json.Value.parse(read_line()) ?? .Null
+            if reply.get_view("data") is .Some(v) { return yoke.ToolResult.of(v.encode()) }
+            return yoke.ToolResult.of(yoke.failure(yoke.opt_str(reply.get("error") ?? .Null,"message") ?? "Coordination unavailable").done())
+        }
         yoke.ToolResult.of(yoke.failure("'Unknown tool: ${call.name}'").done())
     }
 }

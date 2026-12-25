@@ -1,0 +1,133 @@
+/// Parse unsupported command forms for diagnostics, retaining path formatting helpers.
+namespace bfd
+
+/// A parsed `-x`/`-X` command: the words to run and whether every result goes to one child.
+priv struct Exec {
+    priv batch: bool,
+    priv words: Vec<Word>,
+}
+
+/// Reads one UTF-8 command word into literal runs and placeholders.
+priv fn parse_word(text: str) -> Word {
+    parse_word_bytes(text)
+}
+
+/// Parses raw OS command words after `-x`/`-X` without UTF-8 loss. `None` is a command `fd`
+/// refuses: no executable at all, a placeholder in `-X`'s executable position, or more than one
+/// `-X` word carrying placeholders.
+pub fn Exec.parse_raw(words: Vec<std.bytes.Bytes>, batch: bool) -> Option<Exec> {
+    if words.len() == 0 { return .None }
+    let out: Vec<Word> = []
+    let token_words: u64 = 0
+    let first_has_tokens: bool = false
+    for i in 0..words.len() {
+        let w: Word = parse_word_bytes(words[i].view_of())
+        let has: bool = w is .Tokens(_)
+        if has {
+            token_words += 1
+            if i == 0 { first_has_tokens = true }
+        }
+        out.push(move w)
+    }
+    if batch && (first_has_tokens || token_words > 1) { return .None }
+    .Some(Exec { batch, words: out })
+}
+
+/// Parses UTF-8 command words after `-x`/`-X`.
+pub fn Exec.parse(words: Vec<str>, batch: bool) -> Option<Exec> {
+    let raw: Vec<std.bytes.Bytes> = Vec.with_capacity(words.len())
+    for w in words { raw.push(bytes_of(w)) }
+    Exec.parse_raw(raw, batch)
+}
+
+/// `s`'s bytes as an owned buffer, so a rendered word never borrows a result.
+priv fn bytes_of(s: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    b.push_bytes(s)
+    b
+}
+
+/// The separator byte of `flavor`.
+@inline
+priv fn sep_of(flavor: std.path.PathFlavor) -> u8 {
+    match flavor {
+        .Posix => '/',
+        .Windows => '\\',
+    }
+}
+
+/// The last path separator in `p`, if any, under the host's path flavor.
+priv fn last_sep_of(p: [u8]) -> Option<u64> {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let at: Option<u64> = .None
+    for i in 0..p.len {
+        if std.path.is_sep_in(flavor, p[i]) { at = .Some(i) }
+    }
+    at
+}
+
+/// `p`'s final component (`fd`'s `{/}`): the whole path when it holds no separator.
+@inline
+priv fn base_slice_bytes(p: [u8]) -> [u8] {
+    match last_sep_of(p) { .Some(i) => p[i + 1u64..p.len], .None => p }
+}
+
+/// `p`'s parent (`fd`'s `{//}`): `.` for a bare name, the root for its child (`/`, or `C:\` on
+/// Windows), and the path up to its last separator otherwise.
+@inline
+priv fn dir_slice_bytes(p: [u8]) -> [u8] {
+    match last_sep_of(p) {
+        .None => b".",
+        .Some(0u64) => p[0u64..1u64],
+        .Some(i) => if std.path.host_flavor() is std.path.PathFlavor.Windows && i == 2u64 && p[1u64] == ':' { p[0u64..3u64] } else { p[0u64..i] },
+    }
+}
+
+/// A leaf without its extension, by Rust's/`fd`'s rule: the last `.` after the first byte starts
+/// the extension, so `.hidden` keeps its name and `a.tar.gz` loses only `.gz`.
+@inline
+priv fn stem_leaf_slice(leaf: [u8]) -> [u8] {
+    let i: u64 = leaf.len
+    while i > 1u64 {
+        i -= 1u64
+        if leaf[i] == '.' { return leaf[0u64..i] }
+    }
+    leaf
+}
+
+/// `p` with a leading `./` (or `.\` on Windows) dropped, as `fd` prints it. `.` alone is the
+/// current-directory component, which `fd`'s own `strip_prefix(".")` turns into the empty path.
+@inline
+priv fn strip_dot_slash_slice(p: [u8]) -> [u8] {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if p.len >= 2u64 && p[0u64] == '.' && std.path.is_sep_in(flavor, p[1u64]) { return p[2u64..p.len] }
+    if p.len == 1u64 && p[0u64] == '.' { return b"" }
+    p
+}
+
+/// Appends `p` without its extension (`fd`'s `{.}`) into `out`, built as `fd` builds it: the parent and
+/// the stem rejoined, then a leading `./` (or `.\` on Windows) dropped. A stem of `.` is the
+/// current-directory component, which normalizes away, so `..dots` gives `""` and `dir/..dots` gives
+/// `dir`. With `sep_on`, each separator is written as `sep_repl`.
+priv fn push_no_ext_bytes(p: [u8], sep_on: bool, sep_repl: [u8], mut out: std.bytes.Bytes) {
+    let dir: [u8] = dir_slice_bytes(p)
+    let stem: [u8] = stem_leaf_slice(base_slice_bytes(p))
+    if stem.len == 1u64 && stem[0u64] == '.' {
+        push_mapped(mut out, strip_dot_slash_slice(dir), sep_on, sep_repl)
+        return
+    }
+    if dir.len == 1u64 && dir[0u64] == '.' {
+        push_mapped(mut out, stem, sep_on, sep_repl)
+        return
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let d_trim: [u8] = strip_dot_slash_slice(dir)
+    if d_trim.len > 0u64 { push_mapped(mut out, d_trim, sep_on, sep_repl) }
+    if dir.len > 0u64 && !std.path.is_sep_in(flavor, dir[dir.len - 1u64]) {
+        if sep_on { out.push_bytes(sep_repl) } else {
+            let sep: u8 = match last_sep_of(p) { .Some(i) => p[i], .None => sep_of(flavor) }
+            out.push_byte(sep)
+        }
+    }
+    push_mapped(mut out, stem, sep_on, sep_repl)
+}

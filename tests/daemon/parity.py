@@ -56,7 +56,7 @@ def start(binary, home, python=False, replies=None):
             OPENCODE_API_KEY="test-key",
             YOKE_OPENCODE_GO_BASE_URL=f"http://127.0.0.1:{port}",
         ) as p:
-            path = home / (".yoke" if python else ".yoke-blood") / "daemon.json"
+            path = home / (".yoke" if python else ".byoke") / "daemon.json"
             for _ in range(250):
                 if p.poll() is not None:
                     raise RuntimeError(f"server exited {p.returncode}")

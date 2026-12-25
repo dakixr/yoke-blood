@@ -1,12 +1,14 @@
-# Working on yoke-blood
+# Working on byoke
 
 This is a port of Python Yoke (https://github.com/dakixr/yoke) to Blood 0.0.23.
 Python Yoke is the specification: read its source and `src/yoke/docs` before
-porting a feature, and match its behavior and its provider-visible text.
+porting a feature. Preserve shared behavior and provider-visible text except for
+Byoke’s shorter instructions and schemas, session identity, native search
+diagnostics and additional capabilities.
 
 ## Rules
 
-- Never write to `~/.yoke`. Data goes in `~/.yoke-blood`.
+- Never write to `~/.yoke`. Data goes in `~/.byoke`.
 - All HTTP that leaves the machine goes through `http.HttpStream` with
   `ossl.Live`. `http.Client`, `ClientFetch` and `Client.Reactor` use Blood's
   unaudited TLS, so do not use them.
@@ -33,6 +35,9 @@ porting a feature, and match its behavior and its provider-visible text.
 | `pkg/store` | `store` | Session database, session tree, input queue, handoffs, import from Yoke |
 | `app` | `app` | Command line |
 | `pkg/cli` | `cli` | Terminal UI. Talks to the agent only through `cli.Backend` |
+| `pkg/desktop` | `desktop` | Native macOS window and Byoke.app actions |
+| `pkg/nativeclient` | `nativeclient` | Native client transport, models and daemon operations |
+| `pkg/bfd`, `pkg/bgrep` | `bfd`, `bgrep` | Vendored Blood search engines |
 | `pkg/daemon` | `daemon` | Per-user daemon, HTTP API, embedded web UI, one worker process per turn |
 | `pkg/attach` | `attach` | `cli.Backend` and headless turns over the daemon's HTTP API |
 | `tools/fetch` | `fetch` | TLS test program |
@@ -50,15 +55,18 @@ run the compiler, set `YOKE_BUILD_HOST` to a Mac that can:
 
 ```sh
 scripts/remote.sh blood check                       # type-check there
-scripts/build_linux.sh app.main build/yoke-blood    # cross-build and copy back
+scripts/build_linux.sh app.main build/byoke    # cross-build and copy back
 ```
 
 `YOKE_BUILD_DIR` picks the directory on the build host. Use your own when
 someone else is building.
 
-`tests/parity/run.sh YOKE YOKE_BLOOD` runs both programs against a scripted
+`tests/parity/run.sh YOKE BYOKE` runs both programs against a scripted
 model and compares every request they send. Run it after any change to
-messages, tools or providers. Add a scenario when you port a tool. Scenarios
+messages, tools or providers. Pass `--port` as the third argument to check Byoke's own
+assets and compare the shared contract with Python, including parameter
+constraints, messages and tool results. The default comparison remains strict.
+Add a scenario when you port a tool. Scenarios
 cannot reach the internet: `pages.py` holds the web pages they see, and host
 names lead to the local test server. This needs Linux and a C compiler. Use a
 Yoke with markitdown 0.1.9 or newer; older versions convert some HTML differently.
@@ -86,7 +94,7 @@ python3 tests/cli/compare_ui.py slow 80x24 120x40    # same keys, screens side b
 python3 tests/cli/compare_markdown.py PYTHON_OF_YOKE build/uidemo
 ```
 
-`python3 tests/bench/bench.py YOKE YOKE_BLOOD` compares speed and memory on
+`python3 tests/bench/bench.py YOKE BYOKE` compares speed and memory on
 scripted work. Close other heavy programs first.
 
 `tests/attach` checks `pkg/attach` against Python Yoke's daemon. See its README.

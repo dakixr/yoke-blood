@@ -1,0 +1,20 @@
+namespace desktop
+
+test "session changes preserve unfinished prompts and clear peer recipients" {
+    let a=nativeclient.Snapshot {session:nativeclient.Session {id:"a"}}
+    let b=nativeclient.Snapshot {session:nativeclient.Session {id:"b"}}
+    let s=State {data:a.clone(),draft:"unfinished",panel:"inbox",peer:"other",note:"private"}
+    set_session(mut s,b.clone())
+    assert s.draft=="" && s.note=="" && s.peer=="" && s.panel==""
+    s.draft="second"
+    set_session(mut s,move a)
+    assert s.draft=="unfinished"
+    set_session(mut s,move b)
+    assert s.draft=="second"
+}
+
+test "sidebar clipping preserves Unicode boundaries" {
+    assert compact("a😀b",3)=="a…"
+    assert compact("one\ntwo",10)=="one two"
+    assert workspace("/tmp/notes")=="notes"
+}

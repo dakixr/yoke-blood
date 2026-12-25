@@ -3,7 +3,7 @@ namespace cli
 
 /// The path of a file with the clipboard's image, None when it holds none, or why it cannot be read.
 pub fn clipboard_image() -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let path = "/tmp/yoke-clipboard-${std.sys.Process.pid()}-${std.perf.now_ns()}.png"
+    let path = "/tmp/byoke-clipboard-${std.sys.Process.pid()}-${std.perf.now_ns()}.png"
     let quoted = "'$path'"
     let script: str = if std.os.target() is .MacOs {
         "osascript -e 'set f to open for access POSIX file \"$path\" with write permission' -e 'write (the clipboard as «class PNGf») to f' -e 'close access f' 2>/dev/null"

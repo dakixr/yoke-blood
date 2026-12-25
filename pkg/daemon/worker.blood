@@ -22,6 +22,7 @@ priv fn serialized(m: yoke.Message) -> str {
         } })
         return yoke.Obj.new().str("role",m.role.name()).raw("content",yoke.json_list(parts)).bool("tool_context",m.tool_context).done()
     }
+    if m.role==.User && m.tool_context { return yoke.Obj.new().str("role","user").str("content",m.content).bool("tool_context",true).done() }
     store.message_json(m,store.Extra {phase:m.phase.clone(),reasoning_signature:m.reasoning_signature.clone()})
 }
 priv fn unpack(item: std.json.Value) -> yoke.Message fails { store.Error } {
@@ -53,7 +54,7 @@ priv fn work() -> u8 needs { Net, yoke.TurnNeeds, std.sys.Env, std.sys.Stdio, st
         emit(yoke.Obj.new().raw("status","${result.status}").str("body",result.body).done())
         return 0
     }
-    let s = prepare(job) ?? return 1
+    let s = prepare(job, std.os.self_path() ?? "") ?? return 1
     let hold = std.sys.Signals.open([.Int, .Term, .Hup]) ?? return 1
     let code = scope {
         let token = std.tasks.scope_token()
@@ -100,7 +101,7 @@ priv fn wait_readable(fd: std.os.BorrowedFd) needs { std.sys.Poll, std.sys.Clock
 priv fn title_reply(s: yoke.Session,messages: Vec<yoke.Message>) -> yoke.Reply
     needs { yoke.TurnNeeds,yoke.Model,std.sys.Random,std.sys.Env } fails { yoke.ProviderError } {
     if s.provider.name!="codex" { return yoke.Model.request(messages,"",{ _ => () })? }
-    let config=codex.Config.from_env("${s.workspace.home}/.yoke-blood",.Some(s.provider.model.clone()),s.provider.effort,{ key => std.sys.Env.var(key) })?
+    let config=codex.Config.from_env("${s.workspace.home}/.byoke",.Some(s.provider.model.clone()),s.provider.effort,{ key => std.sys.Env.var(key) })?
     let client=codex.open(config)?
     defer codex.Client.close(move client)
     codex.complete(mut client,messages,"",{ _ => () })?
@@ -129,6 +130,7 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value) -> u8
     // Reinsert the previous tail for a continuation, keeping the suffix boundary.
     let input = if yoke.flag(job,"continuation") { s.messages.pop() ?? return 1 }
         else { with_files(s.workspace.home,prompt,job.get("attachments") ?? .Null) ?? return 1 }
+    if yoke.flag(job,"internal") { input.tool_context=true }
     let iteration: u64 = 1
     let response: str = ""
     let window=std.num.max(2,s.provider.context_window)
@@ -137,6 +139,13 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value) -> u8
     let result = scope {
         let token=std.tasks.scope_token()
         let watcher=fork { watch_cancel(turn,token) }
+        if yoke.flag(job,"cold") {
+            if yoke.cold_compact(mut s) {
+                emit(yoke.Obj.new().str("event","session.context.compacted").str("reason","cold").done())
+            } else {
+                emit(yoke.Obj.new().str("event","session.notice").str("message","Cold compaction skipped. Continuing with the original context.").done())
+            }
+        }
         let answer=try yoke.run_message(mut s,input,{ e =>
         if e is .Request {count,estimate} {
             if iteration>1 {
@@ -144,7 +153,7 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value) -> u8
                 emit(yoke.Obj.new().str("event","session.context.updated").str("reason","tool_results").str("accounting_source","estimate")
                     .raw("iteration","${iteration-1}").raw("message_count","$count").raw("input_tokens","$estimate")
                     .raw("estimated_input_tokens","$estimate").raw("total_with_reserve","$total").raw("estimated_total_with_reserve","$total")
-                    .raw("max_total_tokens","$window").raw("usage_percent","${(estimate*100+window/2)/window}").done())
+                    .raw("compaction_input_tokens","${yoke.budget(window).input*95/100}").raw("max_total_tokens","$window").raw("usage_percent","${(estimate*100+window/2)/window}").done())
             }
             emit(yoke.Obj.new().str("event","session.model.started").raw("iteration","$iteration").raw("message_count","$count").done())
         }
@@ -197,7 +206,7 @@ priv fn dispatch(mut session: yoke.Session, mut job: std.json.Value,manager: mcp
     let p = session.provider.clone()
     try {
         if p.name == "codex" {
-            let config = codex.Config.from_env("${session.workspace.home}/.yoke-blood", .Some(p.model.clone()), p.effort, { key => std.sys.Env.var(key) })?
+            let config = codex.Config.from_env("${session.workspace.home}/.byoke", .Some(p.model.clone()), p.effort, { key => std.sys.Env.var(key) })?
             config.session_id = .Some(p.session_id.clone())
             let client = codex.open(config)?
             let state = std.sync.Mutex.new<codex.Client>(move client)
@@ -215,17 +224,17 @@ priv fn dispatch(mut session: yoke.Session, mut job: std.json.Value,manager: mcp
     }
 }
 
-priv fn prepare(job: std.json.Value) -> Option<yoke.Session> needs { Net,yoke.TurnNeeds,std.sys.Env } {
+priv fn prepare(job: std.json.Value, binary: str) -> Option<yoke.Session> needs { Net,yoke.TurnNeeds,std.sys.Env } {
     let id = field(job,"id")
     let root = field(job,"root")
     let home = std.sys.Env.var("HOME") ?? return .None
-    let files: Vec<str> = ["$home/.yoke-blood/config.json"]
+    let files: Vec<str> = ["$home/.byoke/config.json"]
     let dirs: Vec<str> = []
     if Net.project(root)!=0 {
         files.push("$root/.yoke/config.json")
         dirs.push("$root/.yoke/skills")
     }
-    dirs.push("$home/.yoke-blood/skills")
+    dirs.push("$home/.byoke/skills")
     let config = yoke.load_config(files) ?? return .None
     if job.get_view("policy") is .Some(policy) {
         if policy is .Object {keys,..} {
@@ -235,12 +244,12 @@ priv fn prepare(job: std.json.Value) -> Option<yoke.Session> needs { Net,yoke.Tu
     let provider = yoke.opt_str(job,"provider") ?? "opencode-go"
     let model = yoke.opt_str(job,"model") ?? default_model(provider)
     let selected = upstream.find_model(available_models(home,provider),provider,model) ?? return .None
-    let path = std.sys.Env.var("PATH") ?? ""
     let tools = yoke.choose_tools(config,yoke.ToolContext {
-        model:model.clone(),images:selected.images,media:provider=="codex" && model==yoke.ASTRA,generation:provider=="codex",rg:yoke.find_search_binary("rg",path).is_some(),fd:yoke.find_search_binary("fd",path).is_some(),
+        cooperation:true,model:model.clone(),images:selected.images,media:provider=="codex" && model==yoke.ASTRA,generation:provider=="codex",rg:true,fd:true,
     })
     let (skills,_) = yoke.find_skills(dirs)
-    let preamble = yoke.preamble(root,"$home/.yoke-blood","https://github.com/dakixr/yoke-blood")
+    let preamble = yoke.preamble(root,"$home/.byoke","https://github.com/dakixr/byoke")
+    preamble.push(yoke.Message.system("Current session ID: $id"))
     preamble.append_move(tools.messages.clone())
     if skills.len()>0 {
         preamble.push(yoke.skill_list(skills))
@@ -264,7 +273,7 @@ priv fn prepare(job: std.json.Value) -> Option<yoke.Session> needs { Net,yoke.Tu
     }
     let url = if models(provider).len()==0 { field(gateway,"base_url") } else if provider=="zai" { std.sys.Env.var("YOKE_ZAI_BASE_URL") ?? "https://api.z.ai/api/coding/paas/v4" }
         else { std.sys.Env.var("YOKE_OPENCODE_GO_BASE_URL") ?? "https://opencode.ai/zen/go/v1" }
-    let workspace = yoke.Workspace { root,home,shell:std.sys.Env.var("YOKE_SHELL") ?? std.sys.Env.var("SHELL") ?? "/bin/bash",session_id:id.clone() }
+    let workspace = yoke.Workspace { root,home,search_binary:binary.clone(),shell:std.sys.Env.var("YOKE_SHELL") ?? std.sys.Env.var("SHELL") ?? "/bin/bash",session_id:id.clone() }
     if (try mcpclient.load(workspace,overrides(job.get("mcp") ?? .Null))) is .Ok(mc) {
         if mc.catalog() is .Some(message) {
             if config.allows("mcp","mcp_inspect") { preamble.push(message.clone()) }
@@ -306,7 +315,7 @@ priv fn jobs(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclie
         let code=provide { Human(move mode,move handle) } { execute(mut session,job) }
         if code!=0 { emit(yoke.Obj.new().str("event","failed").done()) }
         job=std.json.Value.parse(read_line()) ?? return 0
-        let fresh = prepare(job) ?? return 1
+        let fresh = prepare(job, session.workspace.search_binary) ?? return 1
         let a=session.provider
         let b=fresh.provider
         let changed=a.name!=b.name || a.model!=b.model || a.effort!=b.effort || a.base_url!=b.base_url || a.api_key!=b.api_key

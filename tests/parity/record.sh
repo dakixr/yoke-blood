@@ -4,7 +4,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 scenario=$1 out=$2; shift 2
 rm -rf "$out"; mkdir -p "$out/run"; out=$(cd "$out" && pwd)
-work=/tmp/yoke-parity/$(basename "$out"); rm -rf "$work"; mkdir -p "$work/home/.yoke" "$work/home/.yoke-blood" "$work/project"
+work=/tmp/yoke-parity/$(basename "$out"); rm -rf "$work"; mkdir -p "$work/home/.yoke" "$work/home/.byoke" "$work/project"
 chmod 700 "$out/run"
 printf 'alpha\nbeta\ngamma\n' >"$work/project/notes.txt"
 printf 'Use short sentences.\n' >"$work/project/AGENTS.md"
@@ -17,7 +17,7 @@ head -c 60000 /dev/zero | tr '\0' 'x' >"$work/project/src/wide.txt"
 ln -s notes.txt "$work/project/link.txt"
 python3 "$here/fixtures.py" "$work/project"
 mkdir "$work/home/.yoke/providers"; cp "$here/gateway.py" "$work/home/.yoke/providers/"
-for d in .yoke .yoke-blood; do echo '{"capabilities":{"shell":"allow"}}' >"$work/home/$d/config.json"; done
+for d in .yoke .byoke; do echo '{"capabilities":{"shell":"allow"}}' >"$work/home/$d/config.json"; done
 python3 - "$scenario" "$work/project/.yoke/config.json" <<'PY'
 import json, sys
 scenario = json.load(open(sys.argv[1]))
@@ -33,7 +33,7 @@ trap 'kill $server 2>/dev/null' EXIT
 until [ -s "$out/port" ]; do sleep 0.02; done
 read -r port tls <"$out/port"
 # Match gateway.py with the Blood catalog's custom endpoint.
-printf '{"capabilities":{"shell":"allow"},"providers":{"gateway":{"base_url":"http://127.0.0.1:%s","api_key_env":"OPENCODE_API_KEY","model":"gpt-test","efforts":["high","low"],"images":true}}}\n' "$port" >"$work/home/.yoke-blood/config.json"
+printf '{"capabilities":{"shell":"allow"},"providers":{"gateway":{"base_url":"http://127.0.0.1:%s","api_key_env":"OPENCODE_API_KEY","model":"gpt-test","efforts":["high","low"],"images":true}}}\n' "$port" >"$work/home/.byoke/config.json"
 # Python Yoke's daemon drops LD_PRELOAD, but it imports the plugins in ~/.yoke.
 cat >"$work/home/.yoke/offline.py" <<PY
 import socket

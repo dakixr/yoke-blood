@@ -8,7 +8,7 @@ At the program root provide `std.sys.Host`, `std.tasks.PoolTasks`, `std.os.Libc`
 
 - `load(workspace, policy = [])` returns the sorted effective servers and
   loaded paths. Paths in the workspace should be absolute. An entry in
-  `~/.yoke-blood/mcp.json` replaces its namesake in `~/.yoke/mcp.json`.
+  `~/.byoke/mcp.json` replaces its namesake in `~/.yoke/mcp.json`.
   The workspace's `.yoke/mcp.json` has the final say.
 - When the MCP capability is allowed, register the two tools in
   `DEFINITIONS` if `config.catalog()` returns a message. Include that message

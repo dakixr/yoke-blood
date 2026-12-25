@@ -3,13 +3,11 @@
   "type": "function",
   "function": {
    "name": "read",
-   "description": "Read a UTF-8 text file. Relative paths resolve from the configured root. Defaults to the first 150 lines when limit is omitted. Use offset/limit to continue. Output is truncated to 2000 lines or 50KB.",
+   "description": "Read UTF-8 lines, 150 by default. Page with offset and limit.",
    "parameters": {
-    "description": "Tool that reads a text file from the workspace.",
     "properties": {
      "path": {
       "minLength": 1,
-      "title": "Path",
       "type": "string"
      },
      "offset": {
@@ -22,8 +20,7 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "title": "Offset"
+      "default": null
      },
      "limit": {
       "anyOf": [
@@ -35,14 +32,12 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "title": "Limit"
+      "default": null
      }
     },
     "required": [
      "path"
     ],
-    "title": "ReadTool",
     "type": "object"
    }
   }
@@ -51,19 +46,16 @@
   "type": "function",
   "function": {
    "name": "edit",
-   "description": "Edit a text file. Use oldText/newText for one exact replacement, edits for multiple exact replacements applied in order, or newText without oldText to replace the entire file. Use occurrence to target a specific repeated match or replaceAll for every exact match. Missing files are created only for whole-file replacement.",
+   "description": "Replace exact text, apply edits in order, or delete a file.",
    "parameters": {
     "$defs": {
      "ReplaceEdit": {
-      "description": "A single old-text to new-text replacement operation.",
       "properties": {
        "oldText": {
         "minLength": 1,
-        "title": "Oldtext",
         "type": "string"
        },
        "newText": {
-        "title": "Newtext",
         "type": "string"
        },
        "occurrence": {
@@ -76,12 +68,10 @@
           "type": "null"
          }
         ],
-        "default": null,
-        "title": "Occurrence"
+        "default": null
        },
        "replaceAll": {
         "default": false,
-        "title": "Replaceall",
         "type": "boolean"
        }
       },
@@ -89,15 +79,12 @@
        "oldText",
        "newText"
       ],
-      "title": "ReplaceEdit",
       "type": "object"
      }
     },
-    "description": "Tool that edits a text file using exact text replacements.",
     "properties": {
      "path": {
       "minLength": 1,
-      "title": "Path",
       "type": "string"
      },
      "oldText": {
@@ -110,8 +97,7 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "title": "Oldtext"
+      "default": null
      },
      "newText": {
       "anyOf": [
@@ -122,8 +108,7 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "title": "Newtext"
+      "default": null
      },
      "occurrence": {
       "anyOf": [
@@ -135,31 +120,26 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "title": "Occurrence"
+      "default": null
      },
      "replaceAll": {
       "default": false,
-      "title": "Replaceall",
       "type": "boolean"
      },
      "edits": {
       "items": {
        "$ref": "#/$defs/ReplaceEdit"
       },
-      "title": "Edits",
       "type": "array"
      },
      "deleteFile": {
       "default": false,
-      "title": "Deletefile",
       "type": "boolean"
      }
     },
     "required": [
      "path"
     ],
-    "title": "EditTool",
     "type": "object"
    }
   }
@@ -168,27 +148,22 @@
   "type": "function",
   "function": {
    "name": "write",
-   "description": "Write UTF-8 text content to a file under the workspace root. Set overwrite=true to replace an existing file. Set createDirs=true to create missing parent directories.",
+   "description": "Write UTF-8 text. Set overwrite to replace an existing file.",
    "parameters": {
-    "description": "Write a UTF-8 text file in the workspace.",
     "properties": {
      "path": {
       "minLength": 1,
-      "title": "Path",
       "type": "string"
      },
      "content": {
-      "title": "Content",
       "type": "string"
      },
      "overwrite": {
       "default": false,
-      "title": "Overwrite",
       "type": "boolean"
      },
      "createDirs": {
       "default": false,
-      "title": "Createdirs",
       "type": "boolean"
      }
     },
@@ -196,7 +171,6 @@
      "path",
      "content"
     ],
-    "title": "WriteTool",
     "type": "object"
    }
   }
@@ -205,20 +179,17 @@
   "type": "function",
   "function": {
    "name": "apply_patch",
-   "description": "Apply a codex-style patch to files in the workspace. Provide the full patch text in `input` using the `*** Begin Patch` / `*** End Patch` envelope.",
+   "description": "Apply a workspace patch.",
    "parameters": {
-    "description": "Tool that applies codex-style file patches inside the workspace.",
     "properties": {
      "input": {
       "minLength": 1,
-      "title": "Input",
       "type": "string"
      }
     },
     "required": [
      "input"
     ],
-    "title": "ApplyPatchTool",
     "type": "object"
    }
   }
@@ -227,7 +198,7 @@
   "type": "function",
   "function": {
    "name": "command_exec",
-   "description": "Run either a shell command or direct argv process, returning output and a retained session ID. Auto uses the host's normal initial completion wait; background returns promptly for concurrent or interactive work. Use process_read with the returned opaque cursor to wait or read remaining output, process_input to send stdin, and process_cancel to stop work. Shell commands default to PowerShell on Windows.",
+   "description": "Run cmd in a shell or argv directly. Use background for long jobs, tty for interaction. Read retained output with process_read.",
    "parameters": {
     "additionalProperties": false,
     "anyOf": [
@@ -242,16 +213,13 @@
       ]
      }
     ],
-    "description": "Run exactly one shell command or direct argv process.",
     "properties": {
      "mode": {
       "default": "auto",
-      "description": "auto uses the host's normal initial completion wait. background returns a process handle immediately for interactive or deliberately concurrent work. Use process_read(wait_ms=...) to choose longer waits after a handle exists.",
       "enum": [
        "auto",
        "background"
       ],
-      "title": "Mode",
       "type": "string"
      },
      "max_output_tokens": {
@@ -265,9 +233,7 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "description": "Approximate output budget. Remaining output stays pageable through cursor.",
-      "title": "Max Output Tokens"
+      "default": null
      },
      "cmd": {
       "anyOf": [
@@ -279,9 +245,7 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "description": "Shell command to execute. Mutually exclusive with argv.",
-      "title": "Cmd"
+      "default": null
      },
      "argv": {
       "anyOf": [
@@ -296,9 +260,7 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "description": "Direct process arguments. Bypasses shell parsing and is mutually exclusive with cmd.",
-      "title": "Argv"
+      "default": null
      },
      "workdir": {
       "anyOf": [
@@ -309,14 +271,10 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "description": "Working directory. Defaults to the workspace root.",
-      "title": "Workdir"
+      "default": null
      },
      "tty": {
       "default": false,
-      "description": "Allocate a PTY for interactive terminal input.",
-      "title": "Tty",
       "type": "boolean"
      },
      "shell": {
@@ -328,18 +286,13 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "description": "Shell executable. Defaults to the user's shell.",
-      "title": "Shell"
+      "default": null
      },
      "login": {
       "default": true,
-      "description": "Use login shell semantics for cmd where supported.",
-      "title": "Login",
       "type": "boolean"
      }
     },
-    "title": "ExecCommandTool",
     "type": "object"
    }
   }
@@ -348,19 +301,16 @@
   "type": "function",
   "function": {
    "name": "python_exec",
-   "description": "Execute arbitrary Python code with the current Python interpreter in the workspace root. Auto uses the host's normal initial completion wait; background returns promptly. Use process_read with the returned opaque cursor to wait or read remaining output, and process_input to send stdin. Child subprocesses can call `python` or `python3` to use the same interpreter/venv.",
+   "description": "Run Python in the workspace. Background mode returns a process handle.",
    "parameters": {
     "additionalProperties": false,
-    "description": "Execute Python code with yoke's current interpreter.",
     "properties": {
      "mode": {
       "default": "auto",
-      "description": "auto uses the host's normal initial completion wait. background returns a process handle immediately for interactive or deliberately concurrent work. Use process_read(wait_ms=...) to choose longer waits after a handle exists.",
       "enum": [
        "auto",
        "background"
       ],
-      "title": "Mode",
       "type": "string"
      },
      "max_output_tokens": {
@@ -374,13 +324,10 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "description": "Approximate output budget. Remaining output stays pageable through cursor.",
-      "title": "Max Output Tokens"
+      "default": null
      },
      "code": {
       "minLength": 1,
-      "title": "Code",
       "type": "string"
      },
      "python_executable": {
@@ -392,21 +339,17 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "description": "Optional Python executable to use for this call instead of yoke's current interpreter or active virtual environment.",
-      "title": "Python Executable"
+      "default": null
      },
      "timeout": {
       "default": 180,
       "minimum": 1,
-      "title": "Timeout",
       "type": "integer"
      }
     },
     "required": [
      "code"
     ],
-    "title": "PythonExecTool",
     "type": "object"
    }
   }
@@ -415,20 +358,16 @@
   "type": "function",
   "function": {
    "name": "process_input",
-   "description": "Send nonempty chars to process stdin, then collect output for a short response window. Use process_read for waiting or polling. Pass the last returned cursor to avoid repeating output; without it, read from the earliest retained output. Never retry input solely because a read failed.",
+   "description": "Send nonempty chars to a running process and read output.",
    "parameters": {
     "additionalProperties": false,
-    "description": "Send stdin and collect the bounded immediate response without polling.",
     "properties": {
      "session_id": {
       "minimum": 1,
-      "title": "Session Id",
       "type": "integer"
      },
      "chars": {
-      "description": "Nonempty stdin text. Use process_read for empty polling.",
       "minLength": 1,
-      "title": "Chars",
       "type": "string"
      },
      "cursor": {
@@ -443,16 +382,12 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "description": "Opaque continuation returned by the previous result for this session. Omit it to read retained history from the beginning.",
-      "title": "Cursor"
+      "default": null
      },
      "wait_ms": {
       "default": 250,
-      "description": "Maximum response window after writing; returns earlier on exit. Not a process timeout.",
       "maximum": 5000,
       "minimum": 0,
-      "title": "Wait Ms",
       "type": "integer"
      },
      "max_output_tokens": {
@@ -466,15 +401,13 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "title": "Max Output Tokens"
+      "default": null
      }
     },
     "required": [
      "session_id",
      "chars"
     ],
-    "title": "ProcessInputTool",
     "type": "object"
    }
   }
@@ -483,16 +416,14 @@
   "type": "function",
   "function": {
    "name": "process_read",
-   "description": "Read retained process output. By default wait up to 60000 ms for ALL selected processes to finish, ignoring intermediate logs. Increase wait_ms for long-running jobs. Use until='output_or_completion' for interactive output from ANY selected process, or wait_ms=0 for a snapshot. Follow returned cursors while running or has_more_output, including after exit. Reads never consume shared output, send input, or stop a process.",
+   "description": "Read retained output by session and cursor. Waits for all selected processes by default.",
    "parameters": {
     "$defs": {
      "ProcessCursor": {
       "additionalProperties": false,
-      "description": "One process identity plus an opaque retained-output continuation token.",
       "properties": {
        "session_id": {
         "minimum": 1,
-        "title": "Session Id",
         "type": "integer"
        },
        "cursor": {
@@ -507,20 +438,16 @@
           "type": "null"
          }
         ],
-        "default": null,
-        "description": "Opaque continuation returned by a previous process result. Omit it to read from the earliest retained output for this session.",
-        "title": "Cursor"
+        "default": null
        }
       },
       "required": [
        "session_id"
       ],
-      "title": "ProcessCursor",
       "type": "object"
      }
     },
     "additionalProperties": false,
-    "description": "Read retained output with one bounded completion-first batch wait.",
     "properties": {
      "sessions": {
       "items": {
@@ -528,40 +455,32 @@
       },
       "maxItems": 16,
       "minItems": 1,
-      "title": "Sessions",
       "type": "array"
      },
      "until": {
       "default": "completion",
-      "description": "completion waits for ALL selected processes to finish. output_or_completion returns when ANY has unread output or finishes.",
       "enum": [
        "completion",
        "output_or_completion"
       ],
-      "title": "Until",
       "type": "string"
      },
      "wait_ms": {
       "default": 60000,
-      "description": "Maximum wait, not a process timeout. Increase for long-running work. Zero returns a snapshot immediately; expiry never stops a process.",
       "maximum": 3600000,
       "minimum": 0,
-      "title": "Wait Ms",
       "type": "integer"
      },
      "max_bytes": {
       "default": 32000,
-      "description": "Total UTF-8 output bytes across the batch, shared evenly. Does not shorten completion waits. Follow cursors for remaining output.",
       "maximum": 64000,
       "minimum": 1024,
-      "title": "Max Bytes",
       "type": "integer"
      }
     },
     "required": [
      "sessions"
     ],
-    "title": "ProcessReadTool",
     "type": "object"
    }
   }
@@ -570,21 +489,18 @@
   "type": "function",
   "function": {
    "name": "process_cancel",
-   "description": "Terminate one owned process tree. Finished retained sessions are safe to cancel again. Final output stays available through process_read.",
+   "description": "Terminate an owned process tree.",
    "parameters": {
     "additionalProperties": false,
-    "description": "Explicitly terminate one process and retain its final output for inspection.",
     "properties": {
      "session_id": {
       "minimum": 1,
-      "title": "Session Id",
       "type": "integer"
      }
     },
     "required": [
      "session_id"
     ],
-    "title": "ProcessCancelTool",
     "type": "object"
    }
   }
@@ -593,13 +509,10 @@
   "type": "function",
   "function": {
    "name": "view_img",
-   "description": "Attach an image from disk into the conversation context so the model can inspect it natively. Use this when an image file exists locally and should become part of the multimodal context.",
+   "description": "Inspect an image from disk.",
    "parameters": {
-    "description": "Attach a local image into the next conversation context turn.",
     "properties": {
      "path": {
-      "description": "Path to a local image file on disk",
-      "title": "Path",
       "type": "string"
      },
      "caption": {
@@ -611,15 +524,12 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "description": "Optional text to include alongside the attached image so the model can reference why it was attached",
-      "title": "Caption"
+      "default": null
      }
     },
     "required": [
      "path"
     ],
-    "title": "ViewImgTool",
     "type": "object"
    }
   }
@@ -628,14 +538,12 @@
   "type": "function",
   "function": {
    "name": "web_fetch",
-   "description": "Fetch a URL and return readable text. Defaults to the first 20,000 characters. Use offset and limit to continue. Set mode='raw' to read the unprocessed response text.",
+   "description": "Fetch readable text from a URL. Page with offset and limit.",
    "parameters": {
-    "description": "Fetch and page through a readable representation of a URL.",
     "properties": {
      "url": {
       "maxLength": 4096,
       "minLength": 1,
-      "title": "Url",
       "type": "string"
      },
      "mode": {
@@ -644,34 +552,29 @@
        "main_content",
        "raw"
       ],
-      "title": "Mode",
       "type": "string"
      },
      "offset": {
       "default": 1,
       "minimum": 1,
-      "title": "Offset",
       "type": "integer"
      },
      "limit": {
       "default": 20000,
       "maximum": 50000,
       "minimum": 1,
-      "title": "Limit",
       "type": "integer"
      },
      "timeout_s": {
       "default": 30,
       "maximum": 180,
       "minimum": 1,
-      "title": "Timeout S",
       "type": "integer"
      }
     },
     "required": [
      "url"
     ],
-    "title": "WebFetchTool",
     "type": "object"
    }
   }
@@ -680,34 +583,29 @@
   "type": "function",
   "function": {
    "name": "web_search",
-   "description": "Run a quick keyless web search and return raw result links/snippets. Use web_research for synthesized multi-source answers.",
+   "description": "Search the web for links and snippets.",
    "parameters": {
-    "description": "Run a keyless web search and return links and snippets.",
     "properties": {
      "query": {
       "minLength": 1,
-      "title": "Query",
       "type": "string"
      },
      "max_results": {
       "default": 10,
       "maximum": 50,
       "minimum": 1,
-      "title": "Max Results",
       "type": "integer"
      },
      "timeout_s": {
       "default": 30,
       "maximum": 180,
       "minimum": 1,
-      "title": "Timeout S",
       "type": "integer"
      }
     },
     "required": [
      "query"
     ],
-    "title": "WebSearchTool",
     "type": "object"
    }
   }
@@ -716,20 +614,17 @@
   "type": "function",
   "function": {
    "name": "web_research",
-   "description": "Research a question by searching the web, fetching top sources, and returning concise evidence with links.",
+   "description": "Search and synthesize a sourced answer.",
    "parameters": {
-    "description": "Search and fetch top sources into an agent-ready research brief.",
     "properties": {
      "question": {
       "minLength": 1,
-      "title": "Question",
       "type": "string"
      }
     },
     "required": [
      "question"
     ],
-    "title": "WebResearchTool",
     "type": "object"
    }
   }
@@ -738,27 +633,22 @@
   "type": "function",
   "function": {
    "name": "rg",
-   "description": "Search file contents or list files using typed ripgrep options. Do not write shell pipelines here. Use limit/sort for bounded results and command_exec for shell composition or command execution.",
+   "description": "Search file contents. Supply patterns, paths and filters separately.",
    "parameters": {
     "additionalProperties": false,
-    "description": "Search file contents or list files using typed ripgrep semantics.",
     "properties": {
      "patterns": {
-      "description": "Regex or literal search patterns. Required except in mode='files'. Multiple patterns are ORed, matching repeated rg -e arguments.",
       "items": {
        "type": "string"
       },
       "maxItems": 32,
-      "title": "Patterns",
       "type": "array"
      },
      "paths": {
-      "description": "Files or directories to search. Relative paths resolve from root_dir. When empty, search root_dir itself.",
       "items": {
        "type": "string"
       },
       "maxItems": 32,
-      "title": "Paths",
       "type": "array"
      },
      "root_dir": {
@@ -770,38 +660,30 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "description": "Directory in which ripgrep runs. It must be a directory. Use paths for individual files. Relative values resolve from the workspace root.",
-      "title": "Root Dir"
+      "default": null
      },
      "mode": {
       "default": "matches",
-      "description": "Result mode: structured matches, all files, files containing a match, or per-file match counts.",
       "enum": [
        "matches",
        "files",
        "files_with_matches",
        "count"
       ],
-      "title": "Mode",
       "type": "string"
      },
      "globs": {
-      "description": "Include or exclude globs, including negative globs such as !vendor/**.",
       "items": {
        "type": "string"
       },
       "maxItems": 32,
-      "title": "Globs",
       "type": "array"
      },
      "types": {
-      "description": "Ripgrep file types such as py, js, rust, or md.",
       "items": {
        "type": "string"
       },
       "maxItems": 16,
-      "title": "Types",
       "type": "array"
      },
      "case": {
@@ -811,47 +693,39 @@
        "insensitive",
        "smart"
       ],
-      "title": "Case",
       "type": "string"
      },
      "matching": {
       "default": "regex",
-      "description": "Regex, fixed-string, or whole-word matching.",
       "enum": [
        "regex",
        "fixed",
        "word"
       ],
-      "title": "Matching",
       "type": "string"
      },
      "pcre2": {
       "default": false,
-      "title": "Pcre2",
       "type": "boolean"
      },
      "multiline": {
       "default": false,
-      "title": "Multiline",
       "type": "boolean"
      },
      "invert": {
       "default": false,
-      "title": "Invert",
       "type": "boolean"
      },
      "context_before": {
       "default": 0,
       "maximum": 500,
       "minimum": 0,
-      "title": "Context Before",
       "type": "integer"
      },
      "context_after": {
       "default": 0,
       "maximum": 500,
       "minimum": 0,
-      "title": "Context After",
       "type": "integer"
      },
      "max_matches_per_file": {
@@ -865,29 +739,23 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "title": "Max Matches Per File"
+      "default": null
      },
      "only_matching": {
       "default": false,
-      "description": "Return one structured item per submatch instead of the containing line.",
-      "title": "Only Matching",
       "type": "boolean"
      },
      "hidden": {
       "default": false,
-      "title": "Hidden",
       "type": "boolean"
      },
      "ignore": {
       "default": "normal",
-      "description": "normal respects ignore files, none ignores all ignore rules, no_vcs ignores VCS rules only.",
       "enum": [
        "normal",
        "none",
        "no_vcs"
       ],
-      "title": "Ignore",
       "type": "string"
      },
      "sort": {
@@ -896,7 +764,6 @@
        "none",
        "path"
       ],
-      "title": "Sort",
       "type": "string"
      },
      "limit": {
@@ -910,29 +777,23 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "description": "Global number of structured result items to return, replacing | head.",
-      "title": "Limit"
+      "default": null
      },
      "take": {
       "default": "first",
-      "description": "Take the first or last limit results. 'last' requires limit.",
       "enum": [
        "first",
        "last"
       ],
-      "title": "Take",
       "type": "string"
      },
      "max_output_chars": {
       "default": 12000,
       "maximum": 200000,
       "minimum": 1,
-      "title": "Max Output Chars",
       "type": "integer"
      }
     },
-    "title": "RipgrepTool",
     "type": "object"
    }
   }
@@ -941,10 +802,9 @@
   "type": "function",
   "function": {
    "name": "fd",
-   "description": "Find files and directories using typed fd options. Do not write shell pipelines or fd execution flags here. Use limit/sort/filter_pattern for result shaping and command_exec when command execution is intended.",
+   "description": "Find paths by name, type, depth or time.",
    "parameters": {
     "additionalProperties": false,
-    "description": "Find files and directories using typed fd search semantics.",
     "properties": {
      "pattern": {
       "anyOf": [
@@ -955,17 +815,13 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "description": "Name/path pattern. Empty means match every entry.",
-      "title": "Pattern"
+      "default": null
      },
      "paths": {
-      "description": "Directories to search beneath root_dir. Multiple paths are supported. Relative paths resolve from root_dir.",
       "items": {
        "type": "string"
       },
       "maxItems": 32,
-      "title": "Paths",
       "type": "array"
      },
      "root_dir": {
@@ -977,9 +833,7 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "description": "Directory in which fd runs. It must be a directory. Use paths for search locations beneath it. Relative values resolve from the workspace root.",
-      "title": "Root Dir"
+      "default": null
      },
      "types": {
       "items": {
@@ -995,7 +849,6 @@
        "type": "string"
       },
       "maxItems": 8,
-      "title": "Types",
       "type": "array"
      },
      "extensions": {
@@ -1003,7 +856,6 @@
        "type": "string"
       },
       "maxItems": 32,
-      "title": "Extensions",
       "type": "array"
      },
      "excludes": {
@@ -1011,7 +863,6 @@
        "type": "string"
       },
       "maxItems": 32,
-      "title": "Excludes",
       "type": "array"
      },
      "match_mode": {
@@ -1021,7 +872,6 @@
        "glob",
        "fixed"
       ],
-      "title": "Match Mode",
       "type": "string"
      },
      "case": {
@@ -1031,18 +881,14 @@
        "sensitive",
        "insensitive"
       ],
-      "title": "Case",
       "type": "string"
      },
      "full_path": {
       "default": false,
-      "description": "Match the pattern against the full path instead of only the basename.",
-      "title": "Full Path",
       "type": "boolean"
      },
      "hidden": {
       "default": false,
-      "title": "Hidden",
       "type": "boolean"
      },
      "ignore": {
@@ -1052,7 +898,6 @@
        "none",
        "no_vcs"
       ],
-      "title": "Ignore",
       "type": "string"
      },
      "ignore_files": {
@@ -1060,12 +905,10 @@
        "type": "string"
       },
       "maxItems": 8,
-      "title": "Ignore Files",
       "type": "array"
      },
      "follow_symlinks": {
       "default": false,
-      "title": "Follow Symlinks",
       "type": "boolean"
      },
      "min_depth": {
@@ -1079,8 +922,7 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "title": "Min Depth"
+      "default": null
      },
      "max_depth": {
       "anyOf": [
@@ -1093,8 +935,7 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "title": "Max Depth"
+      "default": null
      },
      "changed_within": {
       "anyOf": [
@@ -1105,8 +946,7 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "title": "Changed Within"
+      "default": null
      },
      "changed_before": {
       "anyOf": [
@@ -1117,8 +957,7 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "title": "Changed Before"
+      "default": null
      },
      "size": {
       "anyOf": [
@@ -1129,18 +968,14 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "title": "Size"
+      "default": null
      },
      "absolute_paths": {
       "default": false,
-      "title": "Absolute Paths",
       "type": "boolean"
      },
      "details": {
       "default": false,
-      "description": "Return structured path metadata instead of plain path strings.",
-      "title": "Details",
       "type": "boolean"
      },
      "filter_pattern": {
@@ -1152,9 +987,7 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "description": "Optional regex applied to returned paths/details, replacing simple | rg or | grep filters.",
-      "title": "Filter Pattern"
+      "default": null
      },
      "sort": {
       "default": "none",
@@ -1162,7 +995,6 @@
        "none",
        "path"
       ],
-      "title": "Sort",
       "type": "string"
      },
      "limit": {
@@ -1176,9 +1008,7 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "description": "Global result count limit, replacing | head.",
-      "title": "Limit"
+      "default": null
      },
      "take": {
       "default": "first",
@@ -1186,18 +1016,15 @@
        "first",
        "last"
       ],
-      "title": "Take",
       "type": "string"
      },
      "max_output_chars": {
       "default": 12000,
       "maximum": 200000,
       "minimum": 1,
-      "title": "Max Output Chars",
       "type": "integer"
      }
     },
-    "title": "FdTool",
     "type": "object"
    }
   }
@@ -1206,19 +1033,16 @@
   "type": "function",
   "function": {
    "name": "skill",
-   "description": "Activate skills by name. Each activation appends the skill's canonical instructions and directory file list to the context.",
+   "description": "Load skills by name.",
    "parameters": {
-    "description": "Tool that loads named skills into the agent context.",
     "properties": {
      "load": {
       "items": {
        "type": "string"
       },
-      "title": "Load",
       "type": "array"
      }
     },
-    "title": "SkillTool",
     "type": "object"
    }
   }
@@ -1227,18 +1051,13 @@
   "type": "function",
   "function": {
    "name": "image_generation",
-   "description": "Generate an image using the active Codex provider. Provide clear generation prompt and an output_path where the PNG should be saved. The resulting image is attached to the conversation context.",
+   "description": "Generate or edit an image and save it to disk.",
    "parameters": {
-    "description": "Generate an image with Codex subscription auth and attach it to context.",
     "properties": {
      "prompt": {
-      "description": "Detailed prompt for the image to generate or edit.",
-      "title": "Prompt",
       "type": "string"
      },
      "output_path": {
-      "description": "Workspace-relative or absolute path where the generated PNG is saved.",
-      "title": "Output Path",
       "type": "string"
      },
      "referenced_image_paths": {
@@ -1254,9 +1073,7 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "description": "Optional local image paths to use as edit/reference inputs. Provide at most 5.",
-      "title": "Referenced Image Paths"
+      "default": null
      },
      "num_last_images_to_include": {
       "anyOf": [
@@ -1269,16 +1086,13 @@
         "type": "null"
        }
       ],
-      "default": null,
-      "description": "Optional number of most recent conversation images to use as edit/reference inputs. Use only when referenced_image_paths is omitted.",
-      "title": "Num Last Images To Include"
+      "default": null
      }
     },
     "required": [
      "prompt",
      "output_path"
     ],
-    "title": "ImageGenerationTool",
     "type": "object"
    }
   }
@@ -1292,8 +1106,7 @@
     "type": "object",
     "properties": {
      "path": {
-      "type": "string",
-      "description": "Local file path, relative to the workspace or absolute."
+      "type": "string"
      },
      "start_ms": {
       "type": "integer",
@@ -1324,8 +1137,7 @@
     "type": "object",
     "properties": {
      "path": {
-      "type": "string",
-      "description": "Local file path, relative to the workspace or absolute."
+      "type": "string"
      },
      "start_ms": {
       "type": "integer",
@@ -1352,6 +1164,298 @@
     },
     "required": [
      "path"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "orchestrator_capabilities",
+   "description": "List available providers and models.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "provider": {
+      "type": "string"
+     },
+     "search": {
+      "type": "string"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "delegate_task",
+   "description": "Start a child with only task. Inherits workspace and model unless specified. Returns taskID.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "task": {
+      "type": "string"
+     },
+     "title": {
+      "type": "string"
+     },
+     "role": {
+      "type": "string"
+     },
+     "directory": {
+      "type": "string"
+     },
+     "target": {
+      "type": "object",
+      "properties": {
+       "provider": {
+        "type": "string"
+       },
+       "model": {
+        "type": "string"
+       },
+       "reasoning_effort": {
+        "type": "string"
+       }
+      },
+      "additionalProperties": false
+     }
+    },
+    "required": [
+     "task"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "session_create",
+   "description": "Create an independent session with an optional prompt. No callback.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "prompt": {
+      "type": "string"
+     },
+     "title": {
+      "type": "string"
+     },
+     "directory": {
+      "type": "string"
+     },
+     "target": {
+      "type": "object",
+      "properties": {
+       "provider": {
+        "type": "string"
+       },
+       "model": {
+        "type": "string"
+       },
+       "reasoning_effort": {
+        "type": "string"
+       }
+      },
+      "additionalProperties": false
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "task_status",
+   "description": "List owned tasks and parent, or read an exact result by ID.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "task_id": {
+      "type": "string"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "task_cancel",
+   "description": "Cancel an owned task and its descendants.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "task_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "task_id"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "task_question",
+   "description": "Read a child question or reply. Cannot grant permissions.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "task_id": {
+      "type": "string"
+     },
+     "question_id": {
+      "type": "string"
+     },
+     "answers": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "task_id"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "thread_list",
+   "description": "Find sessions. Continue with the returned cursor.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "search": {
+      "type": "string"
+     },
+     "cursor": {
+      "type": "string"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "thread_read",
+   "description": "Read inbox or messages with a peer. Page using nextBefore.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "session_id": {
+      "type": "string"
+     },
+     "before": {
+      "type": "integer",
+      "minimum": 1
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "thread_send",
+   "description": "Send a peer message without interrupting active work.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "session_id": {
+      "type": "string"
+     },
+     "text": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "session_id",
+     "text"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "html_render",
+   "description": "Publish self-contained interactive HTML in web chat. Inline JS, CSS, SVG, data URLs and absolute workspace image paths only. No network. Use CSS var(--foreground) and var(--card). Preview first.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "html": {
+      "type": "string",
+      "maxLength": 512000
+     },
+     "title": {
+      "type": "string",
+      "maxLength": 120
+     },
+     "height": {
+      "type": "integer",
+      "minimum": 120,
+      "maximum": 8000
+     }
+    },
+    "required": [
+     "html",
+     "title",
+     "height"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "html_preview",
+   "description": "Preview self-contained HTML in sandboxed Chrome. Returns screenshot, contentHeight and console.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "html": {
+      "type": "string",
+      "maxLength": 512000
+     },
+     "width": {
+      "type": "integer",
+      "minimum": 240,
+      "maximum": 1600
+     },
+     "appearance": {
+      "type": "string",
+      "enum": [
+       "light",
+       "dark"
+      ]
+     }
+    },
+    "required": [
+     "html"
     ],
     "additionalProperties": false
    }

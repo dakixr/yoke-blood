@@ -55,7 +55,7 @@ def run(root):
         "clip 1.mp4",
     )
     (root / "bad.mp4").write_bytes(b"bad")
-    config = root / ".yoke-blood"
+    config = root / ".byoke"
     config.mkdir()
     peer = SERVER.parents[1] / "mcp/server.py"
     mcp = {"command": sys.executable, "args": [str(peer), str(root / "trace")]}

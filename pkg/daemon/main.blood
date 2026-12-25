@@ -1,11 +1,18 @@
 namespace daemon
 
 /// Pass argv without the executable name. Dispatch before loading any project config.
-pub fn command(args: Vec<str>) -> u8 needs { yoke.TurnNeeds, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc, Net } {
+pub fn command(args: Vec<str>) -> u8 needs { yoke.TurnNeeds, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc, walk.DarwinBulkSys, Net } {
     let name = args.get_cloned(0) ?? return 2
     let rest = args.slice(1,args.len())
     let code: u8 = match name {
         "daemon-worker" => work(),
+        "daemon-search" => {
+            if rest.len() < 2 { return 2 }
+            let flags = rest.slice(1, rest.len())
+            if rest[0] == "rg" { return bgrep.run_search(flags) }
+            if rest[0] == "fd" { return bfd.run_search(flags) }
+            return 2
+        },
         "serve" => serve(rest),
         "daemon" => control(rest),
         "session-handoff" => session_handoff(rest),
@@ -27,10 +34,10 @@ pub fn control(args: Vec<str>) -> u8 needs { Needs } {
     if op!="status" && op!="restart" && op!="stop" { return 2 }
     let json = args.contains("--json")
     let c = connect(false) ?? {
-        if op=="stop" { return print_line(if json { "null" } else { "Yoke daemon is not running." }) }
+        if op=="stop" { return print_line(if json { "null" } else { "Byoke daemon is not running." }) }
         if op=="restart" { let _ = connect() ?? return 1
             return control(if json { ["status","--json"] } else { ["status"] }) }
-        std.sys.Stdio.eprintln("Yoke daemon is not running or is incompatible.")
+        std.sys.Stdio.eprintln("Byoke daemon is not running or is incompatible.")
         return 1
     }
     let status = c.request("GET","/daemon") ?? return 1
@@ -42,7 +49,7 @@ pub fn control(args: Vec<str>) -> u8 needs { Needs } {
         let leases = (d.get("leases") ?? .Null).len()
         let busy = if yoke.flag(d,"busy") { "yes" } else { "no" }
         let idle = if yoke.flag(d,"idleExit") { "on" } else { "off" }
-        return print_line("Yoke daemon running, pid $pid\n  build     ${field(d,"buildID")} (protocol ${field(d,"protocolVersion")})\n  socket    ${field(d,"socket")}\n  http      http://127.0.0.1:$port\n  idle exit $idle\n  busy      $busy\n  phase     ${field(d,"phase")}\n  leases    $leases")
+        return print_line("Byoke daemon running, pid $pid\n  build     ${field(d,"buildID")} (protocol ${field(d,"protocolVersion")})\n  socket    ${field(d,"socket")}\n  http      http://127.0.0.1:$port\n  idle exit $idle\n  busy      $busy\n  phase     ${field(d,"phase")}\n  leases    $leases")
     }
 
     let body = if op=="stop" { yoke.Obj.new().bool("force",args.contains("--force")).done() }
@@ -59,7 +66,7 @@ pub fn control(args: Vec<str>) -> u8 needs { Needs } {
         if op=="restart" { let _ = connect() ?? return 1
             if !json { return control(["status"]) } }
     }
-    print_line(if json { result.encode() } else if op=="stop" { "Yoke daemon $pid stopped." } else { "Yoke daemon $pid restarts once its turns finish." })
+    print_line(if json { result.encode() } else if op=="stop" { "Byoke daemon $pid stopped." } else { "Byoke daemon $pid restarts once its turns finish." })
 }
 
 pub fn resume(args: Vec<str>) -> u8 needs { Needs } {
@@ -99,7 +106,7 @@ pub fn resume(args: Vec<str>) -> u8 needs { Needs } {
 pub fn session_handoff(args: Vec<str>) -> u8 needs { Needs } {
     let home = std.sys.Env.var("HOME") ?? return 1
     let id = args.get_cloned(0) ?? return 2
-    let db = store.Store.open_existing("$home/.yoke-blood/sessions.db") ?? return 1
+    let db = store.Store.open_existing("$home/.byoke/sessions.db") ?? return 1
     defer store.Store.close(move db)
     let options = store.HandoffOptions {full_tools:args.contains("--full-tools")}
     if args.find_index({ a => a=="--tail" }) is .Some(i) { options.tail=.Some(std.num.parse_u64(args.get_cloned(i+1) ?? return 2) ?? return 2) }
@@ -110,7 +117,7 @@ pub fn session_handoff(args: Vec<str>) -> u8 needs { Needs } {
 
 pub fn db_command(args: Vec<str>) -> u8 needs { Needs } {
     let home = std.sys.Env.var("HOME") ?? return 1
-    let path = "$home/.yoke-blood/sessions.db"
+    let path = "$home/.byoke/sessions.db"
     let op = args.get_cloned(0) ?? "info"
     if op=="check" {
         let result = store.check(path)

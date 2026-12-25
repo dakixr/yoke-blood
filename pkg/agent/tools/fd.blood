@@ -47,7 +47,7 @@ pub fn fd(w: Workspace, args: std.json.Value) -> ToolResult needs { std.sys.Fs, 
     }
     repeat(mut a, "--search-path", str_list(args, "paths"))
     if opt_str(args, "pattern") is .Some(p) { repeat(mut a, "--", [p]) }
-    let ran = match search("fd", move a, dir) {
+    let ran = match search(w, "fd", move a, dir) {
         .Ok(r) => r,
         .Err(e) => return ToolResult.of(failure(e).done()),
     }

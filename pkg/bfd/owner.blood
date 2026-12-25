@@ -1,0 +1,40 @@
+/// Metadata filters without system account lookups.
+namespace bfd
+
+/// One side of an owner constraint.
+@derive(Copy)
+pub enum OwnerCheck {
+    /// This side was not given (or was empty), so it never narrows the filter.
+    Ignore,
+    Equal(u32),
+    NotEq(u32),
+}
+
+/// fd's owner filter: a uid check and a gid check, both of which must accept an entry.
+@derive(Copy)
+pub struct OwnerFilter {
+    priv uid: OwnerCheck,
+    priv gid: OwnerCheck,
+}
+
+/// The largest id a POSIX `uid_t`/`gid_t` can name.
+priv const OWNER_ID_MAX: u64 = 4294967295u64
+
+/// Whether the filter narrows anything at all (`-o :` is a no-op, as fd treats it).
+pub fn OwnerFilter.is_noop(o: OwnerFilter) -> bool {
+    (o.uid is OwnerCheck.Ignore) && (o.gid is OwnerCheck.Ignore)
+}
+
+/// Whether `st`'s own uid and gid satisfy the filter.
+pub fn OwnerFilter.matches(o: OwnerFilter, st: std.sys.CStat) -> bool {
+    check_matches(o.uid, std.sys.stat_uid(st)) && check_matches(o.gid, std.sys.stat_gid(st))
+}
+
+@inline
+priv fn check_matches(c: OwnerCheck, v: u32) -> bool {
+    match c {
+        OwnerCheck.Ignore => true,
+        OwnerCheck.Equal(want) => v == want,
+        OwnerCheck.NotEq(want) => v != want,
+    }
+}

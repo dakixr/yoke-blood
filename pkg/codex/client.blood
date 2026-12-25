@@ -145,7 +145,7 @@ priv fn recover(mut c: Client, fault: Fault, number: u64) -> u64
             if (status ?? 0) == 413 { fail .Failed { message: "HTTP 413 from codex: $message" } }
             if (status ?? 0) == 401 || is_invalid_token(message) {
                 if c.config.api_key.is_some() { fail .Failed { message: "Codex API key was rejected. Check YOKE_CODEX_API_KEY." } }
-                fail .Failed { message: "Codex rejected the stored sign-in. Run `yoke-blood login codex` again." }
+                fail .Failed { message: "Codex rejected the stored sign-in. Run `byoke login codex` again." }
             }
             fail .Failed { message: message.clone() }
         },
