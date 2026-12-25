@@ -1,0 +1,15 @@
+Package {
+    name: "mcpclient"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "yoke", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ossl", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: ["yoke_mcp_*"]
+        macos: Link { c_sources: ["child.c"], c_flags: ["-std=gnu11", "-Wall", "-Wextra"] }
+        linux: Link { c_sources: ["child.c"], c_flags: ["-std=gnu11", "-Wall", "-Wextra"] }
+    }
+}

@@ -1,0 +1,85 @@
+namespace mcpclient
+
+priv fn headers(s: Session, url: str, body: str, ms: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    let req = if body.is_empty() { http.ClientRequest.delete(url) } else { http.ClientRequest.post(url).with_json_body(body) }
+    req = req.with_header("Accept", "application/json, text/event-stream")?.with_header("Content-Type", "application/json")?
+    if s.server.entry.get_view("headers") is .Some(v) && v is .Object { keys, values } {
+        for i in 0..keys.len() { req = req.with_header(keys[i], expand(s, values[i].as_str() ?? ""))? }
+    }
+    if !s.session_id.is_empty() { req = req.with_header("Mcp-Session-Id", s.session_id)? }
+    if !s.version.is_empty() { req = req.with_header("MCP-Protocol-Version", s.version)? }
+    req.with_timeout(http.ClientTimeout { connect_ms: ms, headers_ms: ms, idle_ms: ms, total_ms: ms })
+}
+
+priv fn network_error(e: http.ClientError) -> Error {
+    if e is .Request { kind: .Cancelled, .. } { return problem("MCP HTTP request cancelled") }
+    problem(e.describe())
+}
+
+priv fn remote(mut s: Session, body: str, id: i64, ms: u64, token: std.tasks.CancelToken) -> std.json.Value
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Error } {
+    let url = (yoke.opt_str(s.server.entry, "url") ?? "").trim()
+    if url.is_empty() { fail problem("Missing MCP streamable-http url") }
+    let req = headers(s, url, body, ms) ?? fail problem("Invalid MCP HTTP headers")
+    let disabled = std.text.lower((s.environment.lookup("YOKE_DISABLE_TLS") ?? "0").trim())
+    let negative: Vec<str> = ["0", "false", "no", "off"]
+    let verify = yoke.flag(s.server.entry, "verify", true) && negative.contains(disabled)
+    provide { ossl.Live(verify) } {
+        let config = http.StreamConfig { allow_http: true, allow_private_ips: true }
+        let stream = http.HttpStream.open_with_cancel(req, config, token) catch { e => fail network_error(e) }
+        defer http.HttpStream.close(move stream)
+        let code = stream.status()
+        if code >= 400 {
+            let kind = if id == 0 { "notification" } else { "request" }
+            fail problem("MCP HTTP $kind failed: $code ${http.reason(code)}")
+        }
+        let session = (stream.header("mcp-session-id") ?? "").trim()
+        if !session.is_empty() { s.session_id = session }
+        if id == 0 { return .Null }
+        let ct = stream.header("content-type") ?? ""
+        let mime = ct[0..ct.find(";") ?? ct.len()].trim()
+        if mime == "text/event-stream" { return sse(mut stream, mut s, id, token)? }
+        if mime != "application/json" {
+            fail problem("MCP HTTP unexpected content-type: ${if mime.is_empty() { "missing" } else { mime }}")
+        }
+        let text = stream.read_all_text_with_cancel(token) catch { e => fail network_error(e) }
+        let result = std.json.Value.parse(text) ?? fail problem("Invalid MCP HTTP JSON response")
+        if !result.is_object() { fail problem("MCP HTTP response is not a JSON object") }
+        result
+    }
+}
+
+// MCP tool results can exceed the HTTP library's SSE line and event limits.
+// Accumulate data lines until an empty line or EOF, ignoring malformed events.
+priv fn sse(mut stream: http.HttpStream, mut s: Session, id: i64, token: std.tasks.CancelToken) -> std.json.Value
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let line = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    while true {
+        let chunk = stream.next_chunk_with_cancel(token) catch { e => fail network_error(e) }
+        let eof = chunk.is_none()
+        let bytes = chunk ?? std.bytes.of_str("\n\n")
+        let start: u64 = 0
+        for i in 0..bytes.len() {
+            if bytes[i] != '\n' { continue }
+            line.push_bytes(bytes.view_of()[start..i])
+            start = i + 1
+            let raw = std.text.from_utf8_lossy(line.view_of())
+            line.clear()
+            let end = if raw.ends_with("\r") { raw.len() - 1 } else { raw.len() }
+            if end == 0 {
+                let v = std.json.Value.parse_bytes(data.view_of()) ?? std.json.Value.Null
+                data.clear()
+                if yoke.opt_str(v, "method") == .Some("notifications/tools/list_changed") { s.changed = true }
+                if matches(v, id) { return v }
+            } else if raw.starts_with("data:") {
+                if !data.is_empty() { data.push_byte('\n') }
+                let pos: u64 = if raw.starts_with("data: ") { 6 } else { 5 }
+                data.push_str(raw[pos..end])
+            }
+        }
+        if eof { break }
+        line.push_bytes(bytes.view_of()[start..bytes.len()])
+    }
+    fail problem("MCP SSE stream ended without a matching JSON-RPC response")
+}

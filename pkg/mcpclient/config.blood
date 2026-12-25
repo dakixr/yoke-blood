@@ -1,0 +1,231 @@
+namespace mcpclient
+
+@derive(Show) pub struct Error { message: str }
+priv fn problem(move message: str) -> Error { Error { message } }
+
+pub struct Server {
+    name: str
+    transport: str
+    enabled: bool
+    description: str
+    cwd: str
+    source: str
+    startup_ms: u64
+    timeout_ms: u64
+    entry: std.json.Value
+}
+
+pub struct Config { servers: Vec<Server> = [], paths: Vec<str> = [] }
+
+pub struct Policy {
+    server: str
+    enabled: Option<bool> = .None
+    enabled_tools: Option<Vec<str>> = .None
+    clear_enabled_tools: bool = false
+    disabled_tools: Option<Vec<str>> = .None
+}
+
+pub fn Server.supports(s: Server, tool: str) -> bool {
+    if s.entry.get_view("enabled_tools") is .Some(v) && v.is_array() {
+        if !yoke.str_list(s.entry, "enabled_tools").contains(tool) { return false }
+    }
+    !yoke.str_list(s.entry, "disabled_tools").contains(tool)
+}
+
+pub fn Config.catalog(c: Config) -> Option<yoke.Message> {
+    let lines: Vec<str> = [
+        "Available MCP servers:",
+        "If a server matches the task or the user asks to use MCP, call `mcp_inspect` before choosing a tool. Pass the matching `server` name when known.",
+    ]
+    for s in c.servers {
+        if !s.enabled { continue }
+        let d = std.text.join(s.description.split_whitespace(), " ")
+        lines.push(if d.is_empty() { "- ${s.name}" } else { "- ${s.name}: $d" })
+    }
+    if lines.len() == 2 { .None } else { .Some(yoke.Message.system(std.text.join(lines, "\n"))) }
+}
+
+priv fn read_config(path: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let text = std.sys.Fs.read_text(path) ?? fail problem("Could not read MCP config `$path`")
+    let v = std.json.Value.parse(text) ?? fail problem("Invalid MCP config `$path`: invalid JSON")
+    if !v.is_object() { fail problem("Invalid MCP config `$path`: expected a JSON object") }
+    v
+}
+
+priv fn entries(v: std.json.Value, path: str) -> std.json.Value fails { Error } {
+    for k in ["mcp_servers", "mcpServers"] {
+        if v.get_view(k) is .Some(x) && !x.is_null() {
+            if !x.is_object() { fail problem("Invalid MCP config `$path`: mcp_servers must be an object") }
+            return x.to_owned()
+        }
+    }
+    .Null
+}
+
+priv fn timeout(v: std.json.Value, key: str, fallback: u64, prefix: str) -> u64 fails { Error } {
+    let .Some(x) = v.get_view(key) else { return fallback }
+    if x.is_null() { return fallback }
+    let n = x.as_f64() ?? 0.0
+    if n <= 0.0 || n > 1.0e9 { fail problem("$prefix: $key must be a positive number within range") }
+    std.num.max(1, (n * 1000.0).to_u64())
+}
+
+priv fn parse_server(w: yoke.Workspace, path: str, name: str, v: std.json.Value) -> Server needs { std.sys.Fs } fails { Error } {
+    let prefix = "Invalid MCP config `$path`"
+    if name.is_empty() { fail problem("$prefix: server names must be non-empty") }
+    if !v.is_object() { fail problem("$prefix: server `$name` must be an object") }
+    for k in ["description", "command", "transport", "cwd", "url"] {
+        if v.get_view(k) is .Some(x) && !x.is_null() {
+            if (x.as_str() ?? "").trim().is_empty() { fail problem("$prefix: $k: Expected a non-empty string") }
+        }
+    }
+    for k in ["enabled", "required", "verify"] {
+        if v.get_view(k) is .Some(x) && !x.is_null() && !x.is_bool() { fail problem("$prefix: $k must be a boolean") }
+    }
+    for k in ["args", "env_vars", "enabled_tools", "disabled_tools"] {
+        if v.get_view(k) is .Some(x) && !x.is_null() {
+            if !x.is_array() || yoke.str_list(v, k).len() != x.len() { fail problem("$prefix: $k must be a list of strings") }
+        }
+    }
+    for k in ["env", "headers"] {
+        if v.get_view(k) is .Some(x) && !x.is_null() {
+            let .Object { keys, values } = x else { fail problem("$prefix: $k must be an object") }
+            for i in 0..keys.len() {
+                if !values[i].is_str() { fail problem("$prefix: $k values must be strings") }
+            }
+        }
+    }
+    let default_transport = if yoke.opt_str(v, "url").is_some() { "streamable-http" } else { "stdio" }
+    let transport = (yoke.opt_str(v, "transport") ?? default_transport).trim()
+    if transport == "stdio" && yoke.opt_str(v, "command").is_none() {
+        fail problem("$prefix: stdio server `$name` needs command")
+    }
+    let cwd = (yoke.opt_str(v, "cwd") ?? ".").trim()
+    let base = if cwd.starts_with(".") { w.root.clone() } else { std.path.parent(path) ?? "/" }
+    if cwd == "~" || cwd.starts_with("~/") { cwd = "${w.home}${cwd[1..cwd.len()]}" }
+    if !cwd.starts_with("/") { cwd = std.path.join(base, cwd) }
+    Server {
+        name: name.clone(), transport, enabled: yoke.flag(v, "enabled", true),
+        description: yoke.opt_str(v, "description") ?? "", cwd: std.sys.Fs.resolve(cwd) ?? std.path.normalize(cwd), source: path.clone(),
+        startup_ms: timeout(v, "startup_timeout_sec", 10000, prefix)?,
+        timeout_ms: timeout(v, "tool_timeout_sec", 60000, prefix)?, entry: v.clone(),
+    }
+}
+
+/// A workspace definition replaces the entire global entry. When HOME is the
+/// workspace, never let the legacy path shadow an edit in .yoke-blood.
+pub fn load(w: yoke.Workspace, policy: Vec<Policy> = []) -> Config needs { std.sys.Fs } fails { Error } {
+    let merged: Map<str, Server> = Map.new()
+    let config = Config {}
+    for path in ["${w.home}/.yoke/mcp.json", "${w.home}/.yoke-blood/mcp.json", "${w.root}/.yoke/mcp.json"] {
+        if config.paths.contains(path) || !(std.sys.Fs.exists(path) ?? false) { continue }
+        config.paths.push(path.clone())
+        let group = entries(read_config(path)?, path)?
+        if group is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let name = keys[i].trim()
+                let s = parse_server(w, path, name, values[i])?
+                merged.insert(name, s)
+            }
+        }
+    }
+    let names: Vec<str> = []
+    for k in merged.keys_view() { names.push(k.clone()) }
+    names.sort()
+    for name in names {
+        let .Some(s) = merged.remove(name) else { continue }
+        for p in policy {
+            if p.server != name { continue }
+            if p.enabled is .Some(b) { s.enabled = b }
+            s.entry = patched(s.entry, p)?
+        }
+        config.servers.push(s)
+    }
+    config
+}
+
+priv fn replace_key(v: std.json.Value, key: str, raw: str) -> std.json.Value fails { Error } {
+    let o = yoke.Obj.new()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { o = o.raw(keys[i], values[i].encode()) }
+        }
+    }
+    if !raw.is_empty() { o = o.raw(key, raw) }
+    std.json.Value.parse(o.done()) ?? fail problem("Invalid MCP configuration update")
+}
+
+priv fn patched(v: std.json.Value, p: Policy) -> std.json.Value fails { Error } {
+    let out = v.clone()
+    if p.enabled is .Some(b) { out = replace_key(out, "enabled", std.json.encode(b))? }
+    if p.clear_enabled_tools { out = replace_key(out, "enabled_tools", "")? }
+    if p.enabled_tools is .Some(xs) { out = replace_key(out, "enabled_tools", std.json.encode(xs))? }
+    if p.disabled_tools is .Some(xs) {
+        out = replace_key(out, "disabled_tools", if xs.is_empty() { "" } else { std.json.encode(xs) })?
+    }
+    out
+}
+
+@derive(Copy, Eq) pub enum Scope { Repo, Global }
+
+/// Copies a definition into the selected scope on first edit, preserving
+/// unknown fields and leaving the Python global file alone.
+priv fn persist_edit(w: yoke.Workspace, scope: Scope, p: Policy) needs { std.sys.Fs, Sys } fails { Error } {
+    let config = load(w)?
+    let dir = if scope == .Repo { "${w.root}/.yoke" } else { "${w.home}/.yoke-blood" }
+    let path = "$dir/mcp.json"
+    let doc: std.json.Value = if config.paths.contains(path) { read_config(path)? } else { .Null }
+    let group = entries(doc, path)?
+    let entry: std.json.Value = .Null
+    for s in config.servers {
+        if s.name == p.server {
+            entry = s.entry.clone()
+            if s.source != path && yoke.opt_str(entry, "cwd").is_some() {
+                entry = replace_key(entry, "cwd", yoke.json_str(s.cwd))?
+            }
+        }
+    }
+    if entry.is_null() { fail problem("Unknown MCP server: ${p.server}") }
+    if group.get_view(p.server) is .Some(x) { entry = x.to_owned() }
+    let updated = replace_key(group, p.server, patched(entry, p)?.encode())?
+    let base = if doc.get_view("mcp_servers").is_none() { replace_key(doc, "mcpServers", "")? } else { doc.clone() }
+    let raw = replace_key(base, "mcp_servers", updated.encode())?.encode()
+    let body = "${std.json.format_pretty(raw) ?? raw}\n"
+    if Sys.save(dir, w.home, body) != 1 { fail problem("Could not write MCP config `$path`") }
+}
+
+/// A tool toggle for either edit() or a session policy.
+pub fn Server.toggle(s: Server, tool: str) -> Policy {
+    let enabled = s.supports(tool)
+    let change = Policy { server: s.name.clone() }
+    let off = yoke.str_list(s.entry, "disabled_tools").filter({ name => name != tool })
+    if s.entry.get_view("enabled_tools") is .Some(xs) && xs.is_array() {
+        let on = yoke.str_list(s.entry, "enabled_tools")
+        if enabled { on = on.filter({ name => name != tool }) }
+        else if !on.contains(tool) { on.push(tool.clone()) }
+        change.enabled_tools = .Some(on)
+    } else if enabled { off.push(tool.clone()) }
+    change.disabled_tools = .Some(off)
+    change
+}
+
+/// Expand only explicitly inherited names, in one pass. Workspace text must
+/// never be an implicit read of arbitrary variables from the host.
+priv fn expand(s: Session, value: str) -> str {
+    let names = yoke.str_list(s.server.entry, "env_vars")
+    if names.is_empty() { return value.clone() }
+    let out = ""
+    let pos: u64 = 0
+    while pos < value.len() {
+        let at = value.find_from("$${", pos) ?? break
+        let end = value.find_from("}", at + 2) ?? break
+        let key = value[at + 2..end].clone()
+        out.push(value[pos..at])
+        let raw = value[at..end + 1].clone()
+        if names.contains(key) { out.push(s.environment.lookup(key) ?? raw) }
+        else { out.push(raw) }
+        pos = end + 1
+    }
+    out.push(value[pos..value.len()])
+    out
+}

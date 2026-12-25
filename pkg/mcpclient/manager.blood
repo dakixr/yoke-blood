@@ -1,0 +1,252 @@
+namespace mcpclient
+
+priv linear struct Slot {
+    server: Server
+    session: std.sync.Shared<std.sync.Mutex<Session>>
+}
+pub linear struct State {
+    priv environment: Map<str, str>
+    priv workspace: yoke.Workspace
+    priv policy: Vec<Policy>
+    priv config: Config
+    priv slots: Vec<Slot>
+}
+
+/// One per agent session. Only calls to the same server share an I/O lock.
+pub linear struct Manager { priv state: std.sync.Shared<std.sync.Mutex<State>> }
+
+pub fn open(w: yoke.Workspace, policy: Vec<Policy> = []) -> Manager from {} needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    if w.env is .Some(entries) {
+        let vars: Vec<(str, str)> = []
+        for entry in entries {
+            let at = entry.find("=") ?? continue
+            if at > 0 { vars.push((entry[0..at].clone(), entry[at + 1..entry.len()].clone())) }
+        }
+        return open_with_env(w, vars, policy)?
+    }
+    open_with_env(w, std.sys.Env.vars(), policy)?
+}
+
+pub fn open_with_env(w: yoke.Workspace, vars: Vec<(str, str)>, policy: Vec<Policy> = []) -> Manager from {}
+    needs { std.sys.Fs } fails { Error } {
+    let environment: Map<str, str> = Map.new()
+    for pair in vars {
+        let (key, value) = pair
+        environment.insert(key.clone(), value.clone())
+    }
+    let config = load(w, policy)?
+    let state = State { environment, workspace: w.clone(), policy: policy.clone(), config, slots: Vec.new_linear<Slot>() }
+    Manager { state: std.sync.Shared.new_mutex(move state) }
+}
+
+/// Borrow before entering a fork and call attach inside it.
+pub fn Manager.handle(m: Manager) -> view std.sync.Shared<std.sync.Mutex<State>> { m.state }
+
+pub fn attach(handle: std.sync.Shared<std.sync.Mutex<State>>) -> Manager from {} {
+    Manager { state: handle.share() }
+}
+
+pub fn Manager.set_policy(m: Manager, policy: Vec<Policy>) {
+    m.state.with_mutex { mut st => st.policy = policy.clone() }
+}
+
+priv fn release(move slot: Slot)
+    needs { Sys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let Slot { session, .. } = move slot
+    std.sync.Shared.release_mutex_with(move session) { move s => disconnect(mut s) }
+}
+
+priv fn shutdown(move m: Manager)
+    needs { Sys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let Manager { state } = move m
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        let State { slots, .. } = move st
+        Vec.drain_with(move slots) { move slot => release(move slot) }
+    }
+}
+
+priv fn same(a: Server, b: Server) -> bool {
+    a.name == b.name && a.source == b.source && a.entry == b.entry && a.enabled == b.enabled
+}
+
+priv fn refresh(mut st: State) -> Config
+    needs { Sys, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Error } {
+    let config = load(st.workspace, st.policy) catch { Error { message } => fail problem("MCP config reload failed: $message") }
+    let old = std.mem.replace(mut st.slots, Vec.new_linear<Slot>())
+    for slot in move old {
+        let keep = false
+        for s in config.servers { if same(s, slot.server) { keep = true } }
+        if keep { st.slots.push_linear(move slot) } else { release(move slot) }
+    }
+    st.config = config.clone()
+    config
+}
+
+priv fn acquire(mut st: State, server: Server) -> Slot from {} fails { Error } {
+    let current = false
+    for s in st.config.servers { if same(s, server) { current = true } }
+    if !current { fail problem("MCP server configuration changed during inspection: ${server.name}") }
+    for slot in st.slots.view_linear() {
+        if same(slot.server, server) { return Slot { server: server.clone(), session: slot.session.share() } }
+    }
+    let session = std.sync.Shared.new_mutex(Session {
+        environment: st.environment.clone(), server: server.clone(),
+        root: st.workspace.root.clone(), home: st.workspace.home.clone(),
+    })
+    st.slots.push_linear(Slot { server: server.clone(), session: session.share() })
+    Slot { server: server.clone(), session }
+}
+
+priv fn supported(s: Server) -> bool {
+    s.transport == "stdio" || s.transport == "http" || s.transport == "streamable-http"
+}
+
+priv fn summary(v: std.json.Value, schemas: bool) -> str {
+    let name = yoke.opt_str(v, "name") ?? ""
+    let d = std.text.join((yoke.opt_str(v, "description") ?? "").split_whitespace(), " ")
+    if yoke.char_count(d) > 240 { d = "${yoke.first_chars(d, 239).trim()}…" }
+    let o = yoke.Obj.new().str("name", name).str("description", d)
+    if schemas {
+        let schema = v.get("inputSchema") ?? v.get("input_schema") ?? std.json.Value.Null
+        let compact = yoke.Obj.new()
+        for key in ["type", "properties", "required", "additionalProperties"] {
+            if schema.get_view(key) is .Some(x) { compact = compact.raw(key, x.encode()) }
+        }
+        o = o.raw("input_schema", compact.done())
+    }
+    o.done()
+}
+
+priv fn inspect_one(mut s: Session, args: std.json.Value, token: std.tasks.CancelToken) -> (str, bool)
+    needs { Sys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Error } {
+    discover(mut s, token)?
+    let q = std.text.lower((yoke.opt_str(args, "query") ?? "").trim())
+    let all = q.is_empty() || std.text.lower(s.server.name).contains(q)
+    let out: Vec<str> = []
+    for item in s.tools {
+        let name = yoke.opt_str(item, "name") ?? ""
+        if !s.server.supports(name) { continue }
+        if !all && !std.text.lower(name).contains(q) && !std.text.lower(yoke.opt_str(item, "description") ?? "").contains(q) { continue }
+        if out.len() == 100 { return (yoke.json_list(out), true) }
+        out.push(summary(item, yoke.flag(args, "include_schemas")))
+    }
+    (yoke.json_list(out), false)
+}
+
+priv fn inspection(m: Manager, server: Server, args: std.json.Value, token: std.tasks.CancelToken) -> str
+    needs { Sys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let o = yoke.Obj.new().str("name", server.name).str("transport", server.transport).bool("enabled", true)
+    if !supported(server) {
+        return o.str("status", "unsupported").raw("tools", "[]").str("error", "transport `${server.transport}` is not supported yet").done()
+    }
+    try {
+        let slot = m.state.with_mutex({ mut st => try acquire(mut st, server) })?
+        defer release(move slot)
+        let (items, truncated) = slot.session.with_mutex({ mut s => try inspect_one(mut s, args, token) })?
+        o.str("status", "ready").raw("tools", items).bool("truncated", truncated).done()
+    } catch { Error { message } => o.str("status", "error").raw("tools", "[]").str("error", message).done() }
+}
+
+priv fn call_tool(mut s: Session, tool: str, arguments: str, token: std.tasks.CancelToken) -> str
+    needs { Sys, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Error } {
+    let server = s.server.name.clone()
+    if !s.server.supports(tool) { fail problem("MCP tool is disabled: $server/$tool") }
+    discover(mut s, token)?
+    let known = false
+    for item in s.tools { if yoke.opt_str(item, "name") == .Some(tool.clone()) { known = true } }
+    if !known { fail problem("Unknown MCP tool: $server/$tool") }
+    let params = yoke.Obj.new().str("name", tool).raw("arguments", arguments).done()
+    let timeout = s.server.timeout_ms
+    let result = rpc(mut s, "tools/call", params, timeout, token)?
+    project(result, s, tool)?
+}
+
+priv fn dispatch(m: Manager, call: yoke.ToolCall, token: std.tasks.CancelToken) -> str
+    needs { Sys, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Error } {
+    let args = std.json.Value.parse(call.arguments) ?? fail problem("Tool arguments must be a valid JSON object")
+    if !args.is_object() { fail problem("Tool arguments must decode to a JSON object") }
+    let inspect = call.name == "mcp_inspect"
+    if !inspect && call.name != "mcp_call" { fail problem("'Unknown tool: ${call.name}'") }
+    for key in ["server", if inspect { "query" } else { "tool" }] {
+        if args.get_view(key) is .Some(x) && !x.is_str() && !(inspect && x.is_null()) {
+            fail problem("$key: Input should be a valid string")
+        }
+    }
+    if args.get_view("include_schemas") is .Some(x) && inspect && !x.is_bool() {
+        fail problem("include_schemas: Input should be a valid boolean")
+    }
+    let name = yoke.opt_str(args, "server")
+    if !inspect {
+        for key in ["server", "tool"] {
+            let .Some(t) = yoke.opt_str(args, key) else { fail problem("$key: Field required") }
+            if t.is_empty() { fail problem("$key: String should have at least 1 character") }
+        }
+        if args.get_view("arguments") is .Some(a) && !a.is_object() { fail problem("arguments: Input should be a valid dictionary") }
+    }
+    let config = m.state.with_mutex({ mut st => try refresh(mut st) }) catch { Error { message } => {
+        let o = yoke.failure(message)
+        if inspect {
+            let paths = m.state.with_mutex { mut st => std.json.encode(st.config.paths) }
+            o = o.raw("config_paths", paths)
+        }
+        return o.done()
+    } }
+    let results: Vec<str> = []
+    for s in config.servers {
+        if !s.enabled { continue }
+        if name is .Some(n) && n != s.name { continue }
+        if inspect { results.push(inspection(m, s, args, token)); continue }
+        if !supported(s) { fail problem("MCP transport `${s.transport}` is not supported yet") }
+        let slot = m.state.with_mutex({ mut st => try acquire(mut st, s) })?
+        defer release(move slot)
+        let tool = yoke.opt_str(args, "tool") ?? ""
+        let arguments = if args.get_view("arguments") is .Some(a) { a.encode() } else { "{}" }
+        let answer = slot.session.with_mutex({ mut session => try call_tool(mut session, tool, arguments, token) })
+        return answer?
+    }
+    if name is .Some(n) && results.is_empty() { fail problem("Unknown or disabled MCP server: $n") }
+    yoke.ok().raw("servers", yoke.json_list(results)).raw("config_paths", std.json.encode(config.paths)).done()
+}
+
+priv fn execute(m: Manager, call: yoke.ToolCall, token: std.tasks.CancelToken) -> yoke.ToolResult
+    needs { Sys, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let json = dispatch(m, call, token) catch { Error { message } => yoke.failure(message).done() }
+    yoke.ToolResult.of(json)
+}
+
+/// Full unfiltered inventory for the CLI, including tools disabled by policy.
+pub struct Inventory { tools: Vec<std.json.Value>, instructions: str }
+
+priv fn inventory(m: Manager, server: str, force: bool, token: std.tasks.CancelToken) -> Inventory
+    needs { Sys, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Error } {
+    let config = m.state.with_mutex({ mut st => try refresh(mut st) })?
+    for entry in config.servers {
+        if entry.name != server || !entry.enabled { continue }
+        if !supported(entry) { return Inventory { tools: [], instructions: "" } }
+        let slot = m.state.with_mutex({ mut st => try acquire(mut st, entry) })?
+        defer release(move slot)
+        let result = slot.session.with_mutex { mut s =>
+            if force { s.changed = true }
+            try {
+                discover(mut s, token)?
+                Inventory { tools: s.tools.clone(), instructions: s.instructions.clone() }
+            }
+        }
+        return result?
+    }
+    fail problem("Unknown or disabled MCP server: $server")
+}
+
+priv fn diagnostics(m: Manager, server: str) -> str needs { Sys } {
+    m.state.with_mutex { mut st =>
+        let tail = ""
+        for slot in st.slots.view_linear() {
+            if slot.server.name == server {
+                tail = slot.session.with_mutex { mut s =>
+                    if s.handle == 0 { s.stderr.clone() } else { read_stderr(s.handle) }
+                }
+            }
+        }
+        tail
+    }
+}

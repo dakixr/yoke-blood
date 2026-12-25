@@ -1,0 +1,80 @@
+namespace mcpprobe
+
+/// Takes an isolated workspace path and JSON operations as command-line arguments.
+pub fn main() fails { std.sys.IoError, mcpclient.Error, std.json.Bad } {
+    provide { std.os.Libc, mcpclient.Live, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let args = std.os.args()
+        if args.is_empty() { return }
+        let w = yoke.Workspace { root: args[0].clone(), home: std.sys.Env.var("HOME") ?? "", shell: "/bin/sh" }
+        let m = mcpclient.open(w)?
+        defer mcpclient.Manager.close(move m)
+        for i in 1..args.len() {
+            let item = std.json.Value.parse(args[i])?
+            let name = yoke.opt_str(item, "name") ?? "mcp_inspect"
+            if name == "definitions" {
+                std.sys.Stdio.write_out("${mcpclient.DEFINITIONS}\n")?
+                continue
+            }
+            if name == "catalog" {
+                let v = mcpclient.load(w)?.catalog()
+                let line = if v is .Some(msg) { yoke.json_str(msg.content) } else { "null" }
+                std.sys.Stdio.write_out("$line\n")?
+                continue
+            }
+            if name == "stderr" {
+                let tail = mcpclient.Runtime.stderr(m, "test")
+                std.sys.Stdio.write_out("${yoke.json_str(tail)}\n")?
+                continue
+            }
+            if name == "toggle" {
+                for server in mcpclient.load(w)?.servers {
+                    if server.name == "test" {
+                        let p = server.toggle("echo")
+                        if yoke.flag(item, "session") { m.set_policy([p]) }
+                        else { mcpclient.edit(w, .Repo, p)? }
+                    }
+                }
+                continue
+            }
+            if name == "edit" {
+                let p = mcpclient.Policy { server: yoke.opt_str(item, "server") ?? "", enabled: .Some(yoke.flag(item, "enabled")) }
+                mcpclient.edit(w, if yoke.flag(item, "global") { .Global } else { .Repo }, p)?
+                continue
+            }
+            let arguments = if item.get_view("args") is .Some(x) { x.encode() } else { "{}" }
+            let call = yoke.ToolCall { id: "1", name, arguments }
+            let source = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move source)
+            if call.name == "list" {
+                let info = mcpclient.Runtime.list(m, "test", true, source.token())?
+                std.sys.Stdio.write_out("${std.json.encode(info.tools)}\n")?
+                continue
+            }
+            let result = if yoke.flag(item, "parallel") {
+                scope {
+                    let handle = m.handle()
+                    let worker = fork {
+                        let copy = mcpclient.attach(handle)
+                        defer mcpclient.Manager.close(move copy)
+                        copy.run(call, source.token())
+                    }
+                    let one = m.run(call, source.token())
+                    let two = std.tasks.Task.join_ok(move worker)
+                    std.sys.Stdio.write_out("${one.json}\n")?
+                    two
+                }
+            } else if yoke.flag(item, "cancel") {
+                scope {
+                    let timer = fork {
+                        std.tasks.sleep(std.time.millis(100)) ?? ()
+                        source.cancel()
+                    }
+                    let answer = m.run(call, source.token())
+                    std.tasks.Task.join_ok(move timer)
+                    answer
+                }
+            } else { m.run(call, source.token()) }
+            std.sys.Stdio.write_out("${result.json}\n")?
+        }
+    }
+}

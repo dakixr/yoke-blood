@@ -1,0 +1,126 @@
+namespace mcpclient
+
+priv fn pretty(v: std.json.Value) -> str {
+    let raw = v.encode()
+    std.json.format_pretty(raw) ?? raw
+}
+
+priv fn spaced(v: std.json.Value) -> str {
+    let raw = v.encode()
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    let escaped = false
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        out.push_byte(c)
+        if escaped { escaped = false }
+        else if c == '\\' { escaped = true }
+        else if c == '"' { quoted = !quoted }
+        else if !quoted && (c == ':' || c == ',') { out.push_byte(' ') }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn part(item: std.json.Value) -> str {
+    let kind = yoke.opt_str(item, "type") ?? ""
+    let mime = yoke.opt_str(item, "mimeType") ?? "unknown"
+    if kind == "text" { return yoke.opt_str(item, "text") ?? "" }
+    if kind == "image" { return "[Image result: $mime]" }
+    if kind == "audio" { return "[Audio result: $mime]" }
+    if kind == "resource" {
+        if item.get_view("resource") is .Some(r) && r.is_object() {
+            let label = "[Resource: ${yoke.opt_str(r, "uri") ?? "unknown"}]"
+            if yoke.opt_str(r, "text") is .Some(t) { return "$label\n$t" }
+            return label
+        }
+    }
+    item.as_str() ?? spaced(item)
+}
+
+priv fn flatten(v: std.json.Value, structured: bool) -> str {
+    if v.get_view("content") is .Some(xs) && xs.is_array() && xs.len() > 0 {
+        let parts: Vec<str> = []
+        for i in 0..xs.len() {
+            let .Some(x) = xs.at_view(i) else { continue }
+            let t = part(x)
+            if !t.is_empty() { parts.push(t) }
+        }
+        return std.text.join(parts, "\n\n")
+    }
+    if structured { "" } else { pretty(v) }
+}
+
+priv struct Head { lines: u64, total: u64, kept: u64, reason: str }
+
+priv fn head(s: str) -> Head {
+    let h = Head { lines: 0, total: 1, kept: 0, reason: "" }
+    for i in 0..s.len() { if s.byte(i) == '\n' { h.total += 1 } }
+    while h.lines < h.total {
+        if h.lines == 2000 { h.reason = "lines"; break }
+        let start = if h.lines == 0 { 0 } else { h.kept + 1 }
+        let end = s.find_from("\n", start) ?? s.len()
+        if end > 51200 { h.reason = "bytes"; break }
+        h.kept = end
+        h.lines += 1
+    }
+    h
+}
+
+priv fn metadata(h: Head, s: str, include: bool) -> str {
+    let o = yoke.Obj.new()
+    if include { o = o.str("content", s[0..h.kept]) }
+    o = o.bool("truncated", !h.reason.is_empty())
+    o = if h.reason.is_empty() { o.raw("truncatedBy", "null") } else { o.str("truncatedBy", h.reason) }
+    o.num("totalLines", h.total.to_i64()).num("totalBytes", s.len().to_i64())
+        .num("outputLines", h.lines.to_i64()).num("outputBytes", h.kept.to_i64())
+        .bool("lastLinePartial", false).bool("firstLineExceedsLimit", h.lines == 0)
+        .num("maxLines", 2000).num("maxBytes", 51200).done()
+}
+
+priv fn persist(s: Session, tool: str, suffix: str, data: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let temp = s.environment.lookup("TMPDIR") ?? "/tmp"
+    let base = if temp.is_empty() { "/tmp" } else { temp }
+    let dir = std.sys.Fs.resolve("$base/yoke-mcp") ?? fail problem("Invalid MCP temporary directory")
+    let legacy = std.sys.Fs.resolve("${s.home}/.yoke") ?? fail problem("Invalid MCP home directory")
+    if dir == legacy || dir.starts_with("$legacy/") { fail problem("Cannot save MCP output in the read-only configuration directory") }
+    let safe = "${s.server.name}-$tool".replace("/", "_")
+    let path = "$dir/${std.sys.Clock.wall().ns}-$safe.$suffix"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+        defer { std.sys.Fs.close(move fd) ?? () }
+        std.sys.Fs.write_all(fd, data)?
+    } catch { _ => fail problem("Could not save full MCP output") }
+    path
+}
+
+priv fn project(v: std.json.Value, s: Session, tool: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let structured = v.get("structuredContent") ?? std.json.Value.Null
+    let text = flatten(v, !structured.is_null())
+    let h = head(text)
+    let content = text[0..h.kept].clone()
+    let full = ""
+    if !h.reason.is_empty() {
+        full = persist(s, tool, "txt", text)?
+        content.push("\n\n[MCP output truncated: ${h.lines} of ${h.total} lines, ${yoke.format_size(h.kept)} of ${yoke.format_size(text.len())}. Full output saved to: $full]")
+    }
+    let raw = structured.encode()
+    if !structured.is_null() {
+        let formatted = pretty(structured)
+        let limit = head(formatted)
+        if !limit.reason.is_empty() {
+            let path = persist(s, tool, "json", pretty(v))?
+            raw = yoke.Obj.new().bool("truncated", true).raw("truncation", metadata(limit, formatted, true))
+                .str("full_output_path", path).done()
+            if full.is_empty() { full = path }
+        }
+    }
+    let error = yoke.flag(v, "isError")
+    let o = yoke.Obj.new().bool("ok", !error).str("server", s.server.name).str("tool", tool)
+        .str("content", content).bool("isError", error).raw("structuredContent", raw)
+        .raw("truncation", metadata(h, text, false))
+    if !full.is_empty() { o = o.str("full_output_path", full) }
+    o.done()
+}

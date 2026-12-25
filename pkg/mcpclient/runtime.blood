@@ -1,0 +1,34 @@
+namespace mcpclient
+
+/// Keeps raw Unix handles and their foreign service private to this package.
+pub shareable service Runtime {
+    fn run(m: Manager, call: yoke.ToolCall, token: std.tasks.CancelToken) -> yoke.ToolResult;
+    fn list(m: Manager, server: str, force: bool, token: std.tasks.CancelToken) -> Inventory fails { Error };
+    fn stderr(m: Manager, server: str) -> str;
+    fn close(move m: Manager);
+    fn edit(w: yoke.Workspace, scope: Scope, p: Policy) fails { Error };
+}
+
+pub layer Live(): Runtime needs { Sys, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    fn run(m: Manager, call: yoke.ToolCall, token: std.tasks.CancelToken) -> yoke.ToolResult {
+        execute(m, call, token)
+    }
+    fn list(m: Manager, server: str, force: bool, token: std.tasks.CancelToken) -> Inventory fails { Error } {
+        inventory(m, server, force, token)?
+    }
+    fn stderr(m: Manager, server: str) -> str { diagnostics(m, server) }
+    fn close(move m: Manager) { shutdown(move m) }
+    fn edit(w: yoke.Workspace, scope: Scope, p: Policy) fails { Error } {
+        persist_edit(w, scope, p)?
+    }
+}
+
+pub fn Manager.run(m: Manager, call: yoke.ToolCall, token: std.tasks.CancelToken) -> yoke.ToolResult needs { Runtime } {
+    Runtime.run(m, call, token)
+}
+
+pub fn Manager.close(move m: Manager) needs { Runtime } { Runtime.close(move m) }
+
+pub fn edit(w: yoke.Workspace, scope: Scope, p: Policy) needs { Runtime } fails { Error } {
+    Runtime.edit(w, scope, p)?
+}

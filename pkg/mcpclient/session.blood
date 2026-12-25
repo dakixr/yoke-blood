@@ -1,0 +1,133 @@
+namespace mcpclient
+
+priv struct Session {
+    server: Server
+    root: str
+    home: str
+    environment: Map<str, str>
+    handle: u64 = 0
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    stderr: str = ""
+    session_id: str = ""
+    version: str = ""
+    instructions: str = ""
+    next: i64 = 0
+    initialized: bool = false
+    changed: bool = true
+    tools: Vec<std.json.Value> = []
+}
+
+priv fn read_stderr(handle: u64) -> str needs { Sys } {
+    let buf = Vec.filled<u8>(8192, 0)
+    let n = Sys.errors(handle, mut buf)
+    std.text.from_utf8_lossy(buf.view_of()[0..n])
+}
+
+priv fn disconnect(mut s: Session)
+    needs { Sys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    if s.handle != 0 {
+        s.stderr = read_stderr(s.handle)
+        Sys.close(s.handle)
+        s.handle = 0
+        s.pending.clear()
+    }
+    if !s.session_id.is_empty() {
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let _ = remote(mut s, "", 0, 2000, source.token()) ?? std.json.Value.Null
+    }
+    s.session_id = ""
+    s.version = ""
+    s.instructions = ""
+    s.initialized = false
+    s.changed = true
+    s.tools.clear()
+    s.next = 0
+}
+
+priv fn rpc(mut s: Session, method: str, params: str, timeout: u64, token: std.tasks.CancelToken) -> std.json.Value
+    needs { Sys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Error } {
+    s.next += 1
+    let id = s.next
+    let o = yoke.Obj.new().str("jsonrpc", "2.0").num("id", id).str("method", method)
+    if !params.is_empty() { o = o.raw("params", params) }
+    let body = o.done()
+    let v = try {
+        if s.handle != 0 { exchange(mut s, body, method, id, timeout, token)? }
+        else { remote(mut s, body, id, timeout, token)? }
+    } catch { e => {
+        disconnect(mut s)
+        fail e
+    } }
+    if v.get_view("error") is .Some(err) {
+        fail problem(yoke.opt_str(err, "message") ?? err.as_str() ?? err.encode())
+    }
+    let result = v.get("result") ?? std.json.Value.Null
+    if !result.is_object() { fail problem("MCP request `$method` returned a non-object result") }
+    result
+}
+
+priv fn initialize(mut s: Session, token: std.tasks.CancelToken)
+    needs { Sys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Error } {
+    if s.server.transport == "stdio" { s.handle = spawn(s)? }
+    let version = "2025-03-26"
+    let params = yoke.Obj.new().str("protocolVersion", version)
+        .raw("capabilities", r#"{"roots":{"listChanged":false}}"#)
+        .raw("clientInfo", r#"{"name":"yoke","version":"0"}"#).done()
+    let startup = s.server.startup_ms
+    let result = rpc(mut s, "initialize", params, startup, token)?
+    s.instructions = (yoke.opt_str(result, "instructions") ?? "").trim()
+    s.version = yoke.opt_str(result, "protocolVersion") ?? ""
+    let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+    if s.handle != 0 {
+        write_line(s.handle, ready, deadline(startup), "notifications/initialized")?
+    } else {
+        let timeout = s.server.timeout_ms
+        let _ = remote(mut s, ready, 0, timeout, token)?
+    }
+    s.initialized = true
+}
+
+priv fn discover(mut s: Session, token: std.tasks.CancelToken)
+    needs { Sys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Error } {
+    if token.is_cancelled() { fail problem("MCP request `tools/list` cancelled") }
+    if s.handle != 0 {
+        // Process list_changed sent between requests, including a notification
+        // sharing the previous response's final read.
+        let alive = try pump(mut s, 0, deadline(20), "tools/list", token)
+        if alive.is_err() { disconnect(mut s) }
+    }
+    if !s.initialized {
+        initialize(mut s, token) catch { e => {
+            disconnect(mut s)
+            fail e
+        } }
+    }
+    if !s.changed { return }
+    let tools: Vec<std.json.Value> = []
+    let params = ""
+    let timeout = s.server.timeout_ms
+    for _page in 0..100 {
+        let page = rpc(mut s, "tools/list", params, timeout, token)?
+        if page.get_view("tools") is .Some(xs) {
+            if !xs.is_array() { fail problem("MCP tools/list returned invalid tools") }
+            for i in 0..xs.len() {
+                let .Some(item) = xs.at_view(i) else { continue }
+                if !(yoke.opt_str(item, "name") ?? "").trim().is_empty() { tools.push(item.to_owned()) }
+            }
+        }
+        let cursor = yoke.opt_str(page, "nextCursor") ?? ""
+        if cursor.is_empty() {
+            s.tools = tools
+            s.changed = false
+            return
+        }
+        params = yoke.Obj.new().str("cursor", cursor).done()
+    }
+    fail problem("MCP tools/list exceeded 100 pages")
+}
+
+priv fn matches(v: std.json.Value, id: i64) -> bool {
+    id > 0 && yoke.opt_u64(v, "id") == .Some(id.to_u64()) &&
+        (v.get_view("result").is_some() || v.get_view("error").is_some())
+}

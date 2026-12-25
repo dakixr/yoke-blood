@@ -29,10 +29,12 @@ porting a feature, and match its behavior and its provider-visible text.
 | `pkg/upstream` | `upstream` | Retry delays, error text and usage parsing shared by providers |
 | `pkg/codex` | `codex` | ChatGPT Codex: WebSocket transport, sign-in, accounts, quota |
 | `pkg/zai` | `zai` | Z.ai Coding Plan |
+| `pkg/mcpclient` | `mcpclient` | Configured MCP servers and the `mcp_inspect` and `mcp_call` tools |
 | `pkg/store` | `store` | Session database, session tree, input queue, handoffs, import from Yoke |
 | `app` | `app` | Command line |
 | `tools/fetch` | `fetch` | TLS test program |
 | `tools/probe` | `probe` | Provider test program |
+| `tools/mcpprobe` | `mcpprobe` | MCP client test program |
 | `tools/storetest` | `storetest` | Storage test program |
 
 ## Build and test
@@ -63,5 +65,8 @@ only ever from synthetic data.
 
 Known limits of the store: a damaged `created_at` value is not detected, and
 `check` does not look inside the search index (`rebuild_search` repairs it).
+
+`python tests/parity/mcp/compare.py build/mcpprobe` compares MCP traffic and
+results, also with Yoke's Python environment.
 
 `scripts/test_tls.sh build/fetch` checks certificate handling.

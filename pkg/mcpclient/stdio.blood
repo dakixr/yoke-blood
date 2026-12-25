@@ -1,0 +1,128 @@
+namespace mcpclient
+
+priv shareable extern service Sys {
+    fn save(dir: [u8], home: [u8], body: [u8]) -> i32 = "yoke_mcp_save";
+    fn start(cwd: [u8], argv: [u8], env: [u8]) -> u64 = "yoke_mcp_start";
+    fn send(h: u64, data: [u8]) -> i64 = "yoke_mcp_send";
+    fn read(h: u64, mut buf: [u8], wait_ms: i32) -> i64 = "yoke_mcp_read";
+    fn errors(h: u64, mut buf: [u8]) -> u64 = "yoke_mcp_errors";
+    fn close(h: u64) = "yoke_mcp_close";
+}
+
+priv fn pack(mut b: std.bytes.Bytes, value: str) fails { Error } {
+    for i in 0..value.len() { if value.byte(i) == 0 { fail problem("embedded null byte") } }
+    b.push_str(value)
+    b.push_byte(0)
+}
+
+priv fn spawn(s: Session) -> u64 needs { Sys } fails { Error } {
+    let args = std.bytes.Bytes.new()
+    pack(mut args, (yoke.opt_str(s.server.entry, "command") ?? "").trim())?
+    for arg in yoke.str_list(s.server.entry, "args") { pack(mut args, expand(s, arg))? }
+    let base = "PATH HOME USER LOGNAME LANG TMPDIR TMP TEMP TERM SHELL SYSTEMROOT WINDIR COMSPEC PATHEXT APPDATA LOCALAPPDATA USERPROFILE HOMEDRIVE HOMEPATH XDG_RUNTIME_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS".split(" ")
+    let inherit = yoke.str_list(s.server.entry, "env_vars")
+    let explicit = s.server.entry.get("env") ?? std.json.Value.Null
+    let env = std.bytes.Bytes.new()
+    for key in s.environment.keys_view() {
+        let value = s.environment.lookup(key) ?? ""
+        if explicit.get_view(key).is_some() { continue }
+        if base.contains(std.text.upper(key)) || key.starts_with("LC_") || inherit.contains(key) {
+            pack(mut env, "$key=$value")?
+        }
+    }
+    if explicit is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i].contains("=") { fail problem("illegal environment variable name") }
+            pack(mut env, "${keys[i]}=${expand(s, values[i].as_str() ?? "")}")?
+        }
+    }
+    let h = Sys.start(s.server.cwd, args.view_of(), env.view_of())
+    if h == 0 { fail problem("Could not start MCP server") }
+    h
+}
+
+priv fn deadline(ms: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), ms * 1_000_000)
+}
+
+priv fn write_line(h: u64, body: str, until: u64, method: str, token: Option<std.tasks.CancelToken> = .None)
+    needs { Sys, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let line = std.bytes.of_str("$body\n")
+    let at: u64 = 0
+    while at < line.len() {
+        if token is .Some(t) && t.is_cancelled() { fail problem("MCP request `$method` cancelled") }
+        if std.sys.Clock.now() >= until { fail problem("MCP request `$method` timed out") }
+        let n = Sys.send(h, line.view_of()[at..line.len()])
+        if n < 0 { fail problem("MCP server is not running") }
+        at += n.to_u64()
+    }
+}
+
+priv fn reply(root: str, id: std.json.Value, method: str) -> str {
+    let o = yoke.Obj.new().str("jsonrpc", "2.0").raw("id", id.encode())
+    if method == "ping" { return o.raw("result", "{}").done() }
+    if method == "roots/list" {
+        let uri = "file://"
+        std.enc.push_percent(mut uri, root, .Path)
+        let item = yoke.Obj.new().str("uri", uri).str("name", std.path.file_name(root) ?? root.clone()).done()
+        return o.raw("result", yoke.Obj.new().raw("roots", "[$item]").done()).done()
+    }
+    o.raw("error", yoke.Obj.new().num("code", -32601).str("message", "Unsupported MCP request: $method").done()).done()
+}
+
+priv fn consume(mut s: Session, bytes: [u8], id: i64, until: u64, method: str) -> Option<std.json.Value>
+    needs { Sys, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] != '\n' { continue }
+        s.pending.push_bytes(bytes[start..i])
+        start = i + 1
+        let parsed = try std.json.Value.parse_bytes(s.pending.view_of())
+        s.pending.clear()
+        let .Ok(v) = parsed else { continue }
+        if matches(v, id) {
+            s.pending.push_bytes(bytes[start..bytes.len()])
+            return .Some(v)
+        }
+        let .Some(name) = yoke.opt_str(v, "method") else { continue }
+        if v.get_view("id") is .Some(rid) && !rid.is_null() {
+            write_line(s.handle, reply(s.root, rid, name), until, method)?
+        } else if name == "notifications/tools/list_changed" { s.changed = true }
+    }
+    s.pending.push_bytes(bytes[start..bytes.len()])
+    .None
+}
+
+priv fn pump(mut s: Session, id: i64, until: u64, method: str, token: std.tasks.CancelToken) -> std.json.Value
+    needs { Sys, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    if !s.pending.is_empty() {
+        let old = std.mem.replace(mut s.pending, std.bytes.Bytes.new())
+        if consume(mut s, old.view_of(), id, until, method)? is .Some(v) { return v }
+    }
+    let buf = Vec.filled<u8>(65536, 0)
+    while true {
+        if token.is_cancelled() || std.tasks.scope_cancelled() {
+            if id != 0 {
+                let cancel = yoke.Obj.new().str("jsonrpc", "2.0").str("method", "notifications/cancelled")
+                    .raw("params", yoke.Obj.new().num("requestId", id).done()).done()
+                write_line(s.handle, cancel, deadline(50), method) ?? ()
+            }
+            fail problem("MCP request `$method` cancelled")
+        }
+        if std.sys.Clock.now() >= until { fail problem("MCP request `$method` timed out") }
+        let n = Sys.read(s.handle, mut buf, if id == 0 { 0 } else { 10 })
+        if n < 0 { fail problem("MCP server stopped") }
+        if n == 0 && id == 0 { break }
+        if n > 0 {
+            if consume(mut s, buf.view_of()[0..n.to_u64()], id, until, method)? is .Some(v) { return v }
+        }
+    }
+    .Null
+}
+
+priv fn exchange(mut s: Session, body: str, method: str, id: i64, timeout: u64, token: std.tasks.CancelToken) -> std.json.Value
+    needs { Sys, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let until = deadline(timeout)
+    write_line(s.handle, body, until, method, .Some(token))?
+    pump(mut s, id, until, method, token)?
+}
