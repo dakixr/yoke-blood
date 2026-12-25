@@ -1,0 +1,7 @@
+/// `yoke`: messages, tools, providers and the agent loop. No terminal or daemon code.
+Package {
+    name: "yoke"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

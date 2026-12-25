@@ -1,0 +1,334 @@
+/// `rg` and `fd`: typed wrappers over the installed binaries.
+namespace yoke
+
+priv const TIMEOUT_NS: u64 = 20_000_000_000
+
+struct Ran { out: str, err: str, code: i64 }
+
+/// Runs a search binary in `dir`, or explains why it did not finish.
+priv fn search(name: str, move args: Vec<str>, dir: str) -> Result<Ran, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(name)
+    cmd.args = args
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = TIMEOUT_NS
+    try {
+        let runs = std.sys.run_capture_batch([cmd], 1)?
+        let r = runs[0]
+        if r.timed_out { return .Err("$name timed out after 20 seconds") }
+        if r.spawn.is_some() { return .Err("'$name' was not found on PATH") }
+        let code: i64 = match r.status { .Code { code } => code.to_i64(), .Signal { number } => -number.to_i64(), .Unknown => -1 }
+        .Ok(Ran { out: std.text.from_utf8_lossy(r.stdout.view_of()), err: std.text.from_utf8_lossy(r.stderr.view_of()), code })
+    } catch { e => .Err("$e") }
+}
+
+priv fn search_dir(w: Workspace, args: std.json.Value, tool: str) -> str needs { std.sys.Fs } fails { BadArgs } {
+    let .Some(given) = opt_str(args, "root_dir") else { return w.root.clone() }
+    let dir = w.resolve(given)?
+    let is_dir = try { std.sys.Fs.stat(dir)?.kind == .Dir } catch {
+        std.sys.IoError { .. } => fail BadArgs { message: "Invalid $tool root_dir: $given" },
+    }
+    if !is_dir {
+        let what = if tool == "rg" { "files" } else { "search locations" }
+        fail BadArgs { message: "$tool root_dir is not a directory: $dir. Use paths for $what." }
+    }
+    dir
+}
+
+priv fn repeat(mut out: Vec<str>, option: str, values: Vec<str>) {
+    for v in values {
+        out.push(option.clone())
+        out.push(v.clone())
+    }
+}
+
+priv fn when(mut out: Vec<str>, on: bool, option: str) { if on { out.push(option.clone()) } }
+
+/// Result items plus the shorter table the model sees.
+struct Items { json: Vec<str>, spaced: Vec<u64>, rows: Vec<Vec<Cell>>, paths: Vec<str>, label: str }
+
+priv fn no_items(label: str) -> Items { Items { json: [], spaced: [], rows: [], paths: [], label: label.clone() } }
+
+struct Limits { limit: Option<u64>, last: bool, chars: u64 }
+
+priv fn limits(args: std.json.Value) -> Limits fails { BadArgs } {
+    let limit = opt_u64(args, "limit")
+    let last = (opt_str(args, "take") ?? "first") == "last"
+    if last && limit.is_none() { fail BadArgs { message: "take='last' requires limit" } }
+    Limits { limit, last, chars: opt_u64(args, "max_output_chars") ?? 12_000 }
+}
+
+/// Picks the items to return: first the caller's limit, then the character budget.
+priv fn window(items: Items, l: Limits) -> (u64, u64, bool) {
+    let total = items.json.len()
+    let from: u64 = 0
+    let to = total
+    if l.limit is .Some(n) {
+        if n < total {
+            if l.last { from = total - n } else { to = n }
+        }
+    }
+    // Length of {"ok": true, "output": [], "exit_code": 0} as Python writes it.
+    let used: u64 = 43
+    let end = from
+    while end < to {
+        used += items.spaced[end] + (if end > from { 2 } else { 0 })
+        if used > l.chars { return (from, end, true) }
+        end += 1
+    }
+    (from, end, false)
+}
+
+priv fn finish(ran: Ran, items: Items, l: Limits, table: |Items, u64, u64| -> str, noun: str) -> ToolResult {
+    let (from, to, cut) = window(items, l)
+    let o = ok().raw("output", json_list(items.json.slice(from, to))).num("exit_code", ran.code)
+    let body = table(items, from, to)
+    let shown = "ok: true\n$body"
+    let truncated = cut
+    let diagnostic: str = ""
+    if ran.err.trim().len() > 0 {
+        let e = ran.err.trim().clone()
+        diagnostic = first_chars(e, l.chars)
+        truncated = truncated || diagnostic != e
+    }
+    if cut {
+        o = o.bool("truncated", true).str("summary", "showing ${to - from} $noun")
+    }
+    if diagnostic.len() > 0 { o = o.str("stderr", diagnostic) }
+    if truncated {
+        if !cut { o = o.bool("truncated", true) }
+        shown.push("\ntruncated: true")
+    }
+    if cut { shown.push("\n${toon_field("summary", "showing ${to - from} $noun")}") }
+    if diagnostic.len() > 0 { shown.push("\n${toon_field("stderr", diagnostic)}") }
+    // Rows that do not fit a table are sent as plain JSON.
+    if body.len() == 0 { ToolResult { json: o.done() } } else { ToolResult { json: o.done(), shown } }
+}
+
+priv fn search_failed(name: str, ran: Ran, l: Limits) -> ToolResult {
+    let parts: Vec<str> = []
+    if ran.err.trim().len() > 0 { parts.push(ran.err.trim().clone()) }
+    if ran.out.trim().len() > 0 { parts.push(ran.out.trim().clone()) }
+    let text = if parts.len() > 0 { std.text.join(parts, "\n") } else { "$name failed with exit code ${ran.code}" }
+    let error = first_chars(text, l.chars)
+    let o = failure(error).num("exit_code", ran.code)
+    if error != text { o = o.bool("truncated", true) }
+    ToolResult.of(o.done())
+}
+
+pub fn rg(w: Workspace, args: std.json.Value) -> ToolResult needs { std.sys.Fs, std.sys.Process } fails { BadArgs } {
+    let mode = opt_str(args, "mode") ?? "matches"
+    let patterns = str_list(args, "patterns")
+    let l = limits(args)?
+    if mode == "files" && patterns.len() > 0 { fail BadArgs { message: "patterns must be empty when mode='files'" } }
+    if mode != "files" && patterns.len() == 0 { fail BadArgs { message: "patterns must contain at least one pattern" } }
+    let only = flag(args, "only_matching")
+    if only && mode != "matches" { fail BadArgs { message: "only_matching is valid only when mode='matches'" } }
+    let matching = opt_str(args, "matching") ?? "regex"
+    if flag(args, "pcre2") && matching != "regex" { fail BadArgs { message: "pcre2 requires matching='regex'" } }
+    let dir = search_dir(w, args, "rg")?
+    let a: Vec<str> = match mode[0..mode.len()] {
+        "files" => ["--files", "--null"],
+        "files_with_matches" => ["--files-with-matches", "--null"],
+        "count" => ["--count", "--with-filename", "--null"],
+        "matches" => ["--json"],
+        _ => fail BadArgs { message: "mode: Input should be 'matches', 'files', 'files_with_matches' or 'count'" },
+    }
+    let case = opt_str(args, "case") ?? "sensitive"
+    when(mut a, case == "insensitive", "--ignore-case")
+    when(mut a, case == "smart", "--smart-case")
+    when(mut a, matching == "fixed", "--fixed-strings")
+    when(mut a, matching == "word", "--word-regexp")
+    when(mut a, flag(args, "pcre2"), "--pcre2")
+    when(mut a, flag(args, "multiline"), "--multiline")
+    when(mut a, flag(args, "invert"), "--invert-match")
+    for (key, option) in [("context_before", "--before-context"), ("context_after", "--after-context"), ("max_matches_per_file", "--max-count")] {
+        let n = opt_u64(args, key) ?? 0
+        if n > 0 { repeat(mut a, option, ["$n"]) }
+    }
+    when(mut a, flag(args, "hidden"), "--hidden")
+    let ignore = opt_str(args, "ignore") ?? "normal"
+    when(mut a, ignore == "none", "--no-ignore")
+    when(mut a, ignore == "no_vcs", "--no-ignore-vcs")
+    if (opt_str(args, "sort") ?? "none") == "path" { repeat(mut a, "--sort", ["path"]) }
+    repeat(mut a, "--glob", str_list(args, "globs"))
+    repeat(mut a, "--type", str_list(args, "types"))
+    repeat(mut a, "--regexp", patterns)
+    a.push("--")
+    let paths = str_list(args, "paths")
+    if paths.len() == 0 { a.push(dir.clone()) }
+    for p in paths { a.push(p.clone()) }
+    let ran = match search("rg", move a, dir) {
+        .Ok(r) => r,
+        .Err(e) => return ToolResult.of(failure(e).done()),
+    }
+    if ran.code != 0 && ran.code != 1 { return search_failed("rg", ran, l) }
+    if mode == "matches" {
+        let items = parse_matches(ran.out, only)
+        return finish(ran, items, l, { (i: Items, from: u64, to: u64) -> str => match_table(i, from, to, only) }, "matches")
+    }
+    if mode == "count" {
+        return finish(ran, parse_counts(ran.out), l, { (i: Items, from: u64, to: u64) -> str =>
+            if from == to { "output: []" } else { toon_table("counts", ["path", "count"], i.rows.slice(from, to)) }
+        }, "counts")
+    }
+    finish(ran, path_items(split_nul(ran.out)), l, { (i: Items, from: u64, to: u64) -> str =>
+        if from == to { "output: []" } else { toon_array("paths", i.paths.slice(from, to)) }
+    }, "paths")
+}
+
+/// Rows keep `kind` first; the table drops that column when every row is a match.
+priv fn match_table(i: Items, from: u64, to: u64, only: bool) -> str {
+    if from == to { return "output: []" }
+    let context = false
+    for r in from..to {
+        // A match row with several submatches does not fit the table.
+        if i.rows[r].len() == 0 { return "" }
+        if i.rows[r][0] is .Text(kind) { context = context || kind != "match" }
+    }
+    let rows: Vec<Vec<Cell>> = []
+    for r in from..to { rows.push(if context { i.rows[r].clone() } else { i.rows[r].slice(1, i.rows[r].len()) }) }
+    let fields: Vec<str> = if only { ["path", "line", "text", "start", "end"] } else { ["path", "line", "text", "match", "start", "end"] }
+    if context { fields = std.text.split("kind,${std.text.join(fields, ",")}", ",") }
+    toon_table("matches", fields, rows)
+}
+
+priv fn split_nul(s: str) -> Vec<str> { s.split("\0").filter({ p => p.len() > 0 }) }
+
+priv fn path_items(paths: Vec<str>) -> Items {
+    let items = no_items("paths")
+    for p in paths {
+        let j = json_str(p)
+        items.spaced.push(char_count(j))
+        items.json.push(j)
+        items.paths.push(p.clone())
+    }
+    items
+}
+
+priv fn parse_counts(out: str) -> Items {
+    let items = no_items("counts")
+    let at: u64 = 0
+    while (try out.find_from("\0", at)) is .Ok(nul) {
+        let end = out.find_from("\n", nul) ?? out.len()
+        let path = out[at..nul].clone()
+        let n = std.num.parse_i64(out[nul + 1..end]) ?? 0
+        let j = Obj.new().str("path", path).num("count", n).done()
+        items.spaced.push(char_count(j) + 3)
+        items.json.push(j)
+        items.rows.push([.Text(path), .Int(n)])
+        at = std.num.min(end + 1, out.len())
+    }
+    items
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(x) => opt_str(x, "text") ?? opt_str(x, "bytes") ?? "", .None => "" }
+}
+
+priv fn parse_matches(out: str, only: bool) -> Items {
+    let items = no_items("matches")
+    for line in out.lines() {
+        // Skip the begin, end and summary records without parsing them.
+        if !line.starts_with("{\"type\":\"match\"") && !line.starts_with("{\"type\":\"context\"") { continue }
+        let event = std.json.Value.parse(line) ?? std.json.Value.Null
+        let .Some(data) = event.get_view("data") else { continue }
+        let kind = opt_str(event, "type") ?? ""
+        let path = text_of(data, "path")
+        let number = (opt_u64(data, "line_number") ?? 0).to_i64()
+        let text = text_of(data, "lines")
+        while text.ends_with("\n") { text = text[0..text.len() - 1].clone() }
+        let subs: Vec<(str, i64, i64)> = []
+        if data.get_view("submatches") is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(s) {
+                    subs.push((text_of(s, "match"), (opt_u64(s, "start") ?? 0).to_i64(), (opt_u64(s, "end") ?? 0).to_i64()))
+                }
+            }
+        }
+        if only {
+            if kind == "match" {
+                for (t, s, e) in subs {
+                    let j = Obj.new().str("kind", "match").str("path", path).num("line", number).str("text", t)
+                        .num("start", s).num("end", e).done()
+                    items.spaced.push(char_count(j) + 11)
+                    items.json.push(j)
+                    items.rows.push([.Text("match"), .Text(path.clone()), .Int(number), .Text(t.clone()), .Int(s), .Int(e)])
+                }
+            }
+            continue
+        }
+        let list = subs.map({ m => Obj.new().str("text", m.0).num("start", m.1).num("end", m.2).done() })
+        let j = Obj.new().str("kind", kind).str("path", path).num("line", number).str("text", text)
+            .raw("submatches", json_list(list)).done()
+        let gaps = 9 + subs.len() * 5 + (if subs.len() > 1 { subs.len() - 1 } else { 0 })
+        items.spaced.push(char_count(j) + gaps)
+        items.json.push(j)
+        let row: Vec<Cell> = [.Text(kind.clone()), .Text(path), .Int(number), .Text(text)]
+        if kind == "context" && subs.len() == 0 {
+            row.push(.Null)
+            row.push(.Null)
+            row.push(.Null)
+        } else if subs.len() == 1 {
+            row.push(.Text(subs[0].0.clone()))
+            row.push(.Int(subs[0].1))
+            row.push(.Int(subs[0].2))
+        } else {
+            row = []
+        }
+        items.rows.push(row)
+    }
+    items
+}
+
+pub fn fd(w: Workspace, args: std.json.Value) -> ToolResult needs { std.sys.Fs, std.sys.Process } fails { BadArgs } {
+    let l = limits(args)?
+    let min = opt_u64(args, "min_depth")
+    let max = opt_u64(args, "max_depth")
+    if min is .Some(lo) {
+        if max is .Some(hi) {
+            if lo > hi { fail BadArgs { message: "min_depth cannot exceed max_depth" } }
+        }
+    }
+    if flag(args, "details") || opt_str(args, "filter_pattern").is_some() {
+        fail BadArgs { message: "details and filter_pattern are not supported yet" }
+    }
+    let dir = search_dir(w, args, "fd")?
+    let a: Vec<str> = []
+    repeat(mut a, "--type", str_list(args, "types"))
+    repeat(mut a, "--extension", str_list(args, "extensions"))
+    repeat(mut a, "--exclude", str_list(args, "excludes"))
+    let mode = opt_str(args, "match_mode") ?? "regex"
+    when(mut a, mode == "glob", "--glob")
+    when(mut a, mode == "fixed", "--fixed-strings")
+    let case = opt_str(args, "case") ?? "auto"
+    when(mut a, case == "sensitive", "--case-sensitive")
+    when(mut a, case == "insensitive", "--ignore-case")
+    when(mut a, flag(args, "full_path"), "--full-path")
+    when(mut a, flag(args, "hidden"), "--hidden")
+    let ignore = opt_str(args, "ignore") ?? "normal"
+    when(mut a, ignore == "none", "--no-ignore")
+    when(mut a, ignore == "no_vcs", "--no-ignore-vcs")
+    repeat(mut a, "--ignore-file", str_list(args, "ignore_files"))
+    when(mut a, flag(args, "follow_symlinks"), "--follow")
+    if min is .Some(n) { repeat(mut a, "--min-depth", ["$n"]) }
+    if max is .Some(n) { repeat(mut a, "--max-depth", ["$n"]) }
+    for (key, option) in [("changed_within", "--changed-within"), ("changed_before", "--changed-before"), ("size", "--size")] {
+        if opt_str(args, key) is .Some(v) { repeat(mut a, option, [v]) }
+    }
+    when(mut a, flag(args, "absolute_paths"), "--absolute-path")
+    a.push("--print0")
+    let sorted = (opt_str(args, "sort") ?? "none") == "path"
+    if l.limit is .Some(n) {
+        if !l.last && !sorted { repeat(mut a, "--max-results", ["$n"]) }
+    }
+    repeat(mut a, "--search-path", str_list(args, "paths"))
+    if opt_str(args, "pattern") is .Some(p) { repeat(mut a, "--", [p]) }
+    let ran = match search("fd", move a, dir) {
+        .Ok(r) => r,
+        .Err(e) => return ToolResult.of(failure(e).done()),
+    }
+    if ran.code != 0 && ran.code != 1 { return search_failed("fd", ran, l) }
+    let paths = split_nul(ran.out)
+    if sorted { paths.sort() }
+    finish(ran, path_items(paths), l, { (i: Items, from: u64, to: u64) -> str => toon_array("paths", i.paths.slice(from, to)) }, "results")
+}

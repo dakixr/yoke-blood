@@ -1,0 +1,181 @@
+/// Streaming Chat Completions, as spoken by OpenCode Go.
+namespace yoke
+
+pub struct Provider {
+    name: str
+    base_url: str
+    api_key: str
+    model: str
+    effort: Option<str>
+    max_tokens: u64
+    session_id: str
+    max_retries: u64
+}
+
+@derive(Show) pub enum ProviderError {
+    /// The request failed and will not be retried.
+    Failed { message: str },
+    Cancelled,
+}
+
+@derive(Copy) pub struct Usage { input: u64 = 0, output: u64 = 0, cached: u64 = 0 }
+
+pub struct Reply { message: Message, usage: Usage }
+
+pub enum Delta { Text(str), Reasoning(str) }
+
+pub fn chat_body(p: Provider, messages: Vec<Message>, tools: str) -> str {
+    let list = close_tool_batches(messages).map({ m => m.to_chat_json() })
+    let o = Obj.new().str("model", p.model).raw("messages", json_list(list)).bool("stream", true)
+        .raw("stream_options", "{\"include_usage\":true}")
+    if tools.len() > 0 { o = o.raw("tools", tools).str("tool_choice", "auto") }
+    o = o.num("max_tokens", p.max_tokens.to_i64())
+    if p.effort is .Some(e) { o = o.str("reasoning_effort", e) }
+    o.done()
+}
+
+/// Sends one request and streams the answer. Retries only before any output arrives.
+pub fn complete(p: Provider, messages: Vec<Message>, tools: str, on_delta: |Delta| -> ()) -> Reply
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { ProviderError } {
+    let body = chat_body(p, messages, tools)
+    let attempt: u64 = 0
+    while true {
+        let started = false
+        let result = try stream_once(p, body, { d =>
+            started = true
+            on_delta(d)
+        })
+        match move result {
+            .Ok(reply) => return reply,
+            .Err(.Fatal { message }) => fail .Failed { message },
+            .Err(.Stopped) => fail .Cancelled,
+            .Err(.Transient { message, wait_ms }) => {
+                if started || attempt >= p.max_retries { fail .Failed { message } }
+                let backoff = std.num.min(1000 << std.num.min(attempt, 4), 15_000)
+                std.tasks.sleep(std.time.millis(std.num.max(backoff, wait_ms).to_i64())) catch { _ => fail .Cancelled }
+                attempt += 1
+            },
+        }
+    }
+    fail .Cancelled
+}
+
+enum Attempt { Fatal { message: str }, Transient { message: str, wait_ms: u64 }, Stopped }
+
+priv fn from_client(e: http.ClientError) -> Attempt {
+    if e is .Request { kind: .Cancelled, .. } { return .Stopped }
+    if e.is_retryable() { .Transient { message: e.describe(), wait_ms: 0 } } else { .Fatal { message: e.describe() } }
+}
+
+priv fn stream_once(p: Provider, body: str, on_delta: |Delta| -> ()) -> Reply
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Attempt } {
+    let local = p.base_url.starts_with("http://")
+    let config = http.StreamConfig { allow_http: local, allow_private_ips: true }
+    let stream = try {
+        let req = http.ClientRequest.post("${p.base_url}/chat/completions").with_json_body(body)
+            .with_header("Authorization", "Bearer ${p.api_key}")?
+            .with_header("x-opencode-session", p.session_id)?
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 900_000, total_ms: 0, idle_ms: 900_000 })
+        http.HttpStream.open(req, config)?
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail .Fatal { message: "The API key contains characters a header cannot carry." },
+        e => fail from_client(e),
+    }
+    defer http.HttpStream.close(move stream)
+    if !stream.is_ok() {
+        let status = stream.status()
+        let retry = std.num.parse_u64(stream.header("retry-after") ?? "0") ?? 0
+        let text = stream.read_all_text() ?? ""
+        let message = "HTTP $status from ${p.name}: ${first_chars(text, 2000)}"
+        if status == 408 || status == 409 || status == 429 || status >= 500 {
+            fail .Transient { message, wait_ms: retry * 1000 }
+        }
+        fail .Fatal { message }
+    }
+    let parser = http.SseParser.new()
+    let acc = Accumulator {}
+    while !acc.done {
+        let event = try { stream.next_sse(mut parser)? } catch { e => fail from_client(e) }
+        let .Some(e) = event else { break }
+        accept(mut acc, e.data, on_delta)?
+    }
+    if !acc.done || !acc.finished { fail .Fatal { message: "${p.name} stream ended before completion." } }
+    for c in acc.calls {
+        if c.id.len() == 0 || c.name.len() == 0 { fail .Fatal { message: "${p.name} returned an invalid stream payload." } }
+    }
+    let reasoning: Option<str> = if acc.reasoning.len() > 0 { .Some(acc.reasoning) } else { .None }
+    Reply { message: Message { role: .Assistant, content: acc.text, reasoning, calls: acc.calls }, usage: acc.usage }
+}
+
+struct Accumulator {
+    text: str = ""
+    reasoning: str = ""
+    calls: Vec<ToolCall> = []
+    /// The provider's index for each entry of `calls`.
+    slots: Vec<u64> = []
+    usage: Usage = Usage {}
+    finished: bool = false
+    done: bool = false
+}
+
+priv fn accept(mut acc: Accumulator, data: str, on_delta: |Delta| -> ()) fails { Attempt } {
+    if data.trim() == "[DONE]" {
+        acc.done = true
+        return
+    }
+    let v = try { std.json.Value.parse(data)? } catch {
+        std.json.Bad { .. } => fail .Fatal { message: "The provider returned an invalid stream payload." },
+    }
+    if v.get_view("error") is .Some(e) {
+        if !e.is_null() { fail .Fatal { message: "The provider returned a stream error: ${e.encode()}" } }
+    }
+    if v.get_view("usage") is .Some(u) {
+        if u.is_object() {
+            acc.usage = Usage { input: opt_u64(u, "prompt_tokens") ?? 0, output: opt_u64(u, "completion_tokens") ?? 0 }
+            if u.get_view("prompt_tokens_details") is .Some(d) { acc.usage.cached = opt_u64(d, "cached_tokens") ?? 0 }
+        }
+    }
+    let .Some(choices) = v.get_view("choices") else { return }
+    for i in 0..choices.len() {
+        let .Some(choice) = choices.at_view(i) else { continue }
+        if (opt_u64(choice, "index") ?? 0) != 0 { continue }
+        if choice.get_view("finish_reason") is .Some(r) { acc.finished = acc.finished || !r.is_null() }
+        let .Some(delta) = choice.get_view("delta") else { continue }
+        if opt_str(delta, "content") is .Some(t) {
+            if t.len() > 0 {
+                acc.text.push(t)
+                on_delta(.Text(t))
+            }
+        }
+        if opt_str(delta, "reasoning_content") is .Some(t) {
+            if t.len() > 0 {
+                acc.reasoning.push(t)
+                on_delta(.Reasoning(t))
+            }
+        }
+        if delta.get_view("tool_calls") is .Some(calls) {
+            for k in 0..calls.len() {
+                if calls.at_view(k) is .Some(c) { merge_call(mut acc, c)? }
+            }
+        }
+    }
+}
+
+priv fn merge_call(mut acc: Accumulator, c: std.json.Value) fails { Attempt } {
+    let .Some(slot) = opt_u64(c, "index") else {
+        fail .Fatal { message: "The provider returned an invalid stream payload." }
+    }
+    let at = acc.slots.len()
+    for i in 0..acc.slots.len() { if acc.slots[i] == slot { at = i } }
+    if at == acc.slots.len() {
+        acc.slots.push(slot)
+        acc.calls.push(ToolCall { id: "", name: "", arguments: "" })
+    }
+    if opt_str(c, "id") is .Some(id) { if id.len() > 0 { acc.calls[at].id = id } }
+    if c.get_view("function") is .Some(f) {
+        if opt_str(f, "name") is .Some(n) { acc.calls[at].name.push(n) }
+        if opt_str(f, "arguments") is .Some(a) { acc.calls[at].arguments.push(a) }
+    }
+}

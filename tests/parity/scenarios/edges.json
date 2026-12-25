@@ -1,0 +1,10 @@
+[
+  {"calls": [["skill", {"load": ["demo", "ghost", "demo"]}], ["read", {"path": "src/long.txt"}], ["read", {"path": "src/long.txt", "offset": 399}], ["read", {"path": "src/long.txt", "offset": 900}], ["read", {"path": "src/wide.txt"}]]},
+  {"calls": [["rg", {"patterns": ["needle"], "paths": ["src/uni.txt"], "context_before": 1, "context_after": 1}], ["rg", {"patterns": ["needle"], "paths": ["src/long.txt"], "limit": 2}], ["rg", {"patterns": ["needle"], "paths": ["src/long.txt"], "only_matching": true, "max_output_chars": 400}], ["rg", {"patterns": ["needle"], "mode": "count", "sort": "path"}], ["rg", {"patterns": ["needle"], "mode": "files_with_matches", "sort": "path"}], ["rg", {"patterns": ["absent"]}], ["rg", {"patterns": ["("]}]]},
+  {"calls": [["rg", {"patterns": ["llo|dash"], "paths": ["src/uni.txt"]}], ["fd", {"sort": "path"}], ["fd", {"pattern": "absent"}], ["fd", {"pattern": "txt", "sort": "path", "limit": 1, "take": "last"}], ["fd", {"pattern": "("}], ["rg", {"patterns": ["x"], "root_dir": "notes.txt"}]]},
+  {"calls": [["edit", {"path": "src/uni.txt", "oldText": "e", "newText": "E"}]]},
+  {"calls": [["edit", {"path": "src/uni.txt", "edits": [{"oldText": "end", "newText": "END"}, {"oldText": "d", "newText": "D", "replaceAll": true}]}]]},
+  {"calls": [["edit", {"path": "src/uni.txt", "oldText": "l", "newText": "L", "occurrence": 9}], ["edit", {"path": "deep/dir/new.json", "newText": "{\"a\":1}"}], ["edit", {"path": "notes.txt", "deleteFile": true}], ["read", {"path": "src/uni.txt"}], ["read", {"path": "src"}]]},
+  {"calls": [["command_exec", {"cmd": "printf 'a\\r\\nb\\n'; exec >&- 2>&-; sleep 1"}], ["command_exec", {"argv": ["sh", "-c", "pwd; kill -9 $$"]}], ["command_exec", {}], ["write", {"path": "no/dir/x", "content": "é"}], ["write", {"path": "no/dir/x", "content": "é", "createDirs": true}]]},
+  {"text": "Edge cases done."}
+]

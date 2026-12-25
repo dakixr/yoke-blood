@@ -1,0 +1,48 @@
+# Working on yoke-blood
+
+This is a port of Python Yoke (https://github.com/dakixr/yoke) to Blood 0.0.23.
+Python Yoke is the specification: read its source and `src/yoke/docs` before
+porting a feature, and match its behavior and its provider-visible text.
+
+## Rules
+
+- Never write to `~/.yoke`. Data goes in `~/.yoke-blood`.
+- All HTTP that leaves the machine goes through `http.HttpStream` with
+  `ossl.Live`. `http.Client`, `ClientFetch` and `Client.Reactor` use Blood's
+  unaudited TLS, so do not use them.
+- A runtime trap kills the whole process. Check indexes, conversions, UTF-8
+  boundaries and arithmetic on anything that comes from outside, and return an
+  error instead.
+- Not ported, by decision: Python tool and provider plugins, the SDK, the
+  `yoke-subagents` skill, `yoke-mcp`, and Windows.
+- Leave out Pydantic's boilerplate in validation errors. Keep the message.
+- Packages own their state and have a small public interface. Aim for files of
+  at most 400 lines.
+
+## Packages
+
+| Path | Namespace | Owns |
+| --- | --- | --- |
+| `pkg/ossl` | `ossl` | TLS over the system OpenSSL |
+| `pkg/agent` | `yoke` | Messages, tools, providers, agent loop |
+| `app` | `app` | Command line |
+| `tools/fetch` | `fetch` | TLS test program |
+
+## Build and test
+
+Read `skills/blood/SKILL.md` in the Blood repository first. If your CPU cannot
+run the compiler, set `YOKE_BUILD_HOST` to a Mac that can:
+
+```sh
+scripts/remote.sh blood check                       # type-check there
+scripts/build_linux.sh app.main build/yoke-blood    # cross-build and copy back
+```
+
+`YOKE_BUILD_DIR` picks the directory on the build host. Use your own when
+someone else is building.
+
+`tests/parity/run.sh YOKE YOKE_BLOOD` runs both programs against a scripted
+model and compares every request they send. Run it after any change to
+messages, tools or providers. Add a scenario when you port a tool.
+
+`scripts/test_tls.sh build/fetch` checks certificate handling.

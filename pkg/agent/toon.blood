@@ -1,0 +1,115 @@
+/// The subset of TOON 4.1 that Yoke uses to shorten search results for the model.
+namespace yoke
+
+pub enum Cell { Null, Int(i64), Text(str) }
+
+pub fn toon_table(name: str, fields: Vec<str>, rows: Vec<Vec<Cell>>) -> str {
+    if rows.len() == 0 { return "$name: []" }
+    let out = "$name[${rows.len()}]{${std.text.join(fields, ",")}}:"
+    for row in rows {
+        out.push("\n  ")
+        for i in 0..row.len() {
+            if i > 0 { out.push(",") }
+            push_cell(mut out, row[i])
+        }
+    }
+    out
+}
+
+pub fn toon_array(name: str, values: Vec<str>) -> str {
+    if values.len() == 0 { return "$name: []" }
+    let out = "$name[${values.len()}]: "
+    for i in 0..values.len() {
+        if i > 0 { out.push(",") }
+        push_text(mut out, values[i])
+    }
+    out
+}
+
+pub fn toon_field(name: str, value: str) -> str {
+    let out = "$name: "
+    push_text(mut out, value)
+    out
+}
+
+priv fn push_cell(mut out: str, c: Cell) {
+    match c {
+        .Null => out.push("null"),
+        .Int(n) => out.push_i64(n),
+        .Text(s) => push_text(mut out, s),
+    }
+}
+
+priv fn push_text(mut out: str, s: str) {
+    if needs_quotes(s) { push_quoted(mut out, s) } else { out.push(s) }
+}
+
+priv fn needs_quotes(s: str) -> bool {
+    let n = s.len()
+    if n == 0 { return true }
+    let first = s.byte(0)
+    let last = s.byte(n - 1)
+    if first == ' ' || first == '\t' || first == '-' || first == '#' || last == ' ' || last == '\t' { return true }
+    if s == "true" || s == "false" || s == "null" || is_numeric(s) { return true }
+    for i in 0..n {
+        let c = s.byte(i)
+        if c < 32 || c == ',' || c == ':' || c == '"' || c == '\\' { return true }
+        if c == '[' || c == ']' || c == '{' || c == '}' { return true }
+    }
+    false
+}
+
+/// `[+-]?digits(.digits)?(e[+-]?digits)?`
+priv fn is_numeric(s: str) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    if s.byte(0) == '+' || s.byte(0) == '-' { i = 1 }
+    let whole = digits(s, i)
+    if whole == i { return false }
+    i = whole
+    if i < n && s.byte(i) == '.' {
+        let end = digits(s, i + 1)
+        if end == i + 1 { return false }
+        i = end
+    }
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < n && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        let end = digits(s, i)
+        if end == i { return false }
+        i = end
+    }
+    i == n
+}
+
+priv fn digits(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    i
+}
+
+priv fn push_quoted(mut out: str, s: str) {
+    out.push("\"")
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 || c == '"' || c == '\\' {
+            out.push(s[from..i])
+            from = i + 1
+            match c {
+                '\\' => out.push("\\\\"),
+                '"' => out.push("\\\""),
+                '\n' => out.push("\\n"),
+                '\r' => out.push("\\r"),
+                '\t' => out.push("\\t"),
+                _ => {
+                    out.push("\\u00")
+                    out.push_byte(std.enc.hex_digit_lower((c / 16).to_u64()))
+                    out.push_byte(std.enc.hex_digit_lower((c % 16).to_u64()))
+                },
+            }
+        }
+    }
+    out.push(s[from..s.len()])
+    out.push("\"")
+}

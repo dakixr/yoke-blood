@@ -1,0 +1,89 @@
+/// Small helpers for writing JSON objects in a fixed key order and reading tool arguments.
+namespace yoke
+
+/// Writes one JSON object. Keys keep the order they are added in.
+pub struct Obj { priv out: std.bytes.Bytes, priv any: bool }
+
+pub fn Obj.new() -> Obj {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    Obj { out, any: false }
+}
+
+priv fn Obj.key(mut o: Obj, k: str) {
+    if o.any { o.out.push_str(",") }
+    o.any = true
+    std.json.push_str(mut o.out, k)
+    o.out.push_str(":")
+}
+
+pub fn Obj.str(move o: Obj, k: str, v: str) -> Obj {
+    Obj.key(mut o, k)
+    std.json.push_str(mut o.out, v)
+    o
+}
+
+/// Adds text that is already JSON.
+pub fn Obj.raw(move o: Obj, k: str, v: str) -> Obj {
+    Obj.key(mut o, k)
+    o.out.push_str(v)
+    o
+}
+
+pub fn Obj.num(move o: Obj, k: str, v: i64) -> Obj {
+    Obj.key(mut o, k)
+    o.out.push_i64(v)
+    o
+}
+
+pub fn Obj.bool(move o: Obj, k: str, v: bool) -> Obj { Obj.raw(move o, k, if v { "true" } else { "false" }) }
+
+pub fn Obj.done(move o: Obj) -> str {
+    o.out.push_str("}")
+    std.text.from_utf8_lossy(o.out.view_of())
+}
+
+pub fn json_list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+pub fn json_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+/// Arguments the model sent that the tool cannot accept.
+@derive(Show) pub struct BadArgs { message: str }
+
+pub fn opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) { .Some(x) => x.as_str(), .None => .None }
+}
+
+pub fn need_str(v: std.json.Value, key: str) -> str fails { BadArgs } {
+    match opt_str(v, key) { .Some(s) => s, .None => fail BadArgs { message: "$key: Field required" } }
+}
+
+pub fn opt_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) { .Some(x) => x.as_u64(), .None => .None }
+}
+
+pub fn flag(v: std.json.Value, key: str, or: bool = false) -> bool {
+    match v.get_view(key) { .Some(x) => x.as_bool() ?? or, .None => or }
+}
+
+pub fn str_list(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(x) {
+                if x.as_str() is .Some(s) { out.push(s) }
+            }
+        }
+    }
+    out
+}

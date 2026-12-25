@@ -1,0 +1,72 @@
+/// One agent turn: ask the model, run its tools, repeat until it answers.
+namespace yoke
+
+pub enum Event {
+    Text(str),
+    Reasoning(str),
+    ToolStart { call: ToolCall },
+    ToolEnd { call: ToolCall, result: ToolResult },
+    Used { usage: Usage },
+}
+
+pub struct Session {
+    provider: Provider
+    workspace: Workspace
+    /// JSON array of tool definitions.
+    tools: str
+    /// The system prompt, instructions and skill list. Sent before every request.
+    preamble: Vec<Message>
+    messages: Vec<Message>
+    skills: Vec<Skill> = []
+    active_skills: Vec<Skill> = []
+}
+
+/// Runs a turn to completion and returns the final answer.
+pub fn run_turn(mut s: Session, prompt: str, on_event: |Event| -> ()) -> str
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { ProviderError } {
+    s.messages.push(Message.user(prompt.clone()))
+    while true {
+        let request = s.preamble.clone()
+        request.append_move(project_interruptions(s.messages))
+        let reply = try {
+            complete(s.provider, request, s.tools, { d =>
+                match d { .Text(t) => on_event(.Text(t.clone())), .Reasoning(t) => on_event(.Reasoning(t.clone())) }
+            })?
+        } catch {
+            ProviderError.Cancelled => {
+                s.messages.push(Message.system(INTERRUPTED.clone()))
+                fail .Cancelled
+            },
+            e => fail e.clone(),
+        }
+        on_event(.Used { usage: reply.usage })
+        let calls = reply.message.calls.clone()
+        let text = reply.message.content.clone()
+        s.messages.push(reply.message)
+        if calls.len() == 0 { return text }
+        // Skill text follows the whole batch: providers reject anything between its results.
+        let context: Vec<Message> = []
+        for call in calls {
+            on_event(.ToolStart { call: call.clone() })
+            let result = if std.tasks.scope_cancelled() {
+                ToolResult.of(failure("Tool execution cancelled").bool("cancelled", true).done())
+            } else if call.name == "skill" {
+                let args = std.json.Value.parse(call.arguments) ?? std.json.Value.Null
+                let (json, extra) = activate_skills(s.skills, mut s.active_skills, args)
+                context.append_move(extra)
+                ToolResult.of(json)
+            } else {
+                run_tool(s.workspace, call)
+            }
+            s.messages.push(Message { role: .Tool, content: result.json.clone(), projected: result.shown.clone(), call_id: call.id.clone() })
+            on_event(.ToolEnd { call: call.clone(), result })
+        }
+        s.messages.append_move(context)
+        if std.tasks.scope_cancelled() {
+            s.messages.push(Message.system(INTERRUPTED.clone()))
+            fail .Cancelled
+        }
+    }
+    ""
+}

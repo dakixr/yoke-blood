@@ -1,0 +1,287 @@
+/// `read`, `write` and `edit`.
+namespace yoke
+
+priv const READ_LINES: u64 = 150
+priv const MAX_LINES: u64 = 2000
+priv const MAX_BYTES: u64 = 51_200
+
+priv fn path_error(path: str, error: str) -> str { failure(error).str("path", path).done() }
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind == .File } catch { std.sys.IoError { .. } => false }
+}
+
+/// Reads a UTF-8 file, or explains why it could not.
+priv fn read_text(shown: str, path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !exists(path) { return .Err(shown.clone()) }
+    if !is_file(path) { return .Err("Path is not a regular file: $shown") }
+    try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, .. } => .Err("$kind: $shown"),
+        std.Malformed { .. } => .Err("File is not valid UTF-8: $shown"),
+    }
+}
+
+pub fn format_size(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}B" }
+    let unit: u64 = if bytes < 1_048_576 { 1024 } else { 1_048_576 }
+    let tenths = (bytes * 10 + unit / 2) / unit
+    "${tenths / 10}.${tenths % 10}${if unit == 1024 { "KB" } else { "MB" }}"
+}
+
+pub fn read_file(w: Workspace, args: std.json.Value) -> str needs { std.sys.Fs } fails { BadArgs } {
+    let path = need_str(args, "path")?
+    let offset = opt_u64(args, "offset") ?? 1
+    let limit = opt_u64(args, "limit") ?? READ_LINES
+    if offset == 0 { fail BadArgs { message: "offset: Input should be greater than or equal to 1" } }
+    if limit == 0 { fail BadArgs { message: "limit: Input should be greater than or equal to 1" } }
+    let text = match read_text(path, w.resolve(path)?) {
+        .Ok(t) => t,
+        .Err(e) => return path_error(path, e),
+    }
+    // One pass finds the selected bytes and the line count.
+    let total: u64 = 1
+    let from: u64 = 0
+    let to = text.len()
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            total += 1
+            if total == offset { from = i + 1 }
+            if total == offset + limit { to = i }
+        }
+    }
+    if offset > total {
+        return path_error(path, "Offset $offset is beyond end of file ($total lines total)")
+    }
+    let (kept, lines, by_lines) = head(text[from..to])
+    let last = offset + lines - 1
+    let next: Option<u64> = .None
+    let content = if kept == 0 && to > from && lines == 0 {
+        let end = text.find_from("\n", from) ?? text.len()
+        let quoted = path.replace("'", "'\"'\"'")
+        "[Line $offset is ${format_size(end - from)}, exceeds ${format_size(MAX_BYTES)} limit. Use bash: sed -n '${offset}p' '$quoted' | head -c $MAX_BYTES]"
+    } else if from + kept < to {
+        next = .Some(last + 1)
+        let why = if by_lines { "" } else { " (${format_size(MAX_BYTES)} limit)" }
+        "${text[from..from + kept]}\n\n[Showing lines $offset-$last of $total$why. Use offset=${last + 1} to continue.]"
+    } else if offset - 1 + limit < total {
+        let at = offset + limit
+        next = .Some(at)
+        "${text[from..to]}\n\n[${total - (at - 1)} more lines in file. Use offset=$at to continue.]"
+    } else {
+        text[from..to].clone()
+    }
+    let o = ok().str("path", path).str("content", content).num("offset", offset.to_i64()).num("limit", limit.to_i64())
+    if next is .Some(n) { o = o.num("next_offset", n.to_i64()) }
+    o.done()
+}
+
+/// How much of `text` fits the output limits: bytes, whole lines, and whether lines ran out first.
+priv fn head(text: str) -> (u64, u64, bool) {
+    let lines: u64 = 0
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i <= text.len() {
+        if lines == MAX_LINES { return (kept, lines, true) }
+        let end = text.find_from("\n", i) ?? text.len()
+        if end > MAX_BYTES { return (kept, lines, false) }
+        kept = end
+        lines += 1
+        i = end + 1
+    }
+    (kept, lines, false)
+}
+
+priv fn save(path: str, content: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, content)?
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some("$kind: $path") }
+}
+
+/// Creates missing parents of `path`, but never the workspace root itself.
+priv fn make_parent(w: Workspace, path: str) -> Option<str> needs { std.sys.Fs } {
+    if !exists(w.root) {
+        return .Some("Workspace root does not exist or is not a directory: ${w.root}")
+    }
+    let parent = std.path.parent(path) ?? "/"
+    if exists(parent) { return .None }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some("$kind: $parent") }
+}
+
+pub fn write_file(w: Workspace, args: std.json.Value) -> str needs { std.sys.Fs } fails { BadArgs } {
+    let shown = need_str(args, "path")?
+    let content = need_str(args, "content")?
+    let path = w.resolve(shown)?
+    let existed = exists(path)
+    if existed && !is_file(path) { return path_error(shown, "Path is not a regular file: $shown") }
+    if existed && !flag(args, "overwrite") {
+        return path_error(shown, "File already exists. Set overwrite=true to replace it.")
+    }
+    if !exists(std.path.parent(path) ?? "/") {
+        if !flag(args, "createDirs") {
+            return path_error(shown, "Parent directory does not exist. Set createDirs=true to create it.")
+        }
+        if make_parent(w, path) is .Some(e) { return path_error(shown, e) }
+    }
+    if save(path, content) is .Some(e) { return path_error(shown, e) }
+    ok().str("path", w.display(path)).bool("created", !existed).num("bytes_written", content.len().to_i64()).done()
+}
+
+struct Edit { old: str, new: str, occurrence: Option<u64>, all: bool }
+
+/// Models send both spellings.
+priv fn alias(args: std.json.Value, camel: str, snake: str) -> Option<str> {
+    match opt_str(args, camel) { .Some(s) => .Some(s), .None => opt_str(args, snake) }
+}
+
+priv fn parse_edit(v: std.json.Value) -> Edit fails { BadArgs } {
+    let .Some(old) = alias(v, "oldText", "old_text") else { fail BadArgs { message: "oldText: Field required" } }
+    let .Some(new) = alias(v, "newText", "new_text") else { fail BadArgs { message: "Edit mode requires newText." } }
+    if old.len() == 0 { fail BadArgs { message: "oldText: String should have at least 1 character" } }
+    let edit = Edit {
+        old, new, occurrence: opt_u64(v, "occurrence"), all: flag(v, "replaceAll") || flag(v, "replace_all"),
+    }
+    if edit.occurrence.is_some() && edit.all {
+        fail BadArgs { message: "occurrence and replaceAll cannot be used together." }
+    }
+    edit
+}
+
+pub fn edit_file(w: Workspace, args: std.json.Value) -> str needs { std.sys.Fs } fails { BadArgs } {
+    let shown = need_str(args, "path")?
+    let path = w.resolve(shown)?
+    let old = alias(args, "oldText", "old_text")
+    let new = alias(args, "newText", "new_text")
+    let edits: Vec<Edit> = []
+    if args.get_view("edits") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(v) { edits.push(parse_edit(v)?) }
+        }
+    }
+    let single = old.is_some() || new.is_some()
+    if flag(args, "deleteFile") || flag(args, "delete_file") {
+        if single || edits.len() > 0 {
+            fail BadArgs { message: "deleteFile cannot be true when providing edit content." }
+        }
+        return delete_file(shown, path)
+    }
+    if single && edits.len() > 0 { fail BadArgs { message: "Use either oldText/newText or edits, not both." } }
+    if !single && edits.len() == 0 { fail BadArgs { message: "Provide newText, oldText/newText, or edits." } }
+    if edits.len() == 0 && old.is_none() { return replace_file(w, shown, path, new ?? "") }
+    if single { edits.push(parse_edit(args)?) }
+    let text = match read_text(shown, path) {
+        .Ok(t) => t,
+        .Err(e) => return path_error(shown, e),
+    }
+    let applied: u64 = 0
+    for e in edits {
+        match apply_edit(shown, text, e) {
+            .Ok((next, n)) => {
+                text = next
+                applied += n
+            },
+            .Err(json) => return json,
+        }
+    }
+    if save(path, text) is .Some(e) { return path_error(shown, e) }
+    ok().num("edits_applied", applied.to_i64()).num("bytes_written", text.len().to_i64()).done()
+}
+
+priv fn apply_edit(shown: str, text: str, e: Edit) -> Result<(str, u64), str> {
+    let at: Vec<u64> = []
+    let from: u64 = 0
+    while (try text.find_from(e.old, from)) is .Ok(i) {
+        at.push(i)
+        from = i + e.old.len()
+    }
+    if at.len() == 0 {
+        return .Err(failure("Text not found in $shown").str("path", shown).num("match_count", 0)
+            .str("suggestion", "Re-read the file and retry with the exact current text.").done())
+    }
+    let chosen: Vec<u64> = if e.all {
+        at.clone()
+    } else if e.occurrence is .Some(n) {
+        if n == 0 || n > at.len() {
+            return .Err(failure("Occurrence $n is out of range in $shown").str("path", shown)
+                .num("match_count", at.len().to_i64()).raw("previews", previews(text, at, e.old.len())).done())
+        }
+        [at[n - 1]]
+    } else if at.len() > 1 {
+        return .Err(failure("Text to replace is ambiguous in $shown").str("path", shown)
+            .num("match_count", at.len().to_i64()).raw("previews", previews(text, at, e.old.len()))
+            .str("suggestion", "Provide occurrence to target one match or replaceAll to edit every exact match.").done())
+    } else {
+        at.clone()
+    }
+    let out: str = ""
+    let copied: u64 = 0
+    for i in chosen {
+        out.push(text[copied..i])
+        out.push(e.new)
+        copied = i + e.old.len()
+    }
+    out.push(text[copied..text.len()])
+    .Ok((out, chosen.len()))
+}
+
+priv fn previews(text: str, at: Vec<u64>, width: u64) -> str {
+    let out: Vec<str> = []
+    for k in 0..std.num.min(at.len(), 3) {
+        let line: i64 = 1
+        let start: u64 = 0
+        for i in 0..at[k] {
+            if text.byte(i) == '\n' {
+                line += 1
+                start = i + 1
+            }
+        }
+        let end = text.find_from("\n", at[k] + width) ?? text.len()
+        let shown = text[start..end].trim().clone()
+        if char_count(shown) > 120 { shown = "${first_chars(shown, 117).trim()}..." }
+        out.push(Obj.new().num("occurrence", k.to_i64() + 1).num("line", line).str("preview", shown).done())
+    }
+    json_list(out)
+}
+
+pub fn first_chars(s: str, n: u64) -> str {
+    let seen: u64 = 0
+    for i in 0..s.len() {
+        if s.is_char_boundary(i) {
+            if seen == n { return s[0..i].clone() }
+            seen += 1
+        }
+    }
+    s.clone()
+}
+
+priv fn delete_file(shown: str, path: str) -> str needs { std.sys.Fs } {
+    if !exists(path) { return path_error(shown, shown) }
+    if !is_file(path) { return path_error(shown, "Path is not a regular file: $shown") }
+    try {
+        let size = std.sys.Fs.stat(path)?.len
+        std.sys.Fs.remove(path)?
+        ok().bool("deleted", true).num("bytes_removed", size.to_i64()).done()
+    } catch { std.sys.IoError { kind, .. } => path_error(shown, "$kind: $shown") }
+}
+
+priv fn replace_file(w: Workspace, shown: str, path: str, content: str) -> str needs { std.sys.Fs } {
+    let existed = exists(path)
+    if existed && !is_file(path) { return path_error(shown, "Path is not a regular file: $shown") }
+    if make_parent(w, path) is .Some(e) { return path_error(shown, e) }
+    let text = content.clone()
+    let normalized = false
+    if path.ends_with(".json") {
+        let pretty = try { "${std.json.format_pretty(content)?}\n" } catch { std.json.Bad { .. } => content.clone() }
+        normalized = pretty != content
+        text = pretty
+    }
+    if save(path, text) is .Some(e) { return path_error(shown, e) }
+    let o = ok().num("bytes_written", text.len().to_i64()).bool("created", !existed).num("edits_applied", 1)
+    if normalized { o = o.bool("json_normalized", true) }
+    o.done()
+}

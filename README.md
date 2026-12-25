@@ -3,8 +3,15 @@
 A rewrite of [Yoke](https://github.com/dakixr/yoke), a coding agent for the
 terminal and browser, in [Blood](https://github.com/anomalyco/blood).
 
-**Status: early work.** So far this repository has the build setup and the TLS
-layer. There is no usable agent yet.
+**Status: early work, not a replacement yet.** Headless turns work with
+OpenCode Go models and seven tools: `read`, `edit`, `write`, `rg`, `fd`,
+`command_exec` and `skill`. There is no interactive UI, daemon, web UI, saved
+session or tool policy yet, so `command_exec` is always on.
+
+```sh
+export OPENCODE_API_KEY=...
+yoke-blood --headless "fix the failing test"
+```
 
 ## Differences from Yoke
 
@@ -20,7 +27,8 @@ You need Blood 0.0.23, Clang and OpenSSL 3 with its headers.
 ```sh
 . scripts/env.sh          # macOS only: finds Homebrew's OpenSSL 3
 blood check
-blood build app.main -o build/fetch
+blood build app.main -o build/yoke-blood
+blood build fetch.main -o build/fetch
 scripts/test_tls.sh build/fetch
 ```
 

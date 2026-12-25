@@ -1,0 +1,8 @@
+[
+  {"calls": [["read", {"path": "notes.txt"}], ["rg", {"patterns": ["beta"], "sort": "path"}], ["fd", {"pattern": "notes"}]]},
+  {"calls": [["edit", {"path": "notes.txt", "oldText": "beta", "newText": "BETA"}], ["write", {"path": "new.txt", "content": "hello\n"}]]},
+  {"calls": [["command_exec", {"cmd": "cat notes.txt; echo oops >&2; exit 3"}]]},
+  {"calls": [["read", {"path": "missing.txt"}], ["nope", {"x": 1}], ["edit", {"path": "notes.txt", "oldText": "zzz", "newText": "y"}], ["read", {"path": "notes.txt", "limit": 1}]]},
+  {"calls": [["rg", {"patterns": []}], ["write", {"path": "new.txt", "content": "again"}]]},
+  {"text": "All done.", "chunks": 3}
+]

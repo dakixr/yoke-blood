@@ -1,16 +1,78 @@
 namespace app
 
-/// Prints the status of each URL, or why the request failed.
-pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ossl.Live(true) } {
-        for url in std.os.args() {
-            let line = try {
-                let s = http.HttpStream.open(http.ClientRequest.get(url), http.StreamConfig { allow_private_ips: true })?
-                defer http.HttpStream.close(move s)
-                let n = s.read_all_bytes()?.len()
-                "$url ${s.status()} $n bytes\n"
-            } catch { e => "$url ${e.describe()}\n" }
-            std.sys.Stdio.write_out(line)?
+/// `yoke-blood [--model provider:model[:effort]] [--root DIR] --headless PROMPT`
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, http.DnsLookup, ossl.Live(true) } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "version" { return say("0.1.0\n") }
+        let model: str = "opencode-go:deepseek-v4.1-flash"
+        let root: str = std.sys.cwd() ?? "/"
+        let prompt: str = ""
+        let i: u64 = 0
+        while i < args.len() {
+            match args[i][0..args[i].len()] {
+                "--headless" | "-p" => {},
+                "--model" if i + 1 < args.len() => {
+                    i += 1
+                    model = args[i].clone()
+                },
+                "--root" if i + 1 < args.len() => {
+                    i += 1
+                    root = std.path.normalize(args[i])
+                },
+                _ => { prompt = args[i].clone() },
+            }
+            i += 1
+        }
+        if prompt.len() == 0 { return complain("Usage: yoke-blood [--model SEL] [--root DIR] --headless PROMPT") }
+        let parts = model.split(":")
+        if parts.len() < 2 || parts[0] != "opencode-go" { return complain("Only opencode-go models work so far, not $model.") }
+        let key = std.sys.Env.var("OPENCODE_API_KEY") ?? ""
+        if key.len() == 0 { return complain("Set OPENCODE_API_KEY.") }
+        let home = std.sys.Env.var("HOME") ?? "/"
+        let names: Vec<str> = [yoke.TOOL_READ, yoke.TOOL_EDIT, yoke.TOOL_WRITE, yoke.TOOL_COMMAND_EXEC, yoke.TOOL_RG, yoke.TOOL_FD]
+        let (skills, warnings) = yoke.find_skills(["$root/.yoke/skills", "$home/.yoke-blood/skills", "$home/.yoke/skills"])
+        for w in warnings { std.sys.Stdio.eprintln("Warning: $w") }
+        let preamble = yoke.preamble(root, "$home/.yoke-blood", "https://github.com/dakixr/yoke-blood")
+        if skills.len() > 0 {
+            preamble.push(yoke.skill_list(skills))
+            names.push(yoke.TOOL_SKILL.clone())
+        }
+        let session = yoke.Session {
+            provider: yoke.Provider {
+                name: "opencode-go",
+                base_url: std.sys.Env.var("YOKE_OPENCODE_GO_BASE_URL") ?? "https://opencode.ai/zen/go/v1",
+                api_key: key,
+                model: parts[1].clone(),
+                effort: .Some(if parts.len() > 2 { parts[2].clone() } else { "high" }),
+                max_tokens: 65_536,
+                session_id: "headless-${std.sys.Clock.wall().ns}",
+                max_retries: 5,
+            },
+            workspace: yoke.Workspace { root: root.clone(), home: home.clone(), shell: std.sys.Env.var("SHELL") ?? "/bin/bash" },
+            tools: yoke.json_list(names),
+            preamble,
+            messages: [],
+            skills,
+        }
+        try {
+            let answer = yoke.run_turn(mut session, prompt, { e =>
+                if e is .ToolStart { call } { std.sys.Stdio.eprintln("• ${call.name} ${yoke.first_chars(call.arguments, 100)}") }
+            })?
+            say("$answer\n")
+        } catch {
+            yoke.ProviderError.Failed { message } => complain(message),
+            yoke.ProviderError.Cancelled => 130,
         }
     }
+}
+
+fn say(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) ?? return 1
+    0
+}
+
+fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    1
 }

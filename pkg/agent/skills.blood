@@ -1,0 +1,118 @@
+/// Finds `SKILL.md` directories and activates them.
+namespace yoke
+
+pub struct Skill { name: str, description: str, file: str }
+
+/// Skills from `dirs`; the first directory that has a name wins. Also returns a warning for
+/// each skill that could not be loaded.
+pub fn find_skills(dirs: Vec<str>) -> (Vec<Skill>, Vec<str>) needs { std.sys.Fs } {
+    let found: Vec<Skill> = []
+    let warnings: Vec<str> = []
+    for dir in dirs {
+        let entries = std.sys.Fs.list(dir) ?? continue
+        let names = entries.map({ e => e.name.clone() })
+        names.sort()
+        for name in names {
+            let folder = "$dir/$name"
+            let is_dir = try { std.sys.Fs.stat(folder)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+            if !is_dir || found.any({ s => s.name == name }) { continue }
+            match load_skill(folder, name) {
+                .Ok(s) => found.push(s),
+                .Err(e) => warnings.push(e),
+            }
+        }
+    }
+    (found, warnings)
+}
+
+priv fn load_skill(folder: str, name: str) -> Result<Skill, str> needs { std.sys.Fs } {
+    let file = "$folder/SKILL.md"
+    let text = std.sys.Fs.read_text(file) ?? return .Err("Skill directory `$folder` has no readable SKILL.md.")
+    if text.starts_with("\u{feff}") { text = text[3..text.len()].clone() }
+    let lines = text.lines()
+    if lines.len() == 0 || lines[0].trim() != "---" { return .Err("Skill file `$file` is missing YAML frontmatter.") }
+    let declared: str = ""
+    let description: str = ""
+    let closed = false
+    for i in 1..lines.len() {
+        if lines[i].trim() == "---" {
+            closed = true
+            break
+        }
+        let line = lines[i].trim()
+        if line.starts_with("#") { continue }
+        let colon = line.find(":") ?? continue
+        let value = line[colon + 1..line.len()].trim().clone()
+        for q in ["\"", "'"] {
+            while value.starts_with(q) { value = value[1..value.len()].clone() }
+            while value.ends_with(q) { value = value[0..value.len() - 1].clone() }
+        }
+        let key = line[0..colon].trim()
+        if key == "name" { declared = value.clone() }
+        if key == "description" { description = value }
+    }
+    if !closed { return .Err("Skill file `$file` is missing YAML frontmatter.") }
+    if declared != name { return .Err("Skill directory `$name` does not match the declared skill name `$declared` in `$file`.") }
+    if description.len() == 0 { return .Err("Skill file `$file` is missing a `description:` field.") }
+    .Ok(Skill { name: declared, description, file })
+}
+
+/// The system message that lists every skill.
+pub fn skill_list(skills: Vec<Skill>) -> Message {
+    let out: str = "Available skills:\nUse the `skill` tool to activate skills by name when relevant."
+    for s in skills { out.push("\n- ${s.name}: ${s.description}") }
+    Message.system(out)
+}
+
+/// The system message that carries one activated skill.
+pub fn skill_message(s: Skill) -> Message needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(s.file) ?? "Skill content unavailable for `${s.name}`. The original skill file `${s.file}` could not be read."
+    let folder = std.path.parent(s.file) ?? "/"
+    let files: Vec<str> = []
+    list_files(folder, 0, mut files)
+    files.sort()
+    let out: str = "Active skill:\nname: ${s.name}\ndescription: ${s.description}\nsource: ${s.file}"
+    if files.len() > 0 {
+        out.push("\n\nSkill directory files:")
+        for f in files { out.push("\n- $f") }
+    }
+    out.push("\n\n${text.trim()}")
+    Message.system(out)
+}
+
+priv fn list_files(dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 16 { return }
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let path = "$dir/${e.name}"
+        if e.kind == .Dir { list_files(path, depth + 1, mut out) } else { out.push(path) }
+    }
+}
+
+/// Runs the `skill` tool. The messages follow the tool results of the same batch.
+pub fn activate_skills(skills: Vec<Skill>, mut active: Vec<Skill>, args: std.json.Value) -> (str, Vec<Message>)
+    needs { std.sys.Fs } {
+    let requested = str_list(args, "load")
+    let loaded: Vec<str> = []
+    let missing: Vec<str> = []
+    let messages: Vec<Message> = []
+    for raw in requested {
+        let name = raw.trim().clone()
+        if name.len() == 0 || loaded.contains(name) || missing.contains(name) { continue }
+        match skills.find({ s => s.name == name }) {
+            .Some(s) => {
+                messages.push(skill_message(s))
+                active.push(s)
+                loaded.push(name)
+            },
+            .None => missing.push(name),
+        }
+    }
+    let ordered = active.clone()
+    ordered.sort_by({ (a: Skill, b: Skill) -> Ordering => a.name.cmp(b.name) })
+    let rows = ordered.map({ s => Obj.new().str("name", s.name).str("description", s.description).str("source_path", s.file).done() })
+    let json = Obj.new().bool("ok", missing.len() == 0).raw("requested", strings(requested)).raw("loaded", strings(loaded))
+        .raw("missing", strings(missing)).raw("active", json_list(rows)).done()
+    (json, messages)
+}
+
+priv fn strings(v: Vec<str>) -> str { json_list(v.map({ s => json_str(s) })) }

@@ -1,0 +1,107 @@
+/// Conversation messages and their Chat Completions form.
+namespace yoke
+
+@derive(Copy, Eq, Show) pub enum Role { System, User, Assistant, Tool }
+
+pub fn Role.name(r: Role) -> str {
+    match r { .System => "system", .User => "user", .Assistant => "assistant", .Tool => "tool" }
+}
+
+@derive(Eq) pub struct ToolCall { id: str, name: str, arguments: str }
+
+@derive(Eq) pub struct Message {
+    role: Role
+    /// For a tool result, the full JSON result.
+    content: str = ""
+    /// The compact form of a tool result that the model sees. Empty when it is `content`.
+    projected: str = ""
+    reasoning: Option<str> = .None
+    calls: Vec<ToolCall> = []
+    call_id: str = ""
+}
+
+pub fn Message.system(move content: str) -> Message { Message { role: .System, content } }
+pub fn Message.user(move content: str) -> Message { Message { role: .User, content } }
+
+pub const INTERRUPTED: str = "The previous response was interrupted by the user."
+
+priv fn is_interruption(m: Message) -> bool { m.role == .System && m.content == INTERRUPTED }
+
+/// Places one interruption note before the next user message of each interrupted run.
+pub fn project_interruptions(messages: Vec<Message>) -> Vec<Message> {
+    let out: Vec<Message> = []
+    let pending = false
+    let noted = false
+    for m in messages {
+        if is_interruption(m) {
+            pending = true
+        } else {
+            if pending && (m.role == .User || m.role == .Assistant) {
+                if !noted { out.push(Message.system(INTERRUPTED.clone())) }
+                noted = true
+                pending = false
+            }
+            if m.role == .Assistant && (m.content.len() > 0 || m.calls.len() > 0) { noted = false }
+            out.push(m.clone())
+        }
+    }
+    if pending && !noted { out.push(Message.system(INTERRUPTED.clone())) }
+    out
+}
+
+/// Drops tool batches that are missing results, and results that answer no call.
+/// Providers reject both.
+pub fn close_tool_batches(messages: Vec<Message>) -> Vec<Message> {
+    let out: Vec<Message> = []
+    let start: Option<u64> = .None
+    let waiting: Vec<str> = []
+    let later: Vec<Message> = []
+    for m in messages {
+        if m.role == .Assistant && m.calls.len() > 0 {
+            if start is .Some(at) { drop_batch(mut out, at, mut later) }
+            start = .Some(out.len())
+            waiting = m.calls.map({ c => c.id.clone() })
+            waiting.reverse()
+            later = []
+            out.push(m.clone())
+        } else if start.is_some() {
+            if m.role == .Tool && waiting.len() > 0 && waiting[waiting.len() - 1] == m.call_id {
+                out.push(m.clone())
+                waiting.truncate(waiting.len() - 1)
+                if waiting.len() == 0 {
+                    start = .None
+                    later = []
+                }
+            } else {
+                later.push(m.clone())
+            }
+        } else if m.role != .Tool {
+            out.push(m.clone())
+        }
+    }
+    if start is .Some(at) { drop_batch(mut out, at, mut later) }
+    out
+}
+
+priv fn drop_batch(mut out: Vec<Message>, at: u64, mut later: Vec<Message>) {
+    out.truncate(at)
+    for m in later {
+        if m.role != .Tool { out.push(m.clone()) }
+    }
+    later.clear()
+}
+
+pub fn Message.to_chat_json(m: Message) -> str {
+    let shown = if m.projected.len() > 0 { m.projected.clone() } else { m.content.clone() }
+    let o = Obj.new().str("role", m.role.name()).str("content", shown)
+    if m.role == .Tool { o = o.str("tool_call_id", m.call_id) }
+    if m.calls.len() > 0 {
+        let calls = m.calls.map({ c =>
+            let f = Obj.new().str("name", c.name).str("arguments", c.arguments).done()
+            Obj.new().str("id", c.id).str("type", "function").raw("function", f).done()
+        })
+        o = o.raw("tool_calls", json_list(calls))
+    }
+    if m.reasoning is .Some(r) { o = o.str("reasoning_content", r) }
+    o.done()
+}

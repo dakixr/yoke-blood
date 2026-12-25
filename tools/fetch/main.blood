@@ -1,0 +1,16 @@
+namespace fetch
+
+/// Prints the status of each URL, or why the request failed.
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ossl.Live(true) } {
+        for url in std.os.args() {
+            let line = try {
+                let s = http.HttpStream.open(http.ClientRequest.get(url), http.StreamConfig { allow_private_ips: true })?
+                defer http.HttpStream.close(move s)
+                let n = s.read_all_bytes()?.len()
+                "$url ${s.status()} $n bytes\n"
+            } catch { e => "$url ${e.describe()}\n" }
+            std.sys.Stdio.write_out(line)?
+        }
+    }
+}

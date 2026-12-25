@@ -4,6 +4,6 @@ Workspace {
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
-    members: ["pkg/*", "app"]
+    members: ["pkg/*", "app", "tools/*"]
     toolchain: "0.0.23"
 }

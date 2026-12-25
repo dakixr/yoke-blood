@@ -1,0 +1,17 @@
+/// The system messages that open every request.
+namespace yoke
+
+priv const AGENTS_LIMIT: u64 = 20_000
+
+pub fn preamble(root: str, data_dir: str, source: str) -> Vec<Message> needs { std.sys.Fs } {
+    let out: Vec<Message> = [Message.system(SYSTEM_PROMPT.replace("{harness_root}", source))]
+    for (label, path) in [("Global", "$data_dir/AGENTS.md"), ("Repository-specific", "$root/AGENTS.md")] {
+        let bytes = std.sys.Fs.read(path) ?? continue
+        let text = std.text.from_utf8_lossy(bytes.view_of()).trim().clone()
+        if text.len() == 0 { continue }
+        let kept = first_chars(text, AGENTS_LIMIT)
+        if kept != text { kept = "${kept.trim()}\n\n[AGENTS.md truncated to fit the system prompt.]" }
+        out.push(Message.system("$label instructions loaded from AGENTS.md ($path):\n\n$kept"))
+    }
+    out
+}

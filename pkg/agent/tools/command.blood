@@ -1,0 +1,85 @@
+/// `command_exec`. For now every command runs to completion; background handles come with the
+/// daemon's process manager.
+namespace yoke
+
+priv const RETAINED: u64 = 1_048_576
+
+/// The opaque cursor Yoke returns: session, sequence and offset as big-endian u64s, base64url.
+pub fn cursor(session: u64, seq: u64, offset: u64) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_be(session)
+    raw.push_u64_be(seq)
+    raw.push_u64_be(offset)
+    let alphabet: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out: str = "pc1_"
+    let b = raw.view_of()
+    for i in 0..8u64 {
+        let n = (b[i * 3].to_u64() << 16) | (b[i * 3 + 1].to_u64() << 8) | b[i * 3 + 2].to_u64()
+        for shift in [18u64, 12u64, 6u64, 0u64] { out.push_byte(alphabet.byte((n >> shift) & 63)) }
+    }
+    out
+}
+
+pub fn command_exec(w: Workspace, args: std.json.Value) -> ToolResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BadArgs } {
+    let shell_cmd: Option<str> = match opt_str(args, "cmd") { .Some(c) => .Some(c), .None => opt_str(args, "command") }
+    let argv = str_list(args, "argv")
+    if shell_cmd.is_some() == (argv.len() > 0) { fail BadArgs { message: "Provide exactly one of cmd or argv." } }
+    if (opt_str(args, "mode") ?? "auto") == "background" || flag(args, "tty") {
+        fail BadArgs { message: "background mode and tty are not supported yet" }
+    }
+    let cwd = match opt_str(args, "workdir") { .Some(d) => w.resolve(d)?, .None => w.root.clone() }
+    let cmd = if shell_cmd is .Some(text) {
+        let shell = opt_str(args, "shell") ?? w.shell
+        let c = std.sys.command(shell)
+        c.args = [if flag(args, "login", true) { "-lc" } else { "-c" }, text]
+        c
+    } else {
+        let c = std.sys.command(argv[0])
+        c.args = argv.slice(1, argv.len())
+        c
+    }
+    cmd.cwd = cwd
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .MergeStdout
+    options.own_group = true
+    options.reset_sigpipe = true
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let pid = child.pid().to_u64()
+        let buf = std.bytes.Bytes.new()
+        let chunks: u64 = 0
+        let cancelled = false
+        while true {
+            if std.tasks.scope_cancelled() {
+                cancelled = true
+                break
+            }
+            let before = buf.len()
+            // An empty read is either a timeout or the end; the exit check tells them apart.
+            let n = child.read_stdout_within(mut buf, 100_000_000) ?? 0
+            if n > 0 {
+                chunks += 1
+            } else {
+                let exited = child.try_wait() ?? .Some(.Unknown)
+                if exited.is_some() && buf.len() == before { break }
+            }
+        }
+        if cancelled {
+            std.sys.IoChild.abort(move child)
+            return ToolResult { json: failure("Tool execution cancelled").bool("cancelled", true).done(), ok: false }
+        }
+        let code: i64 = match std.sys.IoChild.wait(move child)? {
+            .Code { code } => code.to_i64(),
+            .Signal { number } => -number.to_i64(),
+            .Unknown => -1,
+        }
+        let output = std.text.from_utf8_lossy(buf.view_of())
+        let o = Obj.new().bool("ok", code == 0).num("session_id", pid.to_i64()).bool("running", false)
+            .num("exit_code", code).str("output", output).str("cursor", cursor(pid, chunks, 0))
+            .bool("has_more_output", false).str("reason", "completed")
+        if code != 0 { o = o.str("error", "Command exited with status $code") }
+        ToolResult { json: o.done(), ok: code == 0 }
+    } catch { std.sys.IoError { path, kind } => ToolResult.of(failure("$kind: $path").done()) }
+}
