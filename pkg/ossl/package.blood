@@ -1,0 +1,20 @@
+/// `ossl`: an `http.Tls` provider backed by the system's OpenSSL 3.
+Package {
+    name: "ossl"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    ffi: Ffi {
+        symbols: ["yoke_ossl_*"]
+        macos: Link {
+            c_sources: ["ossl.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["ssl", "crypto"]
+        }
+        linux: Link {
+            c_sources: ["ossl.c"]
+            c_flags: ["-std=gnu11", "-Wall", "-Wextra"]
+            libs: ["ssl", "crypto"]
+        }
+    }
+}
