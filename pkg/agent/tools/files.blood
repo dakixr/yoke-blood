@@ -7,10 +7,19 @@ priv const MAX_BYTES: u64 = 51_200
 
 priv fn path_error(path: str, error: str) -> str { failure(error).str("path", path).done() }
 
-priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+/// Metadata for what a path leads to. `Fs.stat` would describe a symbolic link itself.
+priv fn stat_target(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { stat_target(path).is_some() }
 
 priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.stat(path)?.kind == .File } catch { std.sys.IoError { .. } => false }
+    match stat_target(path) { .Some(s) => s.kind == .File, .None => false }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match stat_target(path) { .Some(s) => s.kind == .Dir, .None => false }
 }
 
 /// Reads a UTF-8 file, or explains why it could not.

@@ -1,0 +1,61 @@
+/// Checks on the arguments a model sends.
+namespace yoke
+
+/// Refuses arguments the tool does not have.
+pub fn only_keys(args: std.json.Value, allowed: [str]) fails { BadArgs } {
+    if args is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if !one_of(allowed, keys[i]) { fail BadArgs { message: "${keys[i]}: Extra inputs are not permitted" } }
+        }
+    }
+}
+
+priv fn present(args: std.json.Value, key: str) -> bool {
+    match args.get_view(key) { .Some(v) => !v.is_null(), .None => false }
+}
+
+/// An integer argument within bounds, or `.None` when the model left it out.
+pub fn int_arg(args: std.json.Value, key: str, low: u64, high: u64) -> Option<u64> fails { BadArgs } {
+    if !present(args, key) { return .None }
+    let v = args.get_view(key) ?? return .None
+    let n: u64 = match v.as_u64() {
+        .Some(n) => n,
+        .None => {
+            if v.as_i64().is_some() { fail BadArgs { message: "$key: Input should be greater than or equal to $low" } }
+            fail BadArgs { message: "$key: Input should be a valid integer" }
+        },
+    }
+    if n < low { fail BadArgs { message: "$key: Input should be greater than or equal to $low" } }
+    if n > high { fail BadArgs { message: "$key: Input should be less than or equal to $high" } }
+    .Some(n)
+}
+
+/// A text argument, or `.None` when the model left it out.
+pub fn text_arg(args: std.json.Value, key: str) -> Option<str> fails { BadArgs } {
+    if !present(args, key) { return .None }
+    let .Some(s) = opt_str(args, key) else { fail BadArgs { message: "$key: Input should be a valid string" } }
+    .Some(s)
+}
+
+/// A text argument that must be present and not empty.
+pub fn filled_arg(args: std.json.Value, key: str) -> str fails { BadArgs } {
+    let .Some(s) = text_arg(args, key)? else { fail BadArgs { message: "$key: Field required" } }
+    if s.len() == 0 { fail BadArgs { message: "$key: String should have at least 1 character" } }
+    s
+}
+
+/// One of a fixed set of words. The first one is the default.
+pub fn choice_arg(args: std.json.Value, key: str, options: [str]) -> str fails { BadArgs } {
+    let given = text_arg(args, key)? ?? options[0].clone()
+    if !one_of(options, given) {
+        let quoted: Vec<str> = []
+        for i in 0..options.len() - 1 { quoted.push("'${options[i]}'") }
+        fail BadArgs { message: "$key: Input should be ${std.text.join(quoted, ", ")} or '${options[options.len() - 1]}'" }
+    }
+    given
+}
+
+priv fn one_of(options: [str], s: str) -> bool {
+    for o in options { if o == s { return true } }
+    false
+}

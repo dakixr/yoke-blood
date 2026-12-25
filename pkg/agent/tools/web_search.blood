@@ -1,0 +1,149 @@
+/// `web_search`: DuckDuckGo's HTML page, then Bing's RSS feed. Neither needs a key.
+namespace yoke
+
+struct Hit { title: str, url: str, snippet: str }
+
+/// A search as the tools report it. `error` is set when both services failed.
+struct Search { hits: Vec<Hit>, provider: str, fallback: str = "", error: str = "" }
+
+priv fn query_url(base: str, query: str, more: str) -> str {
+    let q: str = ""
+    std.url.encode_form(mut q, strip(query))
+    "$base?q=$q$more"
+}
+
+priv fn search_web(query: str, max: u64, timeout: u64) -> Search needs { WebNeeds } {
+    let failed = false
+    let why: str = "DuckDuckGo returned no parseable results"
+    match (try get_page(query_url("https://html.duckduckgo.com/html/", query, ""), timeout)) {
+        .Ok(page) => {
+            let text = page.text()
+            if page.status == 202 || is_challenge(text) {
+                failed = true
+                why = "DuckDuckGo blocked the automated request"
+            } else {
+                let hits = clean_hits(duckduckgo_hits(text), max)
+                if hits.len() > 0 { return Search { hits, provider: "duckduckgo" } }
+            }
+        },
+        .Err(e) => {
+            failed = true
+            why = "DuckDuckGo request failed: ${e.message}"
+        },
+    }
+    let feed = try {
+        let text = get_page(query_url("https://www.bing.com/search", query, "&format=rss"), timeout)?.text()
+        if !text.contains("<rss") { fail WebError { message: "the response is not an RSS feed" } }
+        text
+    }
+    match feed {
+        .Ok(text) => Search { hits: clean_hits(bing_hits(text), max), provider: "bing", fallback: why },
+        .Err(e) => if failed {
+            Search { hits: [], provider: "", error: "$why; Bing RSS fallback failed: ${e.message}" }
+        } else {
+            Search { hits: [], provider: "duckduckgo" }
+        },
+    }
+}
+
+priv fn is_challenge(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    low.contains("anomaly-modal") || low.contains("challenge-form") || low.contains("bots use duckduckgo too")
+}
+
+priv fn duckduckgo_hits(source: str) -> Vec<Hit> {
+    let d = parse_html(source)
+    let hits: Vec<Hit> = []
+    for id in 0..d.nodes.len() {
+        if !(d.nodes[id].kind is .Element) { continue }
+        let classes = std.text.split_whitespace(attribute(d.nodes[id], "class") ?? "")
+        if d.nodes[id].name == "a" && classes.contains("result__a") {
+            let href = strip(attribute(d.nodes[id], "href") ?? "")
+            if href.len() > 0 { hits.push(Hit { title: squeeze(inner_text(d, id, true)), url: href, snippet: "" }) }
+        } else if hits.len() > 0 && classes.contains("result__snippet") {
+            let last = hits.len() - 1
+            // Python keeps only the text up to the first tag inside a snippet.
+            if hits[last].snippet.len() == 0 { hits[last].snippet = squeeze(inner_text(d, id, true).split("\n")[0]) }
+        }
+    }
+    hits
+}
+
+priv fn bing_hits(feed: str) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let at: u64 = 0
+    while next_element(feed, "<item", "</item>", at) is .Some((_, item, end)) {
+        at = end
+        hits.push(Hit { title: xml_field(item, "title"), url: xml_field(item, "link"), snippet: strip_tags(xml_field(item, "description")) })
+    }
+    hits
+}
+
+priv fn xml_field(item: str, name: str) -> str {
+    let .Some((_, body, _)) = next_element(item, "<$name", "</$name>", 0) else { return "" }
+    let s = body.trim().clone()
+    if s.starts_with("<![CDATA[") && s.ends_with("]]>") && s.len() >= 12 { return s[9..s.len() - 3].clone() }
+    html.decode_entities(body)
+}
+
+priv fn clean_hits(found: Vec<Hit>, max: u64) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for h in found {
+        if out.len() >= max { break }
+        let title = squeeze(html.decode_entities(h.title))
+        let url = html.decode_entities(strip(h.url))
+        if url.starts_with("//") { url = "https:$url" } else if url.starts_with("/") { url = "https://duckduckgo.com$url" }
+        if net_location(url).ends_with("duckduckgo.com") {
+            let query = url[(url.find("?") ?? url.len())..url.len()].clone()
+            if query.len() > 0 { query = query[1..query.find("#") ?? query.len()].clone() }
+            for key in ["uddg", "rut"] {
+                let inner = std.url.query_param(query, key) ?? ""
+                if inner.len() == 0 { continue }
+                let decoded: str = ""
+                std.url.decode_segment(inner, mut decoded) ?? { decoded = inner.clone() }
+                url = strip(decoded)
+                break
+            }
+        }
+        let low = std.text.ascii_lower_str(first_chars(url, 8))
+        let web = low.starts_with("http://") || low.starts_with("https://")
+        if title.len() == 0 || !web || net_location(url).ends_with("duckduckgo.com") || out.any({ o => o.url == url }) { continue }
+        out.push(Hit { title, url, snippet: squeeze(html.decode_entities(h.snippet)) })
+    }
+    out
+}
+
+pub fn web_search(args: std.json.Value) -> ToolResult needs { WebNeeds } fails { BadArgs } {
+    let query = filled_arg(args, "query")?
+    let max = int_arg(args, "max_results", 1, 50)? ?? 10
+    let timeout = int_arg(args, "timeout_s", 1, 180)? ?? 30
+    if std.tasks.scope_cancelled() { return cancelled_web() }
+    search_result(search_web(query, max, timeout), query, max)
+}
+
+priv fn search_result(s: Search, query: str, max: u64) -> ToolResult {
+    if s.error.len() > 0 { return ToolResult.of(failure(s.error).str("query", query).done()) }
+    let json: Vec<str> = []
+    let rows: Vec<Vec<Cell>> = []
+    for h in s.hits {
+        let domain = net_location(h.url)
+        let kind = source_type(h.url)
+        json.push(Obj.new().str("title", h.title).str("url", h.url).str("domain", domain).str("sourceType", kind).str("snippet", h.snippet).done())
+        rows.push([.Text(h.title.clone()), .Text(h.url.clone()), .Text(domain), .Text(kind), .Text(h.snippet.clone())])
+    }
+    let o = ok().raw("results", json_list(json)).str("provider", s.provider)
+    let shown = "ok: true\n${toon_field("provider", s.provider)}\n${toon_table("results", ["title", "url", "domain", "sourceType", "snippet"], rows)}"
+    let notes: Vec<str> = []
+    if s.fallback.len() > 0 { notes.push("${s.fallback}; used Bing RSS fallback.") }
+    if max > s.hits.len() {
+        o = o.bool("exhausted", true).num("requestedResults", max.to_i64()).num("returnedResults", s.hits.len().to_i64())
+        shown.push("\nexhausted: true\nrequestedResults: $max\nreturnedResults: ${s.hits.len()}")
+        notes.push("${if s.provider == "bing" { "Bing" } else { "Duckduckgo" }} returned fewer results than requested; use web_research for broader multi-query research.")
+    }
+    if notes.len() > 0 {
+        let note = std.text.join(notes, " ")
+        o = o.str("note", note)
+        shown.push("\n${toon_field("note", note)}")
+    }
+    ToolResult { json: o.done(), shown }
+}

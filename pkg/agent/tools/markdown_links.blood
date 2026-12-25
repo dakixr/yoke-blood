@@ -1,0 +1,96 @@
+/// Links, images and videos in the Markdown converter.
+namespace yoke
+
+priv fn title_part(node: Node) -> str {
+    let title = attribute(node, "title") ?? ""
+    if title.len() > 0 { " \"${title.replace("\"", "\\\"")}\"" } else { "" }
+}
+
+priv fn convert_link(node: Node, text: str, around: Around) -> str {
+    let (before, after, body) = chomp(text)
+    if body.len() == 0 { return "" }
+    if around.pre { return body }
+    let given = attribute(node, "href") ?? ""
+    if given.len() == 0 { return body }
+    let .Some(href) = link_target(given) else { return "$before$body$after" }
+    let title = title_part(node)
+    if title.len() == 0 && body.replace("\\_", "_") == href { return "<$href>" }
+    "$before[$body]($href$title)$after"
+}
+
+/// The link with its path escaped, or `.None` for schemes such as `javascript:`.
+priv fn link_target(raw: str) -> Option<str> {
+    let s: str = ""
+    for c in raw.trim().chars() { if c != 9 && c != 10 && c != 13 { s.push_scalar(c) } }
+    let at: u64 = 0
+    let out: str = ""
+    let colon = s.find(":") ?? 0
+    if colon > 0 && std.text.is_ascii_alpha(s.byte(0)) {
+        let named = true
+        for i in 0..colon {
+            let c = s.byte(i)
+            named = named && (std.text.is_ascii_alnum(c) || c == '+' || c == '-' || c == '.')
+        }
+        if named {
+            let scheme = std.text.ascii_lower_str(s[0..colon].clone())
+            if !one_of(["http", "https", "file"], scheme) { return .None }
+            out.push("$scheme:")
+            at = colon + 1
+        }
+    }
+    if starts_with_at(s, "//", at) {
+        let end = at + 2
+        while end < s.len() && s.byte(end) != '/' && s.byte(end) != '?' && s.byte(end) != '#' { end += 1 }
+        let host = s[at..end].clone()
+        if host.contains("[") != host.contains("]") { return .None }
+        out.push(host)
+        at = end
+    }
+    let path_end = at
+    while path_end < s.len() && s.byte(path_end) != '?' && s.byte(path_end) != '#' { path_end += 1 }
+    let path = s[at..path_end].clone()
+    // `;parameters` of the last segment are not part of the path.
+    let slash = path.rfind("/") ?? 0
+    let quoted = path.find_from(";", slash) ?? path.len()
+    for i in 0..quoted {
+        let c = path.byte(i)
+        let hex = c == '%' && i + 2 < quoted && std.text.is_ascii_hexdigit(path.byte(i + 1)) && std.text.is_ascii_hexdigit(path.byte(i + 2))
+        if hex || std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '-' || c == '~' || c == '/' {
+            out.push_byte(c)
+        } else {
+            out.push("%")
+            std.text.push_hex_u64_upper(mut out, c.to_u64(), 2)
+        }
+    }
+    let rest = "${path[quoted..path.len()]}${s[path_end..s.len()]}"
+    while rest.ends_with("#") || rest == "?" { rest = rest[0..rest.len() - 1].clone() }
+    out.push(rest)
+    .Some(out)
+}
+
+priv fn is_data_url(s: str) -> bool { std.text.eq_ignore_ascii_case(first_chars(s, 5), "data:") }
+
+priv fn convert_image(node: Node) -> str {
+    let src = attribute(node, "src") ?? ""
+    let lazy = attribute(node, "data-src") ?? ""
+    if lazy.len() > 0 && (src.len() == 0 || is_data_url(src)) { src = lazy }
+    if is_data_url(src) { src = "${src.split(",")[0]}..." }
+    "![${(attribute(node, "alt") ?? "").replace("\n", " ")}]($src${title_part(node)})"
+}
+
+priv fn convert_video(d: Dom, id: u64, node: Node, text: str, around: Around) -> str {
+    if around.cell { return text.clone() }
+    let src = attribute(node, "src") ?? ""
+    if src.len() == 0 {
+        for s in find_elements(d, id, ["source"]) {
+            if attribute(d.nodes[s], "src") is .Some(found) {
+                src = found.clone()
+                break
+            }
+        }
+    }
+    let poster = attribute(node, "poster") ?? ""
+    if src.len() > 0 && poster.len() > 0 { return "[![$text]($poster)]($src)" }
+    if src.len() > 0 { return "[$text]($src)" }
+    if poster.len() > 0 { "![$text]($poster)" } else { text.clone() }
+}

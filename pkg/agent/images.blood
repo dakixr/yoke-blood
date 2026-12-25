@@ -1,0 +1,132 @@
+/// Images in the conversation: `attach_image`, and what a model without image input sees instead.
+namespace yoke
+
+/// One piece of a message that is not plain text.
+@derive(Eq) pub enum Part {
+    Text(str),
+    /// `url` is a `data:` URL. `label` names the image in text, such as `[Image #1]`.
+    Image { url: str, label: str },
+}
+
+priv fn text_part(text: str) -> str { Obj.new().str("type", "text").str("text", text).done() }
+
+/// The part as Chat Completions content parts. An image sits between two texts that name it.
+pub fn Part.to_chat_json(p: Part) -> Vec<str> {
+    match p {
+        .Text(t) => [text_part(t)],
+        .Image { url, label } => {
+            let image = Obj.new().str("url", url).str("detail", "high").done()
+            [text_part("<image name=$label>"), Obj.new().str("type", "image_url").raw("image_url", image).done(), text_part("</image>")]
+        },
+    }
+}
+
+pub fn image_label(n: u64) -> str { "[Image #$n]" }
+
+/// The number the next attached image gets.
+pub fn next_image_number(messages: Vec<Message>) -> u64 {
+    let highest: u64 = 0
+    for m in messages {
+        for p in m.parts {
+            if p is .Image { label, .. } {
+                if label.starts_with("[Image #") && label.ends_with("]") {
+                    highest = std.num.max(highest, std.num.parse_u64(label[8..label.len() - 1]) ?? 0)
+                }
+            }
+        }
+    }
+    highest + 1
+}
+
+/// Replaces every image with a note, for a model that takes only text.
+pub fn omit_images(messages: Vec<Message>) -> Vec<Message> {
+    messages.map({ m =>
+        let copy = m.clone()
+        copy.parts = m.parts.map({ p => match p {
+            .Text(t) => Part.Text(t.clone()),
+            .Image { label, .. } => Part.Text("[Image omitted: $label was attached in the original conversation, but the active model does not support image inputs.]"),
+        } })
+        copy
+    })
+}
+
+priv const EXTENSIONS: [str; 8] = [".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"]
+priv const MAX_IMAGE_BYTES: u64 = 104_857_600
+priv const MAX_DECODED_PIXELS: u64 = 64_000_000
+priv const MAX_SIDE: f64 = 1568.0
+priv const MAX_AREA: f64 = 1150000.0
+
+priv fn image_path(w: Workspace, raw: str) -> str needs { std.sys.Fs } fails { BadArgs } {
+    let s = raw.trim().clone()
+    while s.starts_with("\"") || s.starts_with("'") { s = s[1..s.len()].clone() }
+    while s.ends_with("\"") || s.ends_with("'") { s = s[0..s.len() - 1].clone() }
+    if s.starts_with("file://") {
+        let rest = s[7..s.len()].clone()
+        let slash = rest.find("/") ?? 0
+        let path: str = ""
+        std.url.decode_segment(rest[slash..rest.len()], mut path) ?? fail BadArgs { message: "Image file not found: $raw" }
+        s = path
+    }
+    let path = std.path.normalize(if s.starts_with("/") { s } else { std.path.join(w.root, s) })
+    if !is_file(path) { fail BadArgs { message: "Image file not found: $path" } }
+    let name = std.text.ascii_lower_str(path)
+    let known = false
+    for e in EXTENSIONS { known = known || name.ends_with(e) }
+    if !known { fail BadArgs { message: "Unsupported image format. Supported extensions: .bmp, .gif, .jpeg, .jpg, .png, .tif, .tiff, .webp" } }
+    path
+}
+
+/// Answers the tool result and the user message that carries the image. `number` is the image's.
+pub fn attach_image(w: Workspace, number: u64, args: std.json.Value) -> (ToolResult, Message) needs { std.sys.Fs } fails { BadArgs } {
+    let .Some(raw) = text_arg(args, "path")? else { fail BadArgs { message: "path: Field required" } }
+    let caption = text_arg(args, "caption")?
+    let path = image_path(w, raw)?
+    if (stat_target(path) ?? fail BadArgs { message: "Image file not found: $path" }).len > MAX_IMAGE_BYTES {
+        fail BadArgs { message: "Image is too large: $path" }
+    }
+    let bytes = std.sys.Fs.read(path) ?? fail BadArgs { message: "Image file could not be read: $path" }
+    let url = try { image_url(bytes.view_of())? } catch {
+        image.Error.PixelLimit { w: wide, h: high } => fail BadArgs { message: "Image is too large: $path is $wide by $high pixels" },
+        _ => fail BadArgs { message: "Image could not be decoded: $path" },
+    }
+    let label = image_label(number)
+    let parts: Vec<Part> = []
+    if caption is .Some(c) { if c.len() > 0 { parts.push(.Text(c.clone())) } }
+    parts.push(.Image { url, label: label.clone() })
+    let result = ok().str("path", path).str("label", label)
+        .raw("caption", match caption { .Some(c) => json_str(c), .None => "null" }).done()
+    (ToolResult.of(result), Message { role: .User, parts })
+}
+
+/// A `data:` URL that fits the providers' size limits: the original bytes when they fit and are
+/// no larger, else JPEG, or PNG for an image with transparency.
+pub fn image_url(bytes: [u8]) -> str fails { image.Error } {
+    let caps = image.Caps { max_pixels: MAX_DECODED_PIXELS }
+    let header = image.inspect(bytes, caps)?
+    let picture = image.decode(bytes, caps)?
+    let width = picture.w.to_f64()
+    let height = picture.h.to_f64()
+    let longest = if width > height { width } else { height }
+    let scale: f64 = 1.0
+    if MAX_SIDE / longest < scale { scale = MAX_SIDE / longest }
+    let by_area = std.f64.sqrt(MAX_AREA / (width * height))
+    if by_area < scale { scale = by_area }
+    let fits = scale >= 1.0
+    if !fits {
+        picture = image.resample(picture, std.num.max((width * scale).to_u32(), 1), std.num.max((height * scale).to_u32(), 1), .Lanczos)?
+    }
+    let opaque = true
+    let i: u64 = 3
+    while i < picture.pixels.len() {
+        if picture.pixels[i] != 255 {
+            opaque = false
+            break
+        }
+        i += 4
+    }
+    let encoded = if opaque { image.jpeg_encode_420(picture, 90)? } else { image.png_encode(picture)? }
+    let keep = fits && bytes.len() <= encoded.len() && (header.format is .Png | .Jpeg | .Webp)
+    if keep { return "data:${header.format.mime()};base64,${std.enc.base64_str(bytes, .Standard)}" }
+    let mime = if opaque { "image/jpeg" } else { "image/png" }
+    "data:$mime;base64,${std.enc.base64_str(encoded.view_of(), .Standard)}"
+}

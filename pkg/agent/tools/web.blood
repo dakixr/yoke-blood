@@ -1,0 +1,200 @@
+/// `web_fetch`, and the page requests that the other web tools share.
+namespace yoke
+
+priv const FETCH_LIMIT: u64 = 20_000
+priv const MAX_FETCH_LIMIT: u64 = 50_000
+priv const CACHE_NS: u64 = 900_000_000_000
+priv const CACHE_CHARS: u64 = 20_000_000
+priv const CACHE_ENTRIES: u64 = 16
+priv const MAX_REDIRECTS: u64 = 20
+priv const MAX_PAGE_SIZE: u64 = 67_108_864
+priv const USER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
+
+/// What a request through `http.HttpStream` needs.
+pub bundle WebNeeds = { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+@derive(Show) pub struct WebError { message: str }
+
+/// A page after redirects, with its body decompressed.
+pub struct WebPage { status: u16, url: str, content_type: str, body: Vec<u8> }
+
+/// The body as text, in the charset the server names or else UTF-8.
+pub fn WebPage.text(p: WebPage) -> str {
+    let kind = std.text.ascii_lower_str(p.content_type)
+    if ["iso-8859-1", "latin-1", "latin1", "windows-1252", "cp1252"].any({ c => kind.contains("charset=$c") || kind.contains("charset=\"$c") }) {
+        return std.text.from_windows_1252(p.body.view_of())
+    }
+    std.text.from_utf8_lossy(p.body.view_of())
+}
+
+/// Gets a page and follows redirects. Any address is allowed, private ones too, as in Python Yoke.
+pub fn get_page(address: str, timeout_s: u64) -> WebPage needs { WebNeeds } fails { WebError } {
+    let url = std.url.parse(address) ?? fail WebError { message: "Invalid URL: $address" }
+    for _hop in 0..MAX_REDIRECTS + 1 {
+        if !one_of(["http", "https"], url.scheme) {
+            fail WebError { message: "Request URL has an unsupported protocol '${url.scheme}://'." }
+        }
+        let (page, location) = get_once(url.text, timeout_s)?
+        let moved = page.status == 301 || page.status == 302 || page.status == 303 || page.status == 307 || page.status == 308
+        if moved && location.is_some() {
+            url = url.resolve(location ?? "") ?? fail WebError { message: "Invalid URL in location header: ${location ?? ""}." }
+            continue
+        }
+        if page.status < 200 || page.status > 299 { fail WebError { message: status_error(page) } }
+        return page
+    }
+    fail WebError { message: "Exceeded maximum allowed redirects." }
+}
+
+/// `raise_for_status` as httpx words it.
+priv fn status_error(p: WebPage) -> str {
+    let kind = match p.status / 100 { 1 => "Informational response", 3 => "Redirect response", 4 => "Client error", _ => "Server error" }
+    "$kind '${p.status} ${http.reason(p.status)}' for url '${p.url}'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/${p.status}"
+}
+
+priv fn get_once(url: str, timeout_s: u64) -> (WebPage, Option<str>) needs { WebNeeds } fails { WebError } {
+    try {
+        let ms = timeout_s * 1000
+        let request = http.ClientRequest.get(url).with_header("User-Agent", USER_AGENT)?.with_header("Accept", "*/*")?
+            .with_header("Accept-Encoding", "gzip, deflate")?
+            .with_timeout(http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: 0, idle_ms: ms })
+        let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(MAX_PAGE_SIZE) }
+        let stream = http.HttpStream.open(request, config)?
+        defer http.HttpStream.close(move stream)
+        let page = WebPage { status: stream.status(), url: url.clone(), content_type: stream.header("content-type") ?? "", body: [] }
+        let location = stream.header("location")
+        if location.is_some() && stream.is_redirect() { return (page, location) }
+        while stream.next_chunk()? is .Some(chunk) { page.body.append_copy(chunk) }
+        let coding = stream.header("content-encoding") ?? ""
+        if coding.len() > 0 && page.body.len() > 0 {
+            page.body = http.decode_content(coding, page.body.view_of(), MAX_PAGE_SIZE) ?? fail WebError { message: "The response could not be decompressed ($coding)." }
+        }
+        (page, location)
+    } catch {
+        WebError { message } => fail WebError { message },
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail WebError { message: "Invalid header" },
+        e => fail WebError { message: e.describe() },
+    }
+}
+
+// web_fetch --------------------------------------------------------------------------------------
+
+struct CachedPage { key: str, content: str, chars: u64, details: str, expires: u64 }
+
+/// Pages fetched recently, so that reading on does not fetch again. The latest is last.
+pub struct WebCache { priv pages: Vec<CachedPage> = [] }
+
+priv fn cached(mut cache: WebCache, key: str) -> Option<CachedPage> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    cache.pages.retain({ p => p.expires > now })
+    for i in 0..cache.pages.len() {
+        if cache.pages[i].key != key { continue }
+        let page = cache.pages[i].clone()
+        let _ = try cache.pages.remove(i)
+        cache.pages.push(page.clone())
+        return .Some(page)
+    }
+    .None
+}
+
+priv fn remember(mut cache: WebCache, page: CachedPage) {
+    if page.chars > CACHE_CHARS { return }
+    cache.pages.retain({ p => p.key != page.key })
+    let total = page.chars
+    for p in cache.pages { total += p.chars }
+    while cache.pages.len() > 0 && (cache.pages.len() >= CACHE_ENTRIES || total > CACHE_CHARS) {
+        total -= cache.pages[0].chars
+        let _ = try cache.pages.remove(0)
+    }
+    cache.pages.push(page.clone())
+}
+
+pub fn web_fetch(mut cache: WebCache, args: std.json.Value) -> ToolResult needs { WebNeeds } fails { BadArgs } {
+    let url = filled_arg(args, "url")?
+    if char_count(url) > 4096 { fail BadArgs { message: "url: String should have at most 4096 characters" } }
+    let mode = choice_arg(args, "mode", ["main_content", "raw"])?
+    let offset = int_arg(args, "offset", 1, 1_000_000_000_000)? ?? 1
+    let limit = int_arg(args, "limit", 1, MAX_FETCH_LIMIT)? ?? FETCH_LIMIT
+    let timeout = int_arg(args, "timeout_s", 1, 180)? ?? 30
+    if std.tasks.scope_cancelled() { return cancelled_web() }
+    ToolResult.of(fetch_json(mut cache, url, mode == "raw", offset, limit, timeout))
+}
+
+priv fn cancelled_web() -> ToolResult { ToolResult.of(Obj.new().bool("ok", false).bool("cancelled", true).done()) }
+
+priv fn fetch_json(mut cache: WebCache, address: str, raw: bool, offset: u64, limit: u64, timeout: u64) -> str needs { WebNeeds } {
+    match (try fetch_page(mut cache, address, raw, offset, timeout)) {
+        .Ok(page) => page_window(page, address, offset, limit),
+        .Err(e) => failure(e.message).str("url", address).done(),
+    }
+}
+
+priv fn page_window(page: CachedPage, address: str, offset: u64, limit: u64) -> str {
+    if offset > page.chars && !(offset == 1 && page.chars == 0) {
+        return failure("Offset $offset is beyond end of content (${page.chars} characters total)").str("url", address).done()
+    }
+    let skipped = first_chars(page.content, offset - 1).len()
+    let content = first_chars(page.content[skipped..page.content.len()].clone(), limit)
+    let end = offset - 1 + char_count(content)
+    let o = ok().str("content", content).num("offset", offset.to_i64()).num("limit", limit.to_i64())
+        .num("total_chars", page.chars.to_i64()).raw("details", page.details)
+    if end < page.chars { o = o.num("next_offset", end.to_i64() + 1) }
+    o.done()
+}
+
+priv fn fetch_page(mut cache: WebCache, address: str, raw: bool, offset: u64, timeout: u64) -> CachedPage
+    needs { WebNeeds } fails { WebError } {
+    let url = strip(address)
+    let scheme = std.text.ascii_lower_str(url[0..url.find("://") ?? 0].clone())
+    if !one_of(["http", "https"], scheme) || net_location(url).len() == 0 {
+        fail WebError { message: "url must use http/https and include a host" }
+    }
+    let key = "$raw $url"
+    if offset > 1 { if cached(mut cache, key) is .Some(page) { return page } }
+    let page = get_page(url, timeout)?
+    let kind = std.text.ascii_lower_str(page.content_type)
+    let markup = kind.contains("html") || kind.contains("xml")
+    let text = page.text()
+    let content = text.clone()
+    if !raw && kind.contains("json") {
+        let v = std.json.Value.parse(strip_bom(text)) ?? fail WebError { message: "The response is not valid JSON" }
+        content = std.json.format_pretty(v.encode()) ?? fail WebError { message: "The response is not valid JSON" }
+    } else if !raw && markup {
+        content = html_to_markdown(text, url)
+    }
+    let details = Obj.new().str("content_type", kind).str("final_url", page.url).str("mode", if raw { "raw" } else { "main_content" })
+        .num("status_code", page.status.to_i64()).bool("markitdown_used", !raw && markup && !kind.contains("json"))
+        .str("title", if markup { first_chars(page_title(text), 500) } else { "" }).str("source_type", source_type(page.url)).done()
+    let kept = CachedPage { key, chars: char_count(content), content, details, expires: std.sys.Clock.now() + CACHE_NS }
+    remember(mut cache, kept)
+    kept
+}
+
+priv fn strip_bom(s: str) -> str { if s.starts_with("\u{feff}") { s[3..s.len()].clone() } else { s.clone() } }
+
+/// The text of every `<title>`, one after another.
+priv fn page_title(source: str) -> str {
+    let d = parse_html(source)
+    let parts: Vec<str> = []
+    for id in find_elements(d, 0, ["title"]) {
+        let text = strip(inner_text(d, id, false))
+        if text.len() > 0 { parts.push(text) }
+    }
+    std.text.join(parts, " ")
+}
+
+/// Host and port as the URL writes them, in lower case.
+priv fn net_location(url: str) -> str {
+    let start = (url.find("//") ?? return "") + 2
+    let end = start
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    std.text.ascii_lower_str(url[start..end].clone())
+}
+
+priv fn source_type(url: str) -> str {
+    let domain = net_location(url)
+    if domain.contains("github.com") { return "github" }
+    if domain.contains("docs.") || domain.contains("readthedocs") || domain.contains("developer.") { return "docs" }
+    if domain.ends_with(".edu") || domain.contains("arxiv.org") { return "academic" }
+    "web"
+}

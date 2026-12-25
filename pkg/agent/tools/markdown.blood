@@ -1,0 +1,350 @@
+/// HTML to Markdown, following the `markdownify` rules that Python Yoke gets through MarkItDown.
+namespace yoke
+
+/// What encloses a node, as far as the rules care.
+@derive(Copy) struct Around { pre: bool = false, plain: bool = false, cell: bool = false, list: bool = false }
+
+/// Deeper pages fall back to plain text, as they do in Python, instead of exhausting the stack.
+priv const MAX_DEPTH: u64 = 300
+
+/// The readable part of a page. `url` selects the Wikipedia rules.
+pub fn html_to_markdown(source: str, url: str) -> str {
+    let d = parse_html(source)
+    for id in find_elements(d, 0, ["script", "style"]) { detach(mut d, id) }
+    let title: str = ""
+    let from = find_elements(d, 0, ["body"]).get_cloned(0) ?? 0
+    if is_wikipedia(url) {
+        from = 0
+        for id in find_elements(d, 0, ["div"]) {
+            if (attribute(d.nodes[id], "id") ?? "") != "mw-content-text" { continue }
+            from = id
+            title = wikipedia_title(d)
+            break
+        }
+    }
+    let text = if d.deepest > MAX_DEPTH { inner_text(d, from, true) } else { convert_element(d, from, Around {}) }
+    if title.len() > 0 { text = "# $title\n\n$text" }
+    // Trailing blanks and more than one empty line in a row carry nothing.
+    let out: str = ""
+    let empty: u64 = 0
+    for line in strip(text).split("\n") {
+        let kept = strip_end(line)
+        if kept.len() == 0 {
+            empty += 1
+            continue
+        }
+        if out.len() > 0 { out.push(if empty > 0 { "\n\n" } else { "\n" }) }
+        empty = 0
+        out.push(kept)
+    }
+    out
+}
+
+priv fn is_wikipedia(url: str) -> bool {
+    let rest = if url.starts_with("https://") { url[8..url.len()].clone() } else if url.starts_with("http://") { url[7..url.len()].clone() } else { return false }
+    let dot = rest.find(".") ?? return false
+    if dot != 2 && dot != 3 { return false }
+    for i in 0..dot { if !std.text.is_ascii_alpha(rest.byte(i)) { return false } }
+    let host = rest[dot..rest.len()].clone()
+    host.starts_with(".wikipedia.org/") || host.starts_with(".m.wikipedia.org/")
+}
+
+priv fn wikipedia_title(d: Dom) -> str {
+    for id in find_elements(d, 0, ["span"]) {
+        let classes = std.text.split_whitespace(attribute(d.nodes[id], "class") ?? "")
+        if classes.contains("mw-page-title-main") { return strip(inner_text(d, id, false)) }
+    }
+    for id in find_elements(d, 0, ["h1"]) {
+        if (attribute(d.nodes[id], "id") ?? "") == "firstHeading" { return strip(inner_text(d, id, false)) }
+    }
+    ""
+}
+
+priv fn heading_level(name: str) -> u64 {
+    if name.len() < 2 || !name.starts_with("h") { return 0 }
+    let end: u64 = 1
+    while end < name.len() && std.text.is_ascii_digit(name.byte(end)) { end += 1 }
+    if end == 1 { return 0 }
+    std.num.min(std.num.max(std.num.parse_u64(name[1..end]) ?? 6, 1), 6)
+}
+
+/// Blocks whose inner edges lose their whitespace.
+priv fn trims_inside(name: str) -> bool {
+    heading_level(name) > 0 || one_of([
+        "p", "blockquote", "article", "div", "section", "ol", "ul", "li", "dl", "dt", "dd",
+        "table", "thead", "tbody", "tfoot", "tr", "td", "th",
+    ], name)
+}
+
+priv fn trims_outside(d: Dom, id: Option<u64>) -> bool {
+    match id { .Some(i) => trims_inside(d.nodes[i].name) || d.nodes[i].name == "pre", .None => false }
+}
+
+priv fn convert_element(d: Dom, id: u64, around: Around) -> str {
+    let name = d.nodes[id].name.clone()
+    let inside = around
+    if name == "pre" { inside.pre = true }
+    if one_of(["pre", "code", "kbd", "samp"], name) { inside.plain = true }
+    if heading_level(name) > 0 || name == "td" || name == "th" { inside.cell = true }
+    if name == "li" { inside.list = true }
+    let trims = trims_inside(name)
+    let text: str = ""
+    let ended: u64 = 0
+    let kids = d.nodes[id].kids.view_of()
+    for i in 0..kids.len() {
+        let before: Option<u64> = if i > 0 { .Some(kids[i - 1]) } else { .None }
+        let after: Option<u64> = if i + 1 < kids.len() { .Some(kids[i + 1]) } else { .None }
+        let piece: str = ""
+        match d.nodes[kids[i]].kind {
+            .Comment => continue,
+            .Element => { piece = convert_element(d, kids[i], inside) },
+            .Text => {
+                let raw = d.nodes[kids[i]].text.clone()
+                let edge = before.is_none() || after.is_none()
+                if strip(raw).len() == 0 && ((trims && edge) || trims_outside(d, before) || trims_outside(d, after)) { continue }
+                piece = convert_text(raw, inside)
+                if trims_outside(d, before) || (trims && before.is_none()) { piece = trim_edges(piece, true, false) }
+                if trims_outside(d, after) || (trims && after.is_none()) { piece = strip_end(piece) }
+            },
+        }
+        if piece.len() == 0 { continue }
+        if inside.pre {
+            text.push(piece)
+            continue
+        }
+        // Where two pieces meet, line breaks collapse to at most two.
+        let lead: u64 = 0
+        while lead < piece.len() && piece.byte(lead) == '\n' { lead += 1 }
+        let breaks = if ended > 0 && lead > 0 { std.num.min(2, std.num.max(ended, lead)) } else { ended + lead }
+        text.push(std.text.repeat("\n", breaks))
+        // Line breaks at the end wait for the next piece.
+        ended = 0
+        while ended < piece.len() - lead && piece.byte(piece.len() - 1 - ended) == '\n' { ended += 1 }
+        text.push(piece[lead..piece.len() - ended])
+    }
+    text.push(std.text.repeat("\n", ended))
+    finish_element(d, id, name, text, around)
+}
+
+priv fn trim_edges(s: str, start: bool, end: bool) -> str {
+    let from: u64 = 0
+    let to = s.len()
+    while start && from < to && blank_byte(s.byte(from)) { from += 1 }
+    while end && to > from && blank_byte(s.byte(to - 1)) { to -= 1 }
+    s[from..to].clone()
+}
+
+priv fn blank_byte(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+priv fn convert_text(raw: str, around: Around) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while !around.pre && at < raw.len() {
+        let start = at
+        while at < raw.len() && !blank_byte(raw.byte(at)) { at += 1 }
+        out.push(raw[start..at])
+        if at == raw.len() { break }
+        let line = false
+        let blank = false
+        while at < raw.len() && blank_byte(raw.byte(at)) {
+            line = line || raw.byte(at) == '\n' || raw.byte(at) == '\r'
+            blank = true
+            at += 1
+        }
+        if blank { out.push(if line { "\n" } else { " " }) }
+    }
+    if around.pre { out = raw.clone() }
+    if around.plain { out } else { out.replace("*", "\\*").replace("_", "\\_") }
+}
+
+/// Splits off one blank on each side, so that emphasis marks sit next to the words.
+priv fn chomp(text: str) -> (str, str, str) {
+    (if text.starts_with(" ") { " " } else { "" }, if text.ends_with(" ") { " " } else { "" }, strip(text))
+}
+
+priv fn wrap_inline(text: str, open: str, close: str, around: Around) -> str {
+    if around.plain { return text.clone() }
+    let (before, after, body) = chomp(text)
+    if body.len() == 0 { "" } else { "$before$open$body$close$after" }
+}
+
+/// Puts `mark` before every line that has content. Empty lines get `empty`.
+priv fn indent(text: str, mark: str, empty: str) -> str {
+    std.text.join(text.split("\n").map({ l => if l.len() > 0 { "$mark$l" } else { empty.clone() } }), "\n")
+}
+
+priv fn block(text: str) -> str { if text.len() > 0 { "\n\n$text\n\n" } else { "" } }
+
+priv fn finish_element(d: Dom, id: u64, name: str, text: str, around: Around) -> str {
+    let node = d.nodes[id].clone()
+    let level = heading_level(name)
+    if level > 0 {
+        if around.cell { return text.clone() }
+        return "\n\n${std.text.repeat("#", level)} ${one_line(strip(text))}\n\n"
+    }
+    match name[0..name.len()] {
+        "a" => convert_link(node, text, around),
+        "b" | "strong" => wrap_inline(text, "**", "**", around),
+        "em" | "i" => wrap_inline(text, "*", "*", around),
+        "del" | "s" | "strike" => wrap_inline(text, "~~", "~~", around),
+        "sub" | "sup" => wrap_inline(text, "", "", around),
+        "u" => {
+            let (before, after, body) = chomp(text)
+            if strip(text).len() == 0 { text.clone() } else { "$before<u>$body</u>$after" }
+        },
+        "code" | "kbd" | "samp" => convert_code(text, around),
+        "br" => if around.cell { if text.len() > 0 { "$text " } else { " " } } else { "  \n$text" },
+        "hr" => "\n\n---\n\n",
+        "q" => "\"$text\"",
+        "div" | "article" | "section" | "dl" => if around.cell { " ${strip(text)} " } else { block(strip(text)) },
+        "p" => {
+            let body = trim_edges(text, true, true)
+            if around.cell { " $body " } else { block(body) }
+        },
+        "blockquote" => {
+            let body = trim_edges(text, true, true)
+            if around.cell { " $body " } else if body.len() == 0 { "\n" } else { "\n${indent(body, "> ", ">")}\n\n" }
+        },
+        "dd" => {
+            let body = strip(text)
+            if around.cell { return " $body " }
+            if body.len() == 0 { return "\n" }
+            let shifted = indent(body, "    ", "")
+            ":${shifted[1..shifted.len()]}\n"
+        },
+        "dt" => {
+            let body = one_line(strip(text))
+            if around.cell { " $body " } else if body.len() == 0 { "\n" } else { "\n\n$body\n" }
+        },
+        "ul" | "ol" => {
+            if around.list { return "\n${strip_end(text)}" }
+            let next = sibling_element(d, id)
+            "\n\n$text${if next.len() > 0 && next != "ul" && next != "ol" { "\n" } else { "" }}"
+        },
+        "li" => convert_item(d, id, text),
+        "pre" => if text.len() == 0 { "" } else { "\n\n```\n${strip_pre(text)}\n```\n\n" },
+        "img" => convert_image(node),
+        "input" => if (attribute(node, "type") ?? "") != "checkbox" { "" } else if attribute(node, "checked").is_some() { "[x] " } else { "[ ] " },
+        "video" => convert_video(d, id, node, text, around),
+        "table" => "\n\n${strip(text)}\n\n",
+        "caption" => "${strip(text)}\n\n",
+        "figcaption" => "\n\n${strip(text)}\n\n",
+        "td" | "th" => " ${strip(text).replace("\n", " ")}${std.text.repeat(" |", colspan(node))}",
+        "tr" => convert_row(d, id, text),
+        _ => text.clone(),
+    }
+}
+
+/// Runs of blanks and line breaks become one space.
+priv fn one_line(s: str) -> str {
+    let out: str = ""
+    let gap = false
+    for c in s.chars() {
+        if c == 32 || c == 9 || c == 13 || c == 10 {
+            gap = true
+            continue
+        }
+        if gap { out.push(" ") }
+        gap = false
+        out.push_scalar(c)
+    }
+    if gap { out.push(" ") }
+    out
+}
+
+priv fn convert_code(text: str, around: Around) -> str {
+    if around.plain { return text.clone() }
+    let (before, after, body) = chomp(text)
+    if body.len() == 0 { return "" }
+    let longest: u64 = 0
+    let run: u64 = 0
+    for i in 0..body.len() {
+        run = if body.byte(i) == '`' { run + 1 } else { 0 }
+        longest = std.num.max(longest, run)
+    }
+    let mark = std.text.repeat("`", longest + 1)
+    let pad = if longest > 0 { " " } else { "" }
+    "$before$mark$pad$body$pad$mark$after"
+}
+
+priv fn strip_pre(text: str) -> str {
+    // Leading blank lines go, but not the indentation of the first line with text.
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\n') {
+        i += 1
+        if text.byte(i - 1) == '\n' { from = i }
+    }
+    let to = text.len()
+    while to > from && (text.byte(to - 1) == ' ' || text.byte(to - 1) == '\n') { to -= 1 }
+    text[from..to].clone()
+}
+
+/// The name of the next element, or "text" when text with content comes first.
+priv fn sibling_element(d: Dom, id: u64) -> str {
+    let past = false
+    for k in d.nodes[d.nodes[id].parent].kids {
+        if past {
+            if d.nodes[k].kind is .Element { return d.nodes[k].name.clone() }
+            if (d.nodes[k].kind is .Text) && strip(d.nodes[k].text).len() > 0 { return "text" }
+        }
+        past = past || k == id
+    }
+    ""
+}
+
+/// How many earlier siblings are elements, or elements of one name.
+priv fn earlier_siblings(d: Dom, id: u64, name: str) -> u64 {
+    let n: u64 = 0
+    for k in d.nodes[d.nodes[id].parent].kids {
+        if k == id { break }
+        if (d.nodes[k].kind is .Element) && (name.len() == 0 || d.nodes[k].name == name) { n += 1 }
+    }
+    n
+}
+
+priv fn convert_item(d: Dom, id: u64, text: str) -> str {
+    let body = strip(text)
+    if body.len() == 0 { return "\n" }
+    let parent = d.nodes[id].parent
+    let bullet: str = ""
+    if d.nodes[parent].name == "ol" {
+        let start = std.num.parse_u64(attribute(d.nodes[parent], "start") ?? "1") ?? 1
+        bullet = "${std.num.min(start, 1_000_000_000) + earlier_siblings(d, id, "li")}. "
+    } else {
+        let depth: u64 = 0
+        let up = parent
+        while up != 0 {
+            if d.nodes[up].name == "ul" { depth += 1 }
+            up = d.nodes[up].parent
+        }
+        // Outside any list Python counts from -1, which picks the last bullet.
+        bullet = ["- ", "* ", "+ "][depth % 3].clone()
+    }
+    let shifted = indent(body, std.text.repeat(" ", bullet.len()), "")
+    "$bullet${shifted[bullet.len()..shifted.len()]}\n"
+}
+
+priv fn colspan(node: Node) -> u64 {
+    std.num.min(std.num.max(std.num.parse_u64(attribute(node, "colspan") ?? "1") ?? 1, 1), 1000)
+}
+
+priv fn convert_row(d: Dom, id: u64, text: str) -> str {
+    let cells = find_elements(d, id, ["td", "th"])
+    let parent = d.nodes[id].parent
+    let above = d.nodes[parent].name.clone()
+    let first = earlier_siblings(d, id, "") == 0
+    let width: u64 = 0
+    let header = true
+    for c in cells {
+        width += colspan(d.nodes[c])
+        header = header && d.nodes[c].name == "th"
+    }
+    header = header || (above == "thead" && find_elements(d, parent, ["tr"]).len() == 1)
+    let rule = "| ${std.text.join(Vec.filled<str>(width, "---"), " | ")} |\n"
+    if header && first { return "|$text\n$rule" }
+    let headless = first && (above != "tbody" || find_elements(d, d.nodes[parent].parent, ["thead"]).len() == 0)
+    let opens = first && (above == "table" || (above == "tbody" && earlier_siblings(d, parent, "") == 0))
+    if headless || opens { return "| ${std.text.join(Vec.filled<str>(width, ""), " | ")} |\n$rule|$text\n" }
+    "|$text\n"
+}

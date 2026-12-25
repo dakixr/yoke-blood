@@ -1,21 +1,45 @@
-/// `rg` and `fd`: typed wrappers over the installed binaries.
+/// `rg`, and what it shares with `fd`: running the binary, limits and the table for the model.
 namespace yoke
 
 priv const TIMEOUT_NS: u64 = 20_000_000_000
 
 struct Ran { out: str, err: str, code: i64 }
 
+/// Programs that macOS starts outside a terminal get a `PATH` without Homebrew's directories.
+priv const HOMEBREW: [str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"]
+
+/// Where a search binary is, given a `PATH`. `.None` when it is not installed.
+pub fn find_search_binary(name: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let dirs = path.split(":")
+    if std.os.target() is .MacOs { for d in HOMEBREW { dirs.push(d.clone()) } }
+    for d in dirs {
+        if !d.starts_with("/") { continue }
+        if stat_target("$d/$name") is .Some(s) {
+            if s.kind == .File && s.mode & 0o111 != 0 { return .Some("$d/$name") }
+        }
+    }
+    .None
+}
+
 /// Runs a search binary in `dir`, or explains why it did not finish.
-priv fn search(name: str, move args: Vec<str>, dir: str) -> Result<Ran, str> needs { std.sys.Process } {
-    let cmd = std.sys.command(name)
-    cmd.args = args
+priv fn search(name: str, move args: Vec<str>, dir: str) -> Result<Ran, str> needs { std.sys.Process, std.sys.Fs } {
+    let first = run_search(name, name, args, dir)
+    if (first is .Err(_)) && std.os.target() is .MacOs {
+        if find_search_binary(name, "") is .Some(found) { return run_search(name, found, args, dir) }
+    }
+    first
+}
+
+priv fn run_search(name: str, binary: str, args: Vec<str>, dir: str) -> Result<Ran, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(binary)
+    cmd.args = args.clone()
     cmd.cwd = dir.clone()
     cmd.timeout_ns = TIMEOUT_NS
     try {
         let runs = std.sys.run_capture_batch([cmd], 1)?
         let r = runs[0]
         if r.timed_out { return .Err("$name timed out after 20 seconds") }
-        if r.spawn.is_some() { return .Err("'$name' was not found on PATH") }
+        if r.spawn.is_some() { return .Err(if name == "rg" { "ripgrep binary 'rg' was not found on PATH" } else { "$name binary was not found on PATH" }) }
         let code: i64 = match r.status { .Code { code } => code.to_i64(), .Signal { number } => -number.to_i64(), .Unknown => -1 }
         .Ok(Ran { out: std.text.from_utf8_lossy(r.stdout.view_of()), err: std.text.from_utf8_lossy(r.stderr.view_of()), code })
     } catch { e => .Err("$e") }
@@ -278,57 +302,4 @@ priv fn parse_matches(out: str, only: bool) -> Items {
         items.rows.push(row)
     }
     items
-}
-
-pub fn fd(w: Workspace, args: std.json.Value) -> ToolResult needs { std.sys.Fs, std.sys.Process } fails { BadArgs } {
-    let l = limits(args)?
-    let min = opt_u64(args, "min_depth")
-    let max = opt_u64(args, "max_depth")
-    if min is .Some(lo) {
-        if max is .Some(hi) {
-            if lo > hi { fail BadArgs { message: "min_depth cannot exceed max_depth" } }
-        }
-    }
-    if flag(args, "details") || opt_str(args, "filter_pattern").is_some() {
-        fail BadArgs { message: "details and filter_pattern are not supported yet" }
-    }
-    let dir = search_dir(w, args, "fd")?
-    let a: Vec<str> = []
-    repeat(mut a, "--type", str_list(args, "types"))
-    repeat(mut a, "--extension", str_list(args, "extensions"))
-    repeat(mut a, "--exclude", str_list(args, "excludes"))
-    let mode = opt_str(args, "match_mode") ?? "regex"
-    when(mut a, mode == "glob", "--glob")
-    when(mut a, mode == "fixed", "--fixed-strings")
-    let case = opt_str(args, "case") ?? "auto"
-    when(mut a, case == "sensitive", "--case-sensitive")
-    when(mut a, case == "insensitive", "--ignore-case")
-    when(mut a, flag(args, "full_path"), "--full-path")
-    when(mut a, flag(args, "hidden"), "--hidden")
-    let ignore = opt_str(args, "ignore") ?? "normal"
-    when(mut a, ignore == "none", "--no-ignore")
-    when(mut a, ignore == "no_vcs", "--no-ignore-vcs")
-    repeat(mut a, "--ignore-file", str_list(args, "ignore_files"))
-    when(mut a, flag(args, "follow_symlinks"), "--follow")
-    if min is .Some(n) { repeat(mut a, "--min-depth", ["$n"]) }
-    if max is .Some(n) { repeat(mut a, "--max-depth", ["$n"]) }
-    for (key, option) in [("changed_within", "--changed-within"), ("changed_before", "--changed-before"), ("size", "--size")] {
-        if opt_str(args, key) is .Some(v) { repeat(mut a, option, [v]) }
-    }
-    when(mut a, flag(args, "absolute_paths"), "--absolute-path")
-    a.push("--print0")
-    let sorted = (opt_str(args, "sort") ?? "none") == "path"
-    if l.limit is .Some(n) {
-        if !l.last && !sorted { repeat(mut a, "--max-results", ["$n"]) }
-    }
-    repeat(mut a, "--search-path", str_list(args, "paths"))
-    if opt_str(args, "pattern") is .Some(p) { repeat(mut a, "--", [p]) }
-    let ran = match search("fd", move a, dir) {
-        .Ok(r) => r,
-        .Err(e) => return ToolResult.of(failure(e).done()),
-    }
-    if ran.code != 0 && ran.code != 1 { return search_failed("fd", ran, l) }
-    let paths = split_nul(ran.out)
-    if sorted { paths.sort() }
-    finish(ran, path_items(paths), l, { (i: Items, from: u64, to: u64) -> str => toon_array("paths", i.paths.slice(from, to)) }, "results")
 }

@@ -1,0 +1,105 @@
+/// `yoke.Processes` over `proc.c`, which owns the children, their threads and their output.
+namespace proc
+
+priv shareable extern service Sys {
+    fn launch(argv: [u8], env: [u8], cwd: [u8], tty: i32, timeout_ms: u64, mut error: i32, mut in_cwd: i32) -> u64 = "yoke_proc_launch";
+    fn state(h: u64, mut out: [i64]) = "yoke_proc_state";
+    fn record(h: u64, after: u64, mut seq: u64, mut out: [u8]) -> i64 = "yoke_proc_record";
+    fn write(h: u64, data: [u8]) -> i64 = "yoke_proc_write";
+    fn interrupt(h: u64) = "yoke_proc_interrupt";
+    fn terminate(h: u64) -> i32 = "yoke_proc_terminate";
+    fn changes(h: u64) -> i32 = "yoke_proc_changes";
+    fn settle(h: u64) = "yoke_proc_settle";
+    fn release(h: u64) = "yoke_proc_release";
+    fn environment(mut out: [u8]) -> u64 = "yoke_proc_environment";
+    fn error_text(code: i32, mut out: [u8]) -> u64 = "yoke_proc_error_text";
+}
+
+/// The longest record: 4096 bytes and a held character, each byte growing to at most three.
+priv const RECORD_BYTES: u64 = 12_300
+
+priv fn os_error(code: i32) -> str needs { Sys } {
+    let buf: Vec<u8> = Vec.filled<u8>(256, 0)
+    let n = Sys.error_text(code, mut buf)
+    "[Errno $code] ${std.text.from_utf8_lossy(buf.view_of()[0..n])}"
+}
+
+priv fn strings(items: Vec<str>) -> std.bytes.Bytes fails { yoke.ProcessError } {
+    let out = std.bytes.Bytes.new()
+    for s in items {
+        if s.contains("\0") { fail yoke.ProcessError { message: "Process arguments must not contain NUL characters" } }
+        out.push_str(s)
+        out.push_byte(0)
+    }
+    out
+}
+
+priv fn watch(ids: Vec<u64>, deadline: u64) needs { Sys, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    for id in ids {
+        let fd = std.os.from_raw(Sys.changes(id))
+        let added = try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))
+        let _ = std.os.into_raw(move fd)
+        if added is .Err(e) { fail e.clone() }
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = http.poll.wait_until(mut poll, mut events, .Some(deadline))?
+}
+
+pub layer Live: yoke.Processes needs { Sys, std.sys.Poll, std.sys.Clock } {
+    fn launch(l: yoke.Launch) -> u64 fails { yoke.ProcessError } {
+        let error: i32 = 0
+        let in_cwd: i32 = 0
+        let argv = strings(l.argv)?
+        let env = strings(l.env)?
+        let cwd = strings([l.cwd.clone()])?
+        let h = Sys.launch(argv.view_of(), env.view_of(), cwd.view_of(), if l.tty { 1 } else { 0 }, l.timeout_ms, mut error, mut in_cwd)
+        if h == 0 {
+            let what = if in_cwd != 0 { l.cwd.clone() } else { l.argv[0].clone() }
+            fail yoke.ProcessError { message: "${os_error(error)}: '$what'" }
+        }
+        h
+    }
+
+    fn state(id: u64) -> yoke.ProcessState {
+        let v: Vec<i64> = Vec.filled<i64>(9, 0)
+        Sys.state(id, mut v)
+        yoke.ProcessState {
+            finished: v[0] != 0, exit_code: v[1], timed_out: v[2] != 0, failed: v[3] != 0, leader_exited: v[4] != 0,
+            elapsed_ns: v[5].to_u64(), latest: v[6].to_u64(), dropped: v[7].to_u64(), tty: v[8] != 0,
+        }
+    }
+
+    fn output(id: u64, after: u64) -> Option<yoke.OutputChunk> {
+        let buf: Vec<u8> = Vec.filled<u8>(RECORD_BYTES, 0)
+        let seq: u64 = 0
+        let n = Sys.record(id, after, mut seq, mut buf)
+        if n < 0 { return .None }
+        .Some(yoke.OutputChunk { seq, text: std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()]) })
+    }
+
+    fn write(id: u64, data: [u8]) -> u64 fails { yoke.ProcessError } {
+        if data.len() == 0 { return 0 }
+        let n = Sys.write(id, data)
+        if n < 0 { fail yoke.ProcessError { message: os_error((-n).to_i32()) } }
+        n.to_u64()
+    }
+
+    fn interrupt(id: u64) { Sys.interrupt(id) }
+    fn terminate(id: u64) -> bool { Sys.terminate(id) != 0 }
+
+    fn wait(ids: Vec<u64>, deadline: u64) {
+        watch(ids, deadline) ?? ()
+        for id in ids { Sys.settle(id) }
+    }
+
+    fn release(id: u64) { Sys.release(id) }
+
+    fn environment() -> Vec<str> {
+        let none: Vec<u8> = []
+        let buf: Vec<u8> = Vec.filled<u8>(Sys.environment(mut none), 0)
+        let n = std.num.min(Sys.environment(mut buf), buf.len())
+        std.text.from_utf8_lossy(buf.view_of()[0..n]).split("\0").filter({ e => e.contains("=") })
+    }
+}

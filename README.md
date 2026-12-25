@@ -4,9 +4,10 @@ A rewrite of [Yoke](https://github.com/dakixr/yoke), a coding agent for the
 terminal and browser, in [Blood](https://github.com/anomalyco/blood).
 
 **Status: early work, not a replacement yet.** Headless turns work with
-OpenCode Go models and seven tools: `read`, `edit`, `write`, `rg`, `fd`,
-`command_exec` and `skill`. There is no interactive UI, daemon, web UI, saved
-session or tool policy yet, so `command_exec` is always on.
+OpenCode Go models and all of Yoke's built-in tools. Shell commands are off
+until your config allows them, as in Yoke. Codex, Z.ai and saved sessions are
+written but not connected to the program yet. There is no interactive UI,
+daemon, web UI or MCP support yet.
 
 ```sh
 export OPENCODE_API_KEY=...
@@ -18,6 +19,7 @@ yoke-blood --headless "fix the failing test"
 - No Python plugins for tools or providers, and no Python SDK.
 - No `yoke-mcp` server.
 - Linux x86-64 and macOS on Apple silicon only.
+- Most PDFs need `pdftotext` installed to be read.
 - Data lives in `~/.yoke-blood`. It never writes to `~/.yoke`.
 
 ## Build

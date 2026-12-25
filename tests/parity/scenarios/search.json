@@ -1,0 +1,7 @@
+[
+  {"calls": [["fd", {"pattern": "txt", "details": true, "sort": "path"}], ["fd", {"filter_pattern": "(long|uni)\\.txt$", "sort": "path"}], ["fd", {"types": ["directory"], "hidden": true, "details": true, "sort": "path"}], ["fd", {"filter_pattern": "^(?!src).*", "sort": "path", "limit": 2, "take": "last"}]]},
+  {"calls": [["fd", {"filter_pattern": "zzz"}], ["fd", {"filter_pattern": "a", "details": true, "max_output_chars": 200, "sort": "path"}], ["fd", {"take": "last"}], ["read", {"path": "link.txt"}], ["fd", {"types": ["symlink"], "details": true}]]},
+  {"calls": [["write", {"path": "notes.txt", "content": "new\n", "overwrite": true}]]},
+  {"calls": [["read", {"path": "notes.txt"}], ["rg", {"patterns": ["new"]}]]},
+  {"text": "Done."}
+]

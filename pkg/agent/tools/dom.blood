@@ -1,0 +1,244 @@
+/// A small HTML tree, built the way Python's `html.parser` and BeautifulSoup build theirs: no
+/// implied end tags, and an end tag closes the nearest open element of its name.
+namespace yoke
+
+enum NodeKind { Element, Text, Comment }
+
+struct Node { kind: NodeKind, parent: u64, name: str = "", text: str = "", attrs: Vec<(str, str)> = [], kids: Vec<u64> = [], depth: u64 = 0 }
+
+/// Node 0 is the document.
+struct Dom { nodes: Vec<Node>, deepest: u64 = 0 }
+
+priv const VOID: [str; 19] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "keygen", "link", "menuitem", "meta", "param",
+    "source", "track", "wbr", "basefont", "command", "frame",
+]
+priv const MAX_NODES: u64 = 2_000_000
+
+priv fn add_node(mut d: Dom, node: Node) -> u64 {
+    let id = d.nodes.len()
+    let copy = node.clone()
+    copy.depth = d.nodes[node.parent].depth + 1
+    d.deepest = std.num.max(d.deepest, copy.depth)
+    d.nodes[node.parent].kids.push(id)
+    d.nodes.push(copy)
+    id
+}
+
+priv fn parse_html(s: str) -> Dom {
+    let d = Dom { nodes: [Node { kind: .Element, parent: 0, name: "[document]" }] }
+    let open: u64 = 0
+    let text: str = ""
+    let at: u64 = 0
+    while at < s.len() && d.nodes.len() < MAX_NODES {
+        let lt = s.find_from("<", at) ?? s.len()
+        text.push(s[at..lt])
+        if lt == s.len() { break }
+        let next: u8 = if lt + 1 < s.len() { s.byte(lt + 1) } else { ' ' }
+        if starts_with_at(s, "<!--", lt) {
+            flush_text(mut d, open, mut text)
+            let end = s.find_from("-->", lt + 4) ?? s.len()
+            let _ = add_node(mut d, Node { kind: .Comment, parent: open })
+            at = std.num.min(end + 3, s.len())
+        } else if next == '!' || next == '?' {
+            flush_text(mut d, open, mut text)
+            let end = s.find_from(if starts_with_at(s, "<![CDATA[", lt) { "]]>" } else { ">" }, lt + 2) ?? s.len()
+            let _ = add_node(mut d, Node { kind: .Comment, parent: open })
+            at = if end == s.len() { end } else { (s.find_from(">", end) ?? s.len() - 1) + 1 }
+        } else if next == '/' && lt + 2 < s.len() && std.text.is_ascii_alpha(s.byte(lt + 2)) {
+            flush_text(mut d, open, mut text)
+            let end = s.find_from(">", lt) ?? s.len()
+            let name = std.text.ascii_lower_str(s[lt + 2..name_end(s, lt + 2)].clone())
+            let up = open
+            while up != 0 && d.nodes[up].name != name { up = d.nodes[up].parent }
+            if up != 0 { open = d.nodes[up].parent }
+            at = std.num.min(end + 1, s.len())
+        } else if std.text.is_ascii_alpha(next) {
+            flush_text(mut d, open, mut text)
+            let end = name_end(s, lt + 1)
+            let name = std.text.ascii_lower_str(s[lt + 1..end].clone())
+            let attrs: Vec<(str, str)> = []
+            let closed = false
+            at = end
+            read_attributes(s, mut at, mut attrs, mut closed)
+            let id = add_node(mut d, Node { kind: .Element, parent: open, name: name.clone(), attrs })
+            if closed || one_of(VOID, name) { continue }
+            open = id
+            if one_of(["script", "style", "title", "textarea"], name) {
+                // Nothing inside these is a tag except their own end.
+                let stop = std.text.find_fold_from(s, "</$name", at) ?? s.len()
+                text = if name == "script" || name == "style" { "" } else { s[at..stop].clone() }
+                at = stop
+            }
+        } else {
+            text.push("<")
+            at = lt + 1
+        }
+    }
+    flush_text(mut d, open, mut text)
+    d
+}
+
+priv fn starts_with_at(s: str, part: str, at: u64) -> bool { std.text.matches_at(s, at, part) }
+
+priv fn name_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && !is_html_space(s.byte(i)) && s.byte(i) != '>' && s.byte(i) != '/' { i += 1 }
+    i
+}
+
+priv fn is_html_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// Reads attributes up to and including the tag's `>`.
+priv fn read_attributes(s: str, mut at: u64, mut attrs: Vec<(str, str)>, mut closed: bool) {
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == '>' {
+            at += 1
+            return
+        }
+        if c == '/' || is_html_space(c) {
+            closed = c == '/' && at + 1 < s.len() && s.byte(at + 1) == '>'
+            at += 1
+            continue
+        }
+        let start = at
+        at += 1
+        while at < s.len() && !is_html_space(s.byte(at)) && s.byte(at) != '=' && s.byte(at) != '>' && s.byte(at) != '/' { at += 1 }
+        let key = std.text.ascii_lower_str(s[start..at].clone())
+        let after = at
+        while after < s.len() && is_html_space(s.byte(after)) { after += 1 }
+        let value: str = ""
+        if after < s.len() && s.byte(after) == '=' {
+            at = after + 1
+            while at < s.len() && is_html_space(s.byte(at)) { at += 1 }
+            if at >= s.len() { return }
+            let quote = s.byte(at)
+            let from = at
+            if quote == '"' || quote == '\'' {
+                from = at + 1
+                at = s.find_from(if quote == '"' { "\"" } else { "'" }, from) ?? s.len()
+                value = s[from..at].clone()
+                at = std.num.min(at + 1, s.len())
+            } else {
+                while at < s.len() && !is_html_space(s.byte(at)) && s.byte(at) != '>' { at += 1 }
+                value = s[from..at].clone()
+            }
+        }
+        // The last of several attributes with one name wins, as in BeautifulSoup.
+        attrs.retain({ a => a.0 != key })
+        attrs.push((key, html.decode_entities_in(value, .Attribute)))
+    }
+}
+
+priv fn flush_text(mut d: Dom, open: u64, mut text: str) {
+    if text.len() == 0 { return }
+    let shown = if d.nodes[open].name == "script" || d.nodes[open].name == "style" { text.clone() } else { html.decode_entities(text) }
+    text = ""
+    if blank_ascii(shown) && !has_ancestor(d, open, "pre", true) && d.nodes[open].name != "textarea" {
+        shown = if shown.contains("\n") { "\n" } else { " " }
+    }
+    let _ = add_node(mut d, Node { kind: .Text, parent: open, text: shown })
+}
+
+priv fn blank_ascii(s: str) -> bool {
+    for i in 0..s.len() { if !is_html_space(s.byte(i)) { return false } }
+    true
+}
+
+/// Whether an element of that name encloses the node, or is the node when `itself` is set.
+priv fn has_ancestor(d: Dom, id: u64, name: str, itself: bool) -> bool {
+    let at = if itself { id } else { d.nodes[id].parent }
+    while at != 0 {
+        if d.nodes[at].name == name { return true }
+        at = d.nodes[at].parent
+    }
+    false
+}
+
+priv fn attribute(n: Node, key: str) -> Option<str> {
+    for (k, v) in n.attrs { if k == key { return .Some(v.clone()) } }
+    .None
+}
+
+/// Elements inside `from` whose name is listed, in document order.
+priv fn find_elements(d: Dom, from: u64, names: [str]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = d.nodes[from].kids.clone()
+    stack.reverse()
+    while stack.len() > 0 {
+        let id = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if one_of(names, d.nodes[id].name) { out.push(id) }
+        for i in 0..d.nodes[id].kids.len() { stack.push(d.nodes[id].kids[d.nodes[id].kids.len() - 1 - i]) }
+    }
+    out
+}
+
+/// The text inside an element: each trimmed piece on its own line, or everything as it is.
+priv fn inner_text(d: Dom, from: u64, lines: bool) -> str {
+    let out: str = ""
+    let stack: Vec<u64> = [from]
+    while stack.len() > 0 {
+        let id = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if d.nodes[id].kind is .Text {
+            let piece = if lines { strip(d.nodes[id].text) } else { d.nodes[id].text.clone() }
+            if lines && piece.len() > 0 && out.len() > 0 { out.push("\n") }
+            out.push(piece)
+        }
+        for i in 0..d.nodes[id].kids.len() { stack.push(d.nodes[id].kids[d.nodes[id].kids.len() - 1 - i]) }
+    }
+    out
+}
+
+/// Removes an element from its parent.
+priv fn detach(mut d: Dom, id: u64) {
+    let parent = d.nodes[id].parent
+    d.nodes[parent].kids.retain({ k => k != id })
+}
+
+// Python's whitespace ----------------------------------------------------------------------------
+
+priv fn is_space(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xa0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// `str.strip`, which counts characters such as the no-break space.
+priv fn strip(s: str) -> str { strip_end(strip_start(s)) }
+
+priv fn strip_start(s: str) -> str {
+    let at: u64 = 0
+    for c in s.chars() {
+        if !is_space(c) { break }
+        at += std.text.from_scalar(c).len()
+    }
+    s[at..s.len()].clone()
+}
+
+priv fn strip_end(s: str) -> str {
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        at += std.text.from_scalar(c).len()
+        if !is_space(c) { end = at }
+    }
+    s[0..end].clone()
+}
+
+/// `" ".join(s.split())`.
+priv fn squeeze(s: str) -> str {
+    let out: str = ""
+    let gap = false
+    for c in s.chars() {
+        if is_space(c) {
+            gap = out.len() > 0
+        } else {
+            if gap { out.push(" ") }
+            gap = false
+            out.push_scalar(c)
+        }
+    }
+    out
+}

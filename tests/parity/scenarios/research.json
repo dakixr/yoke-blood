@@ -1,0 +1,9 @@
+[
+  {"calls": [["web_search", {"query": "good results"}], ["web_search", {"query": "blocked by ddg", "max_results": 2}], ["web_search", {"query": "nothing at all"}], ["web_search", {"query": "down today"}], ["web_search", {"query": ""}]]},
+  {"calls": [["web_research", {"question": "How do I use the std.json.decode() guide for #42 in Example?"}]]},
+  {"calls": [["web_fetch", {"url": "https://example.org/blog"}]]},
+  {"text": "{\"answer\": \"Use it.\", \"sources\": [{\"title\": \"Guide\", \"url\": \"https://docs.example.com/guide\", \"quote\": \"Use the guide.\"}], \"notes\": [\"None\"]}"},
+  {"calls": [["web_research", {"question": "nothing here"}]]},
+  {"text": "{}"},
+  {"text": "Done."}
+]

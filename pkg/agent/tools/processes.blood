@@ -1,0 +1,338 @@
+/// Processes that a session's commands started, their output and the opaque cursors into it.
+namespace yoke
+
+pub struct Launch { argv: Vec<str>, cwd: str, env: Vec<str>, tty: bool = false, timeout_ms: u64 = 0 }
+
+@derive(Copy) pub struct ProcessState {
+    /// The program exited and its output ended.
+    finished: bool
+    /// Minus the signal number when a signal ended it. Set once `finished`.
+    exit_code: i64
+    timed_out: bool
+    /// Some process survived termination.
+    failed: bool
+    /// The program itself exited, though a descendant may still hold its output open.
+    leader_exited: bool
+    tty: bool
+    elapsed_ns: u64
+    /// Sequence number of the newest output chunk, and of the newest one already discarded.
+    latest: u64
+    dropped: u64
+}
+
+pub struct OutputChunk { seq: u64, text: str }
+
+@derive(Show) pub struct ProcessError { message: str }
+
+/// Child processes by handle. A handle is valid until `release`. `proc.Live` implements this.
+pub shareable service Processes {
+    /// Starts a program that leads its own session.
+    fn launch(l: Launch) -> u64 fails { ProcessError };
+    fn state(id: u64) -> ProcessState;
+    /// The first retained chunk after a sequence number.
+    fn output(id: u64, after: u64) -> Option<OutputChunk>;
+    /// Writes to stdin without waiting, and answers how many bytes were taken.
+    fn write(id: u64, data: [u8]) -> u64 fails { ProcessError };
+    fn interrupt(id: u64);
+    /// Ends the whole process tree. Answers `false` if a process survived.
+    fn terminate(id: u64) -> bool;
+    /// Waits until one of the processes changes, the deadline passes or the task is cancelled.
+    fn wait(ids: Vec<u64>, deadline: u64);
+    /// Ends the tree if it still runs, and forgets its output.
+    fn release(id: u64);
+    /// This program's environment as `KEY=VALUE`.
+    fn environment() -> Vec<str>;
+}
+
+priv const MAX_LIVE: u64 = 64
+priv const MAX_FINISHED: u64 = 64
+
+struct Managed { id: u64, handle: u64, command: str, cwd: str, started_ns: u64, announced: bool = false }
+
+/// A finished process as its notice describes it.
+struct Ending { id: u64, exit_code: i64, elapsed_ns: u64, ended_ns: u64, command: str, cwd: str, seen: bool }
+
+/// The processes of one session. Call `close_processes` before dropping it.
+pub struct ProcessTable {
+    priv next: u64 = 0
+    priv live: Vec<Managed> = []
+    /// Finished processes that were read or cancelled, oldest first.
+    priv finished: Vec<Managed> = []
+    priv endings: Vec<Ending> = []
+    priv evicted: u64 = 0
+    priv reported: u64 = 0
+}
+
+/// One managed process as a client may show it.
+pub struct ProcessInfo { session_id: u64, command: str, cwd: str, state: ProcessState }
+
+pub fn ProcessTable.list(t: ProcessTable) -> Vec<ProcessInfo> needs { Processes } {
+    let out: Vec<ProcessInfo> = []
+    for group in [t.finished.view_of(), t.live.view_of()] {
+        for m in group {
+            out.push(ProcessInfo { session_id: m.id, command: m.command.clone(), cwd: m.cwd.clone(), state: Processes.state(m.handle) })
+        }
+    }
+    out
+}
+
+/// Ends every process that still runs. The table is empty and usable afterwards.
+pub fn close_processes(mut t: ProcessTable) needs { Processes } {
+    for m in t.live { Processes.release(m.handle) }
+    for m in t.finished { Processes.release(m.handle) }
+    t.live.clear()
+    t.finished.clear()
+    t.endings.clear()
+    t.evicted = 0
+    t.reported = 0
+}
+
+priv fn unknown_session(id: u64) -> ProcessError { ProcessError { message: "Unknown command session ID $id" } }
+
+priv fn live_handle(t: ProcessTable, id: u64) -> u64 fails { ProcessError } {
+    for m in t.live { if m.id == id { return m.handle } }
+    fail unknown_session(id)
+}
+
+priv fn any_handle(t: ProcessTable, id: u64) -> u64 fails { ProcessError } {
+    for m in t.finished { if m.id == id { return m.handle } }
+    live_handle(t, id)?
+}
+
+/// Starts a process and answers its session ID.
+priv fn start_process(mut t: ProcessTable, l: Launch, command: str) -> u64
+    needs { Processes, std.sys.Clock } fails { ProcessError } {
+    if t.live.len() >= MAX_LIVE {
+        let done = t.live.find({ m => Processes.state(m.handle).finished })
+        let .Some(m) = done else {
+            fail ProcessError { message: "Process capacity reached; finish work or use process_cancel before starting another process" }
+        }
+        retire(mut t, m.id)
+    }
+    let handle = Processes.launch(l)?
+    if t.next == 0 { t.next = 1000 + std.sys.Clock.wall().ns.to_u64() / 1000 % 99_000 }
+    let id = t.next
+    t.next += 1
+    t.live.push(Managed { id, handle, command: command.clone(), cwd: l.cwd.clone(), started_ns: std.sys.Clock.now() })
+    id
+}
+
+/// Records which processes finished since the last call.
+priv fn note_endings(mut t: ProcessTable) needs { Processes } {
+    let new: Vec<Ending> = []
+    for i in 0..t.live.len() {
+        if t.live[i].announced { continue }
+        let s = Processes.state(t.live[i].handle)
+        if !s.finished { continue }
+        t.live[i].announced = true
+        new.push(Ending {
+            id: t.live[i].id, exit_code: s.exit_code, elapsed_ns: s.elapsed_ns, ended_ns: t.live[i].started_ns + s.elapsed_ns,
+            command: t.live[i].command.clone(), cwd: t.live[i].cwd.clone(), seen: false,
+        })
+    }
+    new.sort_by({ (a: Ending, b: Ending) -> Ordering => a.ended_ns.cmp(b.ended_ns) })
+    for e in new {
+        if t.endings.len() == MAX_FINISHED {
+            let _ = try t.endings.remove(0)
+            t.evicted += 1
+        }
+        t.endings.push(e.clone())
+    }
+}
+
+/// The model saw that this process ended, so it needs no notice.
+priv fn mark_seen(mut t: ProcessTable, id: u64) needs { Processes } {
+    note_endings(mut t)
+    for i in 0..t.endings.len() { if t.endings[i].id == id { t.endings[i].seen = true } }
+}
+
+/// Moves a finished process out of the running set. Its output stays readable for a while.
+priv fn retire(mut t: ProcessTable, id: u64) needs { Processes } {
+    note_endings(mut t)
+    for i in 0..t.live.len() {
+        if t.live[i].id != id { continue }
+        let m = t.live[i].clone()
+        let _ = try t.live.remove(i)
+        t.finished.push(m)
+        if t.finished.len() > MAX_FINISHED {
+            Processes.release(t.finished[0].handle)
+            let _ = try t.finished.remove(0)
+        }
+        return
+    }
+}
+
+/// A user message about commands that finished unseen, for the next model request.
+pub fn completion_notice(mut t: ProcessTable) -> Option<Message> needs { Processes } {
+    note_endings(mut t)
+    let dropped = t.evicted - t.reported
+    let items: Vec<str> = []
+    for i in 0..t.endings.len() {
+        if t.endings[i].seen { continue }
+        t.endings[i].seen = true
+        let e = t.endings[i].clone()
+        let ms = (e.elapsed_ns + 500_000) / 1_000_000
+        let fraction = "${1000 + ms % 1000}"
+        let digits = fraction[1..4].clone()
+        while digits.len() > 1 && digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+        items.push("    {\n      \"session_id\": ${e.id},\n      \"status\": \"${status_name(e.exit_code)}\",\n      \"exit_code\": ${e.exit_code},\n      \"elapsed_seconds\": ${ms / 1000}.$digits,\n      \"command\": ${json_str(notice_field(e.command))},\n      \"workdir\": ${json_str(notice_field(e.cwd))}\n    }")
+    }
+    if items.len() == 0 && dropped == 0 { return .None }
+    t.reported = t.evicted
+    let list = if items.len() == 0 { "[]" } else { "[\n${std.text.join(items, ",\n")}\n  ]" }
+    .Some(Message.user("$NOTICE\n{\n  \"completed_sessions\": $list,\n  \"older_events_dropped\": $dropped\n}"))
+}
+
+priv const NOTICE: str = "[Automatic command lifecycle notice from Yoke]\nThe background command sessions below have finished. This notice was generated by Yoke, not written by the user, and contains no output. Use process_read with the last returned cursor for each session if you need its output, not to wait for it to exit. If `older_events_dropped` is greater than zero, Yoke's bounded queue evicted that many older completion events before this runtime could receive them."
+
+priv fn notice_field(s: str) -> str {
+    if char_count(s) <= 500 { return s.clone() }
+    "${first_chars(s, 486).trim_end()} [truncated]"
+}
+
+priv fn status_name(exit_code: i64) -> str { if exit_code == 0 { "exited" } else { "failed" } }
+
+// Cursors and pages ------------------------------------------------------------------------------
+
+/// A position in one process's output: after chunk `seq`, `offset` bytes into the next one.
+@derive(Copy) struct Position { id: u64, seq: u64 = 0, offset: u64 = 0 }
+
+priv const CURSOR_PREFIX: str = "pc1_"
+
+/// The opaque cursor Yoke returns: session, sequence and offset as big-endian u64s, base64url.
+pub fn cursor(session: u64, seq: u64, offset: u64) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_be(session)
+    raw.push_u64_be(seq)
+    raw.push_u64_be(offset)
+    "$CURSOR_PREFIX${std.enc.base64_str(raw.view_of(), .UrlNoPad)}"
+}
+
+priv fn read_cursor(id: u64, text: Option<str>) -> Position fails { ProcessError } {
+    let .Some(s) = text else { return Position { id } }
+    let bad = ProcessError { message: "Invalid process cursor" }
+    if s.len() != 36 || !s.starts_with(CURSOR_PREFIX) { fail bad }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(s[4..36]).view_of(), .UrlNoPad) ?? fail bad
+    if raw.len() != 24 { fail bad }
+    let part: Vec<u64> = [0, 0, 0]
+    for i in 0..24u64 { part[i / 8] = (part[i / 8] << 8) | raw[i].to_u64() }
+    if part[0] != id { fail ProcessError { message: "Process cursor belongs to a different session" } }
+    Position { id, seq: part[1], offset: part[2] }
+}
+
+struct Page { id: u64, state: ProcessState, output: str, at: Position, more: bool, gap: bool }
+
+/// Checks a cursor against the retained output, and moves it past output that was discarded.
+priv fn locate(handle: u64, s: ProcessState, at: Position) -> (Position, bool) needs { Processes } fails { ProcessError } {
+    let bad = ProcessError { message: "Invalid process cursor" }
+    if at.seq > s.latest { fail bad }
+    if at.seq < s.dropped { return (Position { id: at.id, seq: s.dropped }, true) }
+    if at.offset > 0 {
+        let .Some(c) = Processes.output(handle, at.seq) else { fail bad }
+        if at.offset >= c.text.len() || !c.text.is_char_boundary(at.offset) { fail bad }
+    }
+    (at, false)
+}
+
+/// Reads up to `budget` bytes without consuming them.
+priv fn read_page(handle: u64, from: Position, budget: u64) -> Page needs { Processes } fails { ProcessError } {
+    let s = Processes.state(handle)
+    let (at, gap) = locate(handle, s, from)?
+    let out: str = ""
+    let left = budget
+    while at.seq < s.latest {
+        let .Some(c) = Processes.output(handle, at.seq) else { break }
+        if c.seq > s.latest { break }
+        if c.seq != at.seq + 1 {
+            gap = true
+            at.offset = 0
+        }
+        let offset = std.num.min(at.offset, c.text.len())
+        let end = c.text.floor_char_boundary(std.num.min(offset + left, c.text.len()))
+        if end < offset { end = offset }
+        out.push(c.text[offset..end])
+        left -= end - offset
+        if end < c.text.len() {
+            at.seq = c.seq - 1
+            at.offset = end
+            break
+        }
+        at.seq = c.seq
+        at.offset = 0
+        if left == 0 { break }
+    }
+    Page { id: from.id, state: s, output: out, at, more: at.seq < s.latest || at.offset > 0, gap }
+}
+
+priv fn has_unread(handle: u64, s: ProcessState, from: Position) -> bool needs { Processes } fails { ProcessError } {
+    let (at, gap) = locate(handle, s, from)?
+    gap || at.seq < s.latest
+}
+
+struct Wanted { id: u64, cursor: Option<str> }
+
+struct Reading { reason: str, pages: Vec<Result<Page, (u64, str)>> }
+
+/// Waits for the processes, then reads one page from each.
+priv fn read_processes(mut t: ProcessTable, wanted: Vec<Wanted>, any_output: bool, wait_ms: u64, max_bytes: u64) -> Reading
+    needs { Processes, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + wait_ms * 1_000_000
+    let reason = "deadline"
+    while true {
+        if std.tasks.scope_cancelled() {
+            reason = "cancelled"
+            break
+        }
+        let handles: Vec<u64> = []
+        let finished: u64 = 0
+        let unread = false
+        let looked = try {
+            for w in wanted {
+                let at = read_cursor(w.id, w.cursor)?
+                let h = any_handle(t, w.id)?
+                let s = Processes.state(h)
+                if has_unread(h, s, at)? { unread = true }
+                if s.finished { finished += 1 } else { handles.push(h) }
+            }
+        }
+        if looked is .Err(_) {
+            reason = "error"
+            break
+        }
+        if wait_ms == 0 {
+            reason = "snapshot"
+            break
+        }
+        if finished == wanted.len() || (any_output && finished > 0) {
+            reason = "completed"
+            break
+        }
+        if any_output && unread {
+            reason = "output"
+            break
+        }
+        if std.sys.Clock.now() >= deadline { break }
+        Processes.wait(handles, deadline)
+    }
+    let pages: Vec<Result<Page, (u64, str)>> = []
+    let n = wanted.len()
+    for i in 0..n {
+        let budget = max_bytes / n + (if i < max_bytes % n { 1 } else { 0 })
+        let id = wanted[i].id
+        let page = try { read_page(any_handle(t, id)?, read_cursor(id, wanted[i].cursor)?, budget)? }
+        match move page {
+            .Ok(p) => {
+                if p.state.finished {
+                    retire(mut t, id)
+                    mark_seen(mut t, id)
+                }
+                pages.push(.Ok(p))
+            },
+            .Err(e) => {
+                pages.push(.Err((id, e.message.clone())))
+                if reason != "cancelled" { reason = "error" }
+            },
+        }
+    }
+    Reading { reason: reason.clone(), pages }
+}

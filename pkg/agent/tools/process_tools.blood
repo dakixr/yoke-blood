@@ -1,0 +1,300 @@
+/// `command_exec`, `python_exec`, `process_read`, `process_input` and `process_cancel`.
+namespace yoke
+
+priv const EXEC_WAIT_MS: u64 = 30_000
+priv const READ_WAIT_MS: u64 = 60_000
+priv const MAX_READ_WAIT_MS: u64 = 3_600_000
+priv const INPUT_WAIT_MS: u64 = 250
+priv const MAX_INPUT_WAIT_MS: u64 = 5_000
+priv const MAX_PAGE_BYTES: u64 = 64_000
+priv const DEFAULT_OUTPUT_TOKENS: u64 = 10_000
+priv const STDIN_LIMIT_NS: u64 = 5_000_000_000
+
+pub bundle ProcessNeeds = { Processes, std.sys.Fs, std.sys.Process, std.sys.Clock }
+
+priv fn process_error(error: str) -> Obj {
+    let text = if char_count(error) > 2048 { "${first_chars(error, 2048)} [error text truncated]" } else { error.clone() }
+    Obj.new().bool("ok", false).str("reason", "error").str("error", text)
+}
+
+priv fn seconds(ns: u64) -> str {
+    let micros = "${1_000_000 + ns / 1000 % 1_000_000}"
+    "${ns / 1_000_000_000}.${micros[1..7]}"
+}
+
+priv fn exit_json(s: ProcessState) -> str { if s.finished { "${s.exit_code}" } else { "null" } }
+
+/// The fields every process item starts with.
+priv fn page_json(p: Page, ok: bool) -> Obj {
+    let status = if !p.state.finished { "running" } else if p.state.failed { "failed" } else { status_name(p.state.exit_code) }
+    let o = Obj.new().bool("ok", ok).num("session_id", p.id.to_i64()).str("status", status)
+        .bool("running", !p.state.finished).raw("exit_code", exit_json(p.state)).bool("timed_out", p.state.timed_out)
+        .str("output", p.output).raw("elapsed_seconds", seconds(p.state.elapsed_ns))
+        .str("cursor", cursor(p.at.id, p.at.seq, p.at.offset)).bool("has_more_output", p.more).bool("gap", p.gap)
+    if !p.state.finished || p.more { o = o.str("next_tool", "process_read") }
+    o
+}
+
+/// What a command tool adds to the page it read.
+struct Report { ok: bool, reason: str, error: str = "", cancelled: bool = false, python: str = "", timeout: u64 = 0, sent: bool = false }
+
+/// The full result, and the shorter form for the model.
+priv fn command_result(p: Page, r: Report) -> ToolResult {
+    let full = page_json(p, r.ok).str("reason", r.reason)
+    let short = Obj.new().bool("ok", r.ok).num("session_id", p.id.to_i64()).bool("running", !p.state.finished)
+        .raw("exit_code", exit_json(p.state)).str("output", p.output)
+        .str("cursor", cursor(p.at.id, p.at.seq, p.at.offset)).bool("has_more_output", p.more).str("reason", r.reason)
+    if r.sent { short = short.bool("input_written", true) }
+    if p.state.timed_out { short = short.bool("timed_out", true) }
+    if r.cancelled {
+        full = full.bool("cancelled", true)
+        short = short.bool("cancelled", true)
+    }
+    if p.gap { short = short.bool("gap", true) }
+    if r.error.len() > 0 {
+        full = full.str("error", r.error)
+        short = short.str("error", r.error)
+    }
+    if r.python.len() > 0 {
+        full = full.str("python_executable", r.python).num("timeout", r.timeout.to_i64())
+        short = short.str("python_executable", r.python)
+    }
+    if r.sent { full = full.bool("input_written", true) }
+    if !p.state.finished || p.more { short = short.str("next_tool", "process_read") }
+    ToolResult { json: full.done(), shown: short.done(), ok: r.ok }
+}
+
+/// Waits for one process and reads one page from it.
+priv fn read_one(mut t: ProcessTable, move at: Wanted, wait_ms: u64, tokens: Option<u64>) -> (Page, Report)
+    needs { Processes, std.sys.Clock } fails { ProcessError } {
+    let id = at.id
+    let budget = std.num.min(MAX_PAGE_BYTES, (tokens ?? DEFAULT_OUTPUT_TOKENS) * 4)
+    let reading = read_processes(mut t, [at], false, wait_ms, budget)
+    let report = Report { ok: true, reason: reading.reason.clone() }
+    if reading.reason == "cancelled" {
+        report = Report { ok: false, reason: "cancelled", cancelled: true, error: "Process read cancelled; processes were not stopped" }
+    }
+    match reading.pages.pop() ?? .Err((id, "Unknown command session ID $id")) {
+        .Ok(page) => (page, report),
+        .Err((_, message)) => fail ProcessError { message },
+    }
+}
+
+priv fn cancelled_command() -> ToolResult {
+    ToolResult { json: Obj.new().bool("ok", false).raw("session_id", "null").bool("running", false).bool("cancelled", true)
+        .str("error", "Command cancelled").str("output", "").str("reason", "cancelled").done(), ok: false }
+}
+
+struct ExecOptions { background: bool, tokens: Option<u64>, python: str = "", timeout: u64 = 0 }
+
+/// Starts a process, waits for the initial window and reports how far it got.
+priv fn execute(mut t: ProcessTable, l: Launch, command: str, o: ExecOptions) -> ToolResult needs { Processes, std.sys.Clock } {
+    if std.tasks.scope_cancelled() { return cancelled_command() }
+    try {
+        let id = start_process(mut t, l, command)?
+        let (page, r) = read_one(mut t, Wanted { id, cursor: .None }, if o.background { 0 } else { EXEC_WAIT_MS }, o.tokens)?
+        if r.ok {
+            if page.state.timed_out {
+                r.ok = false
+                r.error = "Command timed out"
+            } else if page.state.finished && page.state.exit_code != 0 {
+                r.ok = false
+                r.error = "Command exited with status ${page.state.exit_code}"
+            }
+        }
+        if page.state.timed_out && o.python.len() > 0 { r.error = "Python execution timed out after ${o.timeout} seconds" }
+        r.python = o.python.clone()
+        r.timeout = o.timeout
+        command_result(page, r)
+    } catch { ProcessError { message } => ToolResult { json: process_error(message).done(), ok: false } }
+}
+
+priv fn exec_options(args: std.json.Value) -> ExecOptions fails { BadArgs } {
+    let mode = choice_arg(args, "mode", ["auto", "background"])?
+    ExecOptions { background: mode == "background", tokens: int_arg(args, "max_output_tokens", 1, 200_000)? }
+}
+
+pub fn command_exec(w: Workspace, mut t: ProcessTable, args: std.json.Value) -> ToolResult needs { ProcessNeeds } fails { BadArgs } {
+    only_keys(args, ["cmd", "command", "argv", "workdir", "tty", "shell", "login", "mode", "max_output_tokens"])?
+    let cmd = text_arg(args, "cmd")?
+    if cmd.is_none() { cmd = text_arg(args, "command")? }
+    if cmd is .Some(c) { if c.len() == 0 { fail BadArgs { message: "cmd: String should have at least 1 character" } } }
+    let argv = str_list(args, "argv")
+    if cmd.is_some() == present(args, "argv") { fail BadArgs { message: "Provide exactly one of cmd or argv." } }
+    if cmd.is_none() && argv.len() == 0 { fail BadArgs { message: "argv: List should have at least 1 item after validation, not 0" } }
+    if argv.any({ a => a.len() == 0 }) { fail BadArgs { message: "argv entries must be non-empty strings." } }
+    let shell = text_arg(args, "shell")?
+    if cmd.is_none() && shell.is_some() { fail BadArgs { message: "shell cannot be combined with argv." } }
+    let options = exec_options(args)?
+    let cwd = w.root.clone()
+    if text_arg(args, "workdir")? is .Some(dir) {
+        cwd = w.resolve(dir)?
+        if !exists(cwd) { return ToolResult { json: process_error(dir).done(), ok: false } }
+        if !is_dir(cwd) { return ToolResult { json: process_error(cwd).done(), ok: false } }
+    } else if !is_dir(cwd) {
+        return ToolResult { json: process_error("Workspace root does not exist or is not a directory: $cwd").done(), ok: false }
+    }
+    let env = base_env(w)
+    if find_python(env) is .Some((python, own_dir)) { use_python(w, mut env, python, own_dir) }
+    let command: str = ""
+    if cmd is .Some(text) {
+        command = text.clone()
+        argv = [shell ?? w.shell, if flag(args, "login", true) { "-lc" } else { "-c" }, text]
+    } else {
+        command = std.text.join(argv.map({ a => shell_quote(a) }), " ")
+    }
+    execute(mut t, Launch { argv, cwd, env: env.items, tty: flag(args, "tty") }, command, options)
+}
+
+pub fn python_exec(w: Workspace, mut t: ProcessTable, args: std.json.Value) -> ToolResult needs { ProcessNeeds } fails { BadArgs } {
+    only_keys(args, ["code", "python_executable", "timeout", "mode", "max_output_tokens"])?
+    let code = filled_arg(args, "code")?
+    let timeout = int_arg(args, "timeout", 1, 1_000_000_000)? ?? 180
+    let options = exec_options(args)?
+    let env = base_env(w)
+    let python: str = ""
+    let own_dir = true
+    if text_arg(args, "python_executable")? is .Some(given) {
+        python = if given == "~" || given.starts_with("~/") { "${w.home}${given[1..given.len()]}" } else { given.clone() }
+        python = std.path.normalize(if python.starts_with("/") { python } else { std.path.join(w.root, python) })
+        python = std.sys.Fs.resolve(python) ?? python
+    } else if find_python(env) is .Some((found, own)) {
+        python = found
+        own_dir = own
+    } else {
+        return ToolResult { json: process_error("python3 was not found on PATH").done(), ok: false }
+    }
+    use_python(w, mut env, python, own_dir)
+    env_set(mut env, "PYTHONIOENCODING", "utf-8:replace")
+    options.python = python.clone()
+    options.timeout = timeout
+    let launch = Launch { argv: [python.clone(), "-u", "-c", code], cwd: w.root.clone(), env: env.items, timeout_ms: timeout * 1000 }
+    execute(mut t, launch, "$python -u -c <code>", options)
+}
+
+pub fn process_read(mut t: ProcessTable, args: std.json.Value) -> ToolResult needs { Processes, std.sys.Clock } fails { BadArgs } {
+    only_keys(args, ["sessions", "until", "wait_ms", "max_bytes"])?
+    let wanted: Vec<Wanted> = []
+    let .Some(list) = args.get_view("sessions") else { fail BadArgs { message: "sessions: Field required" } }
+    if !list.is_array() { fail BadArgs { message: "sessions: Input should be a valid list" } }
+    if list.len() == 0 { fail BadArgs { message: "sessions: List should have at least 1 item after validation, not 0" } }
+    if list.len() > 16 { fail BadArgs { message: "sessions: List should have at most 16 items after validation, not ${list.len()}" } }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        only_keys(item, ["session_id", "cursor"])?
+        let id = session_arg(item)?
+        if wanted.any({ w => w.id == id }) { fail BadArgs { message: "Session IDs must be unique within one process_read." } }
+        wanted.push(Wanted { id, cursor: cursor_arg(item)? })
+    }
+    let until = choice_arg(args, "until", ["completion", "output_or_completion"])?
+    let wait = int_arg(args, "wait_ms", 0, MAX_READ_WAIT_MS)? ?? READ_WAIT_MS
+    let bytes = int_arg(args, "max_bytes", 1024, MAX_PAGE_BYTES)? ?? 32_000
+    let reading = read_processes(mut t, wanted, until != "completion", wait, bytes)
+    let items: Vec<str> = []
+    for p in reading.pages {
+        items.push(match p {
+            .Ok(page) => page_json(page, true).done(),
+            .Err((id, error)) => Obj.new().bool("ok", false).num("session_id", id.to_i64()).str("error", error).done(),
+        })
+    }
+    let good = reading.reason != "error" && reading.reason != "cancelled"
+    let o = Obj.new().bool("ok", good).str("reason", reading.reason).raw("items", json_list(items))
+    if reading.reason == "cancelled" {
+        o = o.bool("cancelled", true).str("error", "Process read cancelled; processes were not stopped")
+    }
+    ToolResult { json: o.done(), ok: good }
+}
+
+priv fn session_arg(args: std.json.Value) -> u64 fails { BadArgs } {
+    int_arg(args, "session_id", 1, 9_007_199_254_740_991)? ?? fail BadArgs { message: "session_id: Field required" }
+}
+
+priv fn cursor_arg(args: std.json.Value) -> Option<str> fails { BadArgs } {
+    let .Some(s) = text_arg(args, "cursor")? else { return .None }
+    let n = char_count(s)
+    if n < 36 { fail BadArgs { message: "cursor: String should have at least 36 characters" } }
+    if n > 36 { fail BadArgs { message: "cursor: String should have at most 36 characters" } }
+    .Some(s)
+}
+
+/// Whether input arrived: `input_written` is null when only part of it did.
+struct Undelivered { message: str, written: u64, cancelled: bool, counted: bool }
+
+pub fn process_input(mut t: ProcessTable, args: std.json.Value) -> ToolResult needs { Processes, std.sys.Clock, std.tasks.Tasks } fails { BadArgs } {
+    only_keys(args, ["session_id", "chars", "cursor", "wait_ms", "max_output_tokens"])?
+    let id = session_arg(args)?
+    let chars = filled_arg(args, "chars")?
+    let cursor = cursor_arg(args)?
+    let wait = int_arg(args, "wait_ms", 0, MAX_INPUT_WAIT_MS)? ?? INPUT_WAIT_MS
+    let tokens = int_arg(args, "max_output_tokens", 1, 200_000)?
+    let sent = false
+    try {
+        let at = read_cursor(id, cursor)?
+        let handle = live_handle(t, id)?
+        let s = Processes.state(handle)
+        let _ = locate(handle, s, at)?
+        if s.leader_exited || s.finished { fail ProcessError { message: "Cannot send input to a finished process" } }
+        deliver(handle, chars)?
+        sent = true
+        let (page, r) = read_one(mut t, Wanted { id, cursor }, wait, tokens)?
+        r.sent = true
+        command_result(page, r)
+    } catch {
+        ProcessError { message } => ToolResult { ok: false, json: process_error(message).num("session_id", id.to_i64())
+            .bool("input_written", sent).done() },
+        Undelivered { message, written, cancelled, counted } => {
+            let o = Obj.new().bool("ok", false).str("reason", if cancelled { "cancelled" } else { "error" }).str("error", message)
+                .num("session_id", id.to_i64())
+            if cancelled || counted { o = o.bool("cancelled", cancelled) }
+            o = o.raw("input_written", if written > 0 { "null" } else { "false" })
+            if counted { o = o.num("input_bytes_written", written.to_i64()) }
+            ToolResult { json: o.done(), ok: false }
+        },
+    }
+}
+
+/// Writes all of `chars`, unless the process stops reading, the task is cancelled or time runs out.
+priv fn deliver(handle: u64, chars: str) needs { Processes, std.sys.Clock, std.tasks.Tasks } fails { Undelivered } {
+    if std.tasks.scope_cancelled() {
+        fail Undelivered { message: "Process input cancelled", written: 0, cancelled: true, counted: false }
+    }
+    if chars == "\x03" && !Processes.state(handle).tty {
+        Processes.interrupt(handle)
+        return
+    }
+    let bytes = std.bytes.of_str(chars)
+    let deadline = std.sys.Clock.now() + STDIN_LIMIT_NS
+    let written: u64 = 0
+    while written < bytes.len() {
+        if std.tasks.scope_cancelled() {
+            fail Undelivered { message: "Stdin delivery cancelled; inspect input_bytes_written before retrying", written, cancelled: true, counted: true }
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail Undelivered { message: "Stdin delivery exceeded its 5-second safety limit; the process is not reading fast enough", written, cancelled: false, counted: true }
+        }
+        let end = std.num.min(written + 4096, bytes.len())
+        let n = try { Processes.write(handle, bytes.view_of()[written..end])? } catch {
+            ProcessError { message } => fail Undelivered { message, written, cancelled: false, counted: true },
+        }
+        written += n
+        if n == 0 { std.tasks.sleep(std.time.millis(10)) ?? () }
+    }
+}
+
+pub fn process_cancel(mut t: ProcessTable, args: std.json.Value) -> ToolResult needs { Processes } fails { BadArgs } {
+    only_keys(args, ["session_id"])?
+    let id = session_arg(args)?
+    try {
+        let handle = any_handle(t, id)?
+        let running = !Processes.state(handle).finished
+        if running && !Processes.terminate(handle) {
+            fail ProcessError { message: "A process of command session $id survived termination" }
+        }
+        retire(mut t, id)
+        mark_seen(mut t, id)
+        let s = Processes.state(handle)
+        let status = if running { "terminated" } else { status_name(s.exit_code) }
+        ToolResult { ok: true, json: ok().num("session_id", id.to_i64()).str("status", status).bool("running", false)
+            .num("exit_code", s.exit_code).bool("timed_out", s.timed_out).done() }
+    } catch { ProcessError { message } => ToolResult { json: process_error(message).num("session_id", id.to_i64()).done(), ok: false } }
+}

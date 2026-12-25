@@ -1,0 +1,4 @@
+{"config": {"capabilities": {"shell": "deny", "web.fetch": "deny", "mcp": "deny"}, "tools": {"process_read": "allow", "edit": "deny", "web_fetch": "allow"}}, "replies": [
+  {"calls": [["command_exec", {"cmd": "echo no"}], ["edit", {"path": "notes.txt", "newText": "x"}], ["process_read", {"sessions": [{"session_id": 1}], "wait_ms": 0}], ["read", {"path": "notes.txt"}], ["web_fetch", {"url": "$web/plain"}]]},
+  {"text": "Done."}
+]}

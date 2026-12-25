@@ -1,0 +1,7 @@
+[
+  {"calls": [["attach_image", {"path": "small.png", "caption": "Look"}], ["attach_image", {"path": "missing.png"}], ["attach_image", {"path": "notes.txt"}]]},
+  {"calls": [["attach_image", {"path": "'large.png'"}]]},
+  {"calls": [["attach_image", {"path": "clear.png"}]]},
+  {"calls": [["extract_file_context", {"path": "docs/report.docx"}], ["extract_file_context", {"path": "docs/table.xlsx"}], ["extract_file_context", {"path": "docs/talk.pptx"}], ["extract_file_context", {"path": "docs/page.pdf"}], ["extract_file_context", {"path": "docs/broken.docx"}], ["extract_file_context", {"path": "docs/blob.bin"}], ["extract_file_context", {"path": "docs/bom.txt"}], ["extract_file_context", {"path": "docs/plain", "max_chars": 500}], ["extract_file_context", {"path": "src/wide.txt"}], ["extract_file_context", {"path": "nope.txt"}], ["extract_file_context", {"path": "docs"}]]},
+  {"text": "Done."}
+]

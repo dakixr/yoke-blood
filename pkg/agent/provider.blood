@@ -10,6 +10,8 @@ pub struct Provider {
     max_tokens: u64
     session_id: str
     max_retries: u64
+    /// Whether the model takes images. Without this, it gets a note in place of each one.
+    images: bool = true
 }
 
 @derive(Show) pub enum ProviderError {
@@ -25,7 +27,8 @@ pub struct Reply { message: Message, usage: Usage }
 pub enum Delta { Text(str), Reasoning(str) }
 
 pub fn chat_body(p: Provider, messages: Vec<Message>, tools: str) -> str {
-    let list = close_tool_batches(messages).map({ m => m.to_chat_json() })
+    let closed = close_tool_batches(messages)
+    let list = (if p.images { closed } else { omit_images(closed) }).map({ m => m.to_chat_json() })
     let o = Obj.new().str("model", p.model).raw("messages", json_list(list)).bool("stream", true)
         .raw("stream_options", "{\"include_usage\":true}")
     if tools.len() > 0 { o = o.raw("tools", tools).str("tool_choice", "auto") }

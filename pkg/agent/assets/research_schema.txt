@@ -1,0 +1,53 @@
+Return exactly one valid JSON object matching this JSON Schema. Do not include markdown fences, prose, comments, or extra keys. Use the exact field names and required fields from the schema.
+
+JSON Schema:
+{
+  "$defs": {
+    "ResearchSource": {
+      "description": "Structured synthesized source returned by web research.",
+      "properties": {
+        "title": {
+          "default": "",
+          "title": "Title",
+          "type": "string"
+        },
+        "url": {
+          "default": "",
+          "title": "Url",
+          "type": "string"
+        },
+        "quote": {
+          "default": "",
+          "title": "Quote",
+          "type": "string"
+        }
+      },
+      "title": "ResearchSource",
+      "type": "object"
+    }
+  },
+  "description": "Structured synthesized research answer.",
+  "properties": {
+    "answer": {
+      "default": "",
+      "title": "Answer",
+      "type": "string"
+    },
+    "sources": {
+      "items": {
+        "$ref": "#/$defs/ResearchSource"
+      },
+      "title": "Sources",
+      "type": "array"
+    },
+    "notes": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Notes",
+      "type": "array"
+    }
+  },
+  "title": "ResearchBrief",
+  "type": "object"
+}

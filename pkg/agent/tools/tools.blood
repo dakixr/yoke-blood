@@ -11,7 +11,15 @@ pub fn ok() -> Obj { Obj.new().bool("ok", true) }
 pub fn failure(error: str) -> Obj { Obj.new().bool("ok", false).str("error", error) }
 
 /// The workspace a session's tools act on.
-pub struct Workspace { root: str, home: str, shell: str }
+pub struct Workspace {
+    root: str
+    home: str
+    shell: str
+    /// The environment of the processes tools start, as `KEY=VALUE`. `.None` is this program's.
+    env: Option<Vec<str>> = .None
+    /// Those processes get it as `YOKE_ROOT_SESSION_ID`.
+    session_id: str = ""
+}
 
 /// Resolves a path the model gave against the workspace root.
 pub fn Workspace.resolve(w: Workspace, path: str) -> str fails { BadArgs } {
@@ -25,24 +33,41 @@ pub fn Workspace.display(w: Workspace, path: str) -> str {
     if path.starts_with(prefix) { path[prefix.len()..path.len()].clone() } else { path.clone() }
 }
 
-pub const TOOL_NAMES: [str; 6] = ["read", "edit", "write", "command_exec", "rg", "fd"]
+/// Every built-in tool. `choose_tools` decides which of them a session gets.
+pub const TOOL_NAMES: [str; 17] = [
+    "read", "edit", "write", "command_exec", "rg", "fd", "apply_patch", "extract_file_context", "python_exec",
+    "process_input", "process_read", "process_cancel", "attach_image", "web_fetch", "web_search", "web_research", "skill",
+]
 
+/// Tools that change nothing and keep no state, so calls next to each other can run together.
+priv fn runs_in_parallel(name: str) -> bool { one_of(["read", "rg", "fd", "extract_file_context"], name) }
+
+/// The arguments as a JSON object, or the result that explains why they are not one.
+priv fn parse_arguments(call: ToolCall) -> Result<std.json.Value, ToolResult> {
+    let args = std.json.Value.parse(call.arguments) ?? std.json.Value.Null
+    if args.is_object() { return .Ok(args) }
+    if call.name == "apply_patch" {
+        // Some models send the patch itself, bare or as a JSON string.
+        let input = args.as_str() ?? call.arguments
+        return .Ok(std.json.Value.parse(Obj.new().str("input", input).done()) ?? std.json.Value.Null)
+    }
+    let error = if args.is_null() { "Tool arguments must be a valid JSON object" } else { "Tool arguments must decode to a JSON object" }
+    .Err(ToolResult.of(failure(error).done()))
+}
+
+/// Runs a tool that needs nothing but the workspace.
 pub fn run_tool(w: Workspace, call: ToolCall) -> ToolResult
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let args = try { std.json.Value.parse(call.arguments)? } catch {
-        std.json.Bad { .. } => return ToolResult.of(failure("Tool arguments must be a valid JSON object").done()),
-    }
-    if !args.is_object() {
-        return ToolResult.of(failure("Tool arguments must decode to a JSON object").done())
-    }
+    let args = match parse_arguments(call) { .Ok(a) => a, .Err(r) => return r }
     try {
         match call.name[0..call.name.len()] {
             "read" => ToolResult.of(read_file(w, args)?),
             "write" => ToolResult.of(write_file(w, args)?),
             "edit" => ToolResult.of(edit_file(w, args)?),
+            "apply_patch" => apply_patch(w, args)?,
+            "extract_file_context" => extract_file_context(w, args)?,
             "rg" => rg(w, args)?,
             "fd" => fd(w, args)?,
-            "command_exec" => command_exec(w, args)?,
             _ => ToolResult.of(failure("'Unknown tool: ${call.name}'").done()),
         }
     } catch { BadArgs { message } => ToolResult.of(failure(message).done()) }

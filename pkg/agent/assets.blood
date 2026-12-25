@@ -115,6 +115,131 @@ Generally, ensure your final answers adapt their shape and depth to the request.
 For casual greetings, acknowledgements, or other one-off conversational messages that are not delivering substantive information or structured results, respond naturally without section headers or bullet formatting.
 "#
 
+pub const PATCH_INSTRUCTIONS: str = r#"## `apply_patch`
+
+Use the `apply_patch` tool to edit files.
+Your patch language is a stripped-down, file-oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high-level envelope:
+
+*** Begin Patch
+[ one or more file sections ]
+*** End Patch
+
+Within that envelope, you get a sequence of file operations.
+You MUST include a header to specify the action you are taking.
+Each operation starts with one of three headers:
+
+*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).
+*** Delete File: <path> - remove an existing file. Nothing follows.
+*** Update File: <path> - patch an existing file in place (optionally with a rename).
+
+May be immediately followed by *** Move to: <new path> if you want to rename the file.
+Then one or more “hunks”, each introduced by @@ (optionally followed by a hunk header).
+Within a hunk each line starts with:
+
+For instructions on [context_before] and [context_after]:
+- By default, show 3 lines of code immediately above and 3 lines immediately below each change. If a change is within 3 lines of a previous change, do NOT duplicate the first change’s [context_after] lines in the second change’s [context_before] lines.
+- If 3 lines of context is insufficient to uniquely identify the snippet of code within the file, use the @@ operator to indicate the class or function to which the snippet belongs. For instance, we might have:
+@@ class BaseClass
+[3 lines of pre-context]
+- [old_code]
++ [new_code]
+[3 lines of post-context]
+
+- If a code block is repeated so many times in a class or function that even a single `@@` statement and 3 lines of context cannot uniquely identify the snippet, use multiple `@@` statements to jump to the right context. For instance:
+
+@@ class BaseClass
+@@     def method():
+[3 lines of pre-context]
+- [old_code]
++ [new_code]
+[3 lines of post-context]
+
+The full grammar definition is below:
+Patch := Begin { FileOp } End
+Begin := "*** Begin Patch" NEWLINE
+End := "*** End Patch" NEWLINE
+FileOp := AddFile | DeleteFile | UpdateFile
+AddFile := "*** Add File: " path NEWLINE { "+" line NEWLINE }
+DeleteFile := "*** Delete File: " path NEWLINE
+UpdateFile := "*** Update File: " path NEWLINE [ MoveTo ] { Hunk }
+MoveTo := "*** Move to: " newPath NEWLINE
+Hunk := "@@" [ header ] NEWLINE { HunkLine } [ "*** End of File" NEWLINE ]
+HunkLine := (" " | "-" | "+") text NEWLINE
+
+A full patch can combine several operations:
+
+*** Begin Patch
+*** Add File: hello.txt
++Hello world
+*** Update File: src/app.py
+*** Move to: src/main.py
+@@ def greet():
+-print("Hi")
++print("Hello, world!")
+*** Delete File: obsolete.txt
+*** End Patch
+
+It is important to remember:
+
+- You must include a header with your intended action (Add/Delete/Update)
+- You must prefix new lines with `+` even when creating a new file
+- File references can be relative or absolute.
+"#
+
+priv const RESEARCH_FORMAT: str = r##"Return exactly one valid JSON object matching this JSON Schema. Do not include markdown fences, prose, comments, or extra keys. Use the exact field names and required fields from the schema.
+
+JSON Schema:
+{
+  "$defs": {
+    "ResearchSource": {
+      "description": "Structured synthesized source returned by web research.",
+      "properties": {
+        "title": {
+          "default": "",
+          "title": "Title",
+          "type": "string"
+        },
+        "url": {
+          "default": "",
+          "title": "Url",
+          "type": "string"
+        },
+        "quote": {
+          "default": "",
+          "title": "Quote",
+          "type": "string"
+        }
+      },
+      "title": "ResearchSource",
+      "type": "object"
+    }
+  },
+  "description": "Structured synthesized research answer.",
+  "properties": {
+    "answer": {
+      "default": "",
+      "title": "Answer",
+      "type": "string"
+    },
+    "sources": {
+      "items": {
+        "$ref": "#/$defs/ResearchSource"
+      },
+      "title": "Sources",
+      "type": "array"
+    },
+    "notes": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Notes",
+      "type": "array"
+    }
+  },
+  "title": "ResearchBrief",
+  "type": "object"
+}"##
+
 pub const TOOL_READ: str = r#"{"type":"function","function":{"name":"read","description":"Read a UTF-8 text file. Relative paths resolve from the configured root. Defaults to the first 150 lines when limit is omitted. Use offset/limit to continue. Output is truncated to 2000 lines or 50KB.","parameters":{"description":"Tool that reads a text file from the workspace.","properties":{"path":{"minLength":1,"title":"Path","type":"string"},"offset":{"anyOf":[{"minimum":1,"type":"integer"},{"type":"null"}],"default":null,"title":"Offset"},"limit":{"anyOf":[{"minimum":1,"type":"integer"},{"type":"null"}],"default":null,"title":"Limit"}},"required":["path"],"title":"ReadTool","type":"object"}}}"#
 
 pub const TOOL_EXTRACT_FILE_CONTEXT: str = r#"{"type":"function","function":{"name":"extract_file_context","description":"Extract readable context from a file under the workspace root. Supports plain text directly and best-effort extraction for docx, xlsx, pdf, pptx, and common image formats.","parameters":{"description":"Extract readable context from a file using the best strategy.","properties":{"path":{"minLength":1,"title":"Path","type":"string"},"max_chars":{"default":20000,"maximum":200000,"minimum":500,"title":"Max Chars","type":"integer"}},"required":["path"],"title":"ExtractFileContextTool","type":"object"}}}"#
@@ -122,6 +247,8 @@ pub const TOOL_EXTRACT_FILE_CONTEXT: str = r#"{"type":"function","function":{"na
 pub const TOOL_EDIT: str = r##"{"type":"function","function":{"name":"edit","description":"Edit a text file. Use oldText/newText for one exact replacement, edits for multiple exact replacements applied in order, or newText without oldText to replace the entire file. Use occurrence to target a specific repeated match or replaceAll for every exact match. Missing files are created only for whole-file replacement.","parameters":{"$defs":{"ReplaceEdit":{"description":"A single old-text to new-text replacement operation.","properties":{"oldText":{"minLength":1,"title":"Oldtext","type":"string"},"newText":{"title":"Newtext","type":"string"},"occurrence":{"anyOf":[{"minimum":1,"type":"integer"},{"type":"null"}],"default":null,"title":"Occurrence"},"replaceAll":{"default":false,"title":"Replaceall","type":"boolean"}},"required":["oldText","newText"],"title":"ReplaceEdit","type":"object"}},"description":"Tool that edits a text file using exact text replacements.","properties":{"path":{"minLength":1,"title":"Path","type":"string"},"oldText":{"anyOf":[{"minLength":1,"type":"string"},{"type":"null"}],"default":null,"title":"Oldtext"},"newText":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Newtext"},"occurrence":{"anyOf":[{"minimum":1,"type":"integer"},{"type":"null"}],"default":null,"title":"Occurrence"},"replaceAll":{"default":false,"title":"Replaceall","type":"boolean"},"edits":{"items":{"$ref":"#/$defs/ReplaceEdit"},"title":"Edits","type":"array"},"deleteFile":{"default":false,"title":"Deletefile","type":"boolean"}},"required":["path"],"title":"EditTool","type":"object"}}}"##
 
 pub const TOOL_WRITE: str = r#"{"type":"function","function":{"name":"write","description":"Write UTF-8 text content to a file under the workspace root. Set overwrite=true to replace an existing file. Set createDirs=true to create missing parent directories.","parameters":{"description":"Write a UTF-8 text file in the workspace.","properties":{"path":{"minLength":1,"title":"Path","type":"string"},"content":{"title":"Content","type":"string"},"overwrite":{"default":false,"title":"Overwrite","type":"boolean"},"createDirs":{"default":false,"title":"Createdirs","type":"boolean"}},"required":["path","content"],"title":"WriteTool","type":"object"}}}"#
+
+pub const TOOL_APPLY_PATCH: str = r#"{"type":"function","function":{"name":"apply_patch","description":"Apply a codex-style patch to files in the workspace. Provide the full patch text in `input` using the `*** Begin Patch` / `*** End Patch` envelope.","parameters":{"description":"Tool that applies codex-style file patches inside the workspace.","properties":{"input":{"minLength":1,"title":"Input","type":"string"}},"required":["input"],"title":"ApplyPatchTool","type":"object"}}}"#
 
 pub const TOOL_COMMAND_EXEC: str = r#"{"type":"function","function":{"name":"command_exec","description":"Run either a shell command or direct argv process, returning output and a retained session ID. Auto uses the host's normal initial completion wait; background returns promptly for concurrent or interactive work. Use process_read with the returned opaque cursor to wait or read remaining output, process_input to send stdin, and process_cancel to stop work. Shell commands default to PowerShell on Windows.","parameters":{"additionalProperties":false,"anyOf":[{"required":["cmd"]},{"required":["argv"]}],"description":"Run exactly one shell command or direct argv process.","properties":{"mode":{"default":"auto","description":"auto uses the host's normal initial completion wait. background returns a process handle immediately for interactive or deliberately concurrent work. Use process_read(wait_ms=...) to choose longer waits after a handle exists.","enum":["auto","background"],"title":"Mode","type":"string"},"max_output_tokens":{"anyOf":[{"maximum":200000,"minimum":1,"type":"integer"},{"type":"null"}],"default":null,"description":"Approximate output budget. Remaining output stays pageable through cursor.","title":"Max Output Tokens"},"cmd":{"anyOf":[{"minLength":1,"type":"string"},{"type":"null"}],"default":null,"description":"Shell command to execute. Mutually exclusive with argv.","title":"Cmd"},"argv":{"anyOf":[{"items":{"type":"string"},"minItems":1,"type":"array"},{"type":"null"}],"default":null,"description":"Direct process arguments. Bypasses shell parsing and is mutually exclusive with cmd.","title":"Argv"},"workdir":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"description":"Working directory. Defaults to the workspace root.","title":"Workdir"},"tty":{"default":false,"description":"Allocate a PTY for interactive terminal input.","title":"Tty","type":"boolean"},"shell":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"description":"Shell executable. Defaults to the user's shell.","title":"Shell"},"login":{"default":true,"description":"Use login shell semantics for cmd where supported.","title":"Login","type":"boolean"}},"title":"ExecCommandTool","type":"object"}}}"#
 

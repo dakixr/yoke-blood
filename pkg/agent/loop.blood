@@ -19,14 +19,23 @@ pub struct Session {
     messages: Vec<Message>
     skills: Vec<Skill> = []
     active_skills: Vec<Skill> = []
+    processes: ProcessTable = ProcessTable {}
+    web: WebCache = WebCache {}
+}
+
+/// The services a turn needs.
+pub bundle TurnNeeds = {
+    ProcessNeeds, WebNeeds, std.tasks.Tasks,
 }
 
 /// Runs a turn to completion and returns the final answer.
 pub fn run_turn(mut s: Session, prompt: str, on_event: |Event| -> ()) -> str
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    needs { TurnNeeds }
     fails { ProviderError } {
     s.messages.push(Message.user(prompt.clone()))
+    let allowed = tool_names(s.tools)
     while true {
+        if completion_notice(mut s.processes) is .Some(notice) { s.messages.push(notice) }
         let request = s.preamble.clone()
         request.append_move(project_interruptions(s.messages))
         let reply = try {
@@ -45,28 +54,76 @@ pub fn run_turn(mut s: Session, prompt: str, on_event: |Event| -> ()) -> str
         let text = reply.message.content.clone()
         s.messages.push(reply.message)
         if calls.len() == 0 { return text }
-        // Skill text follows the whole batch: providers reject anything between its results.
-        let context: Vec<Message> = []
-        for call in calls {
-            on_event(.ToolStart { call: call.clone() })
-            let result = if std.tasks.scope_cancelled() {
-                ToolResult.of(failure("Tool execution cancelled").bool("cancelled", true).done())
-            } else if call.name == "skill" {
-                let args = std.json.Value.parse(call.arguments) ?? std.json.Value.Null
-                let (json, extra) = activate_skills(s.skills, mut s.active_skills, args)
-                context.append_move(extra)
-                ToolResult.of(json)
-            } else {
-                run_tool(s.workspace, call)
-            }
-            s.messages.push(Message { role: .Tool, content: result.json.clone(), projected: result.shown.clone(), call_id: call.id.clone() })
-            on_event(.ToolEnd { call: call.clone(), result })
-        }
-        s.messages.append_move(context)
+        run_calls(mut s, calls, allowed, on_event)
         if std.tasks.scope_cancelled() {
             s.messages.push(Message.system(INTERRUPTED.clone()))
             fail .Cancelled
         }
     }
     ""
+}
+
+/// Runs one batch of calls and adds their results in call order. Neighbouring calls that only
+/// read run together; everything else runs alone.
+priv fn run_calls(mut s: Session, calls: Vec<ToolCall>, allowed: Vec<str>, on_event: |Event| -> ()) needs { TurnNeeds } {
+    // Skill text and images follow the whole batch: providers reject anything between its results.
+    let context: Vec<Message> = []
+    let next: u64 = 0
+    while next < calls.len() {
+        let end = next + 1
+        let together = allowed.contains(calls[next].name) && runs_in_parallel(calls[next].name)
+        while together && end < calls.len() && allowed.contains(calls[end].name) && runs_in_parallel(calls[end].name) { end += 1 }
+        let batch = calls.slice(next, end)
+        next = end
+        for call in batch { on_event(.ToolStart { call: call.clone() }) }
+        let results: Vec<ToolResult> = []
+        if std.tasks.scope_cancelled() {
+            for _call in batch {
+                results.push(ToolResult.of(Obj.new().bool("ok", false).bool("cancelled", true)
+                    .str("error", "Tool call cancelled because the turn was stopped").done()))
+            }
+        } else if batch.len() > 1 {
+            let w = s.workspace.clone()
+            results = std.tasks.par_map(batch, { call => run_tool(w, call) })
+        } else if !allowed.contains(batch[0].name) {
+            results.push(ToolResult.of(failure("'Unknown tool: ${batch[0].name}'").done()))
+        } else {
+            results.push(run_with_state(mut s, batch[0], mut context))
+        }
+        for i in 0..batch.len() {
+            let result = results[i].clone()
+            s.messages.push(Message { role: .Tool, content: result.json.clone(), projected: result.shown.clone(), call_id: batch[i].id.clone() })
+            on_event(.ToolEnd { call: batch[i].clone(), result })
+        }
+    }
+    s.messages.append_move(context)
+}
+
+/// Runs one tool that may change the session. `context` collects messages for after the batch.
+priv fn run_with_state(mut s: Session, call: ToolCall, mut context: Vec<Message>) -> ToolResult needs { TurnNeeds } {
+    let args = match parse_arguments(call) { .Ok(a) => a, .Err(r) => return r }
+    try {
+        match call.name[0..call.name.len()] {
+            "skill" => {
+                let (json, extra) = activate_skills(s.skills, mut s.active_skills, args)
+                context.append_move(extra)
+                ToolResult.of(json)
+            },
+            "attach_image" => {
+                let number = next_image_number(s.messages) + next_image_number(context) - 1
+                let (result, message) = attach_image(s.workspace, number, args)?
+                context.push(message)
+                result
+            },
+            "command_exec" => command_exec(s.workspace, mut s.processes, args)?,
+            "python_exec" => python_exec(s.workspace, mut s.processes, args)?,
+            "process_input" => process_input(mut s.processes, args)?,
+            "process_read" => process_read(mut s.processes, args)?,
+            "process_cancel" => process_cancel(mut s.processes, args)?,
+            "web_fetch" => web_fetch(mut s.web, args)?,
+            "web_search" => web_search(args)?,
+            "web_research" => web_research(s.provider, mut s.web, args)?,
+            _ => run_tool(s.workspace, call),
+        }
+    } catch { BadArgs { message } => ToolResult.of(failure(message).done()) }
 }

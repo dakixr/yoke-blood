@@ -1,0 +1,8 @@
+{"model": "gpt-test", "replies": [
+  {"calls": [["apply_patch", {"input": "*** Begin Patch\n*** Update File: notes.txt\n@@ alpha\n-beta\n+BETA, too\n*** Add File: made/new file.txt\n+one\n+two\n*** End Patch\n"}]]},
+  {"calls": [["apply_patch", {"input": "*** Begin Patch\n*** Update File: notes.txt\n*** Move to: moved.txt\n@@\n gamma\n+delta\n*** End of File\n*** Delete File: made/new file.txt\n*** End Patch"}]]},
+  {"calls": [["read", {"path": "moved.txt"}]]},
+  {"calls": [["apply_patch", {"input": "*** Begin Patch\n*** Update File: moved.txt\n@@ it's\n-x\n+y\n*** End Patch"}], ["apply_patch", {"input": "*** Begin Patch\n*** Update File: moved.txt\n@@\n-nope\n+y\n*** End Patch"}], ["apply_patch", {"input": "nonsense"}], ["apply_patch", {"input": "*** Begin Patch\n*** Add File: moved.txt\n+x\n*** End Patch"}], ["apply_patch", {"input": "*** Begin Patch\n*** Delete File: gone.txt\n*** End Patch"}], ["apply_patch", {"input": "*** Begin Patch\n*** Update File: moved.txt\n@@\n+last\n@@ alpha\n BETA, too\n+after\n*** End Patch"}], ["edit", {"path": "moved.txt", "newText": "x"}]]},
+  {"calls": [["read", {"path": "moved.txt"}]]},
+  {"text": "Done."}
+]}

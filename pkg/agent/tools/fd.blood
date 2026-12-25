@@ -1,0 +1,116 @@
+/// `fd`: finding files, with metadata when asked.
+namespace yoke
+
+pub fn fd(w: Workspace, args: std.json.Value) -> ToolResult needs { std.sys.Fs, std.sys.Process } fails { BadArgs } {
+    let l = limits(args)?
+    let min = opt_u64(args, "min_depth")
+    let max = opt_u64(args, "max_depth")
+    if min is .Some(lo) {
+        if max is .Some(hi) {
+            if lo > hi { fail BadArgs { message: "min_depth cannot exceed max_depth" } }
+        }
+    }
+    let filter: Option<regex.PcreMatcher> = .None
+    if text_arg(args, "filter_pattern")? is .Some(p) {
+        filter = try { .Some(regex.compile_pcre(p)?) } catch {
+            regex.Refused { why, .. } => fail BadArgs { message: "Invalid filter_pattern regex: $why" },
+        }
+    }
+    let dir = search_dir(w, args, "fd")?
+    let a: Vec<str> = []
+    repeat(mut a, "--type", str_list(args, "types"))
+    repeat(mut a, "--extension", str_list(args, "extensions"))
+    repeat(mut a, "--exclude", str_list(args, "excludes"))
+    let mode = opt_str(args, "match_mode") ?? "regex"
+    when(mut a, mode == "glob", "--glob")
+    when(mut a, mode == "fixed", "--fixed-strings")
+    let case = opt_str(args, "case") ?? "auto"
+    when(mut a, case == "sensitive", "--case-sensitive")
+    when(mut a, case == "insensitive", "--ignore-case")
+    when(mut a, flag(args, "full_path"), "--full-path")
+    when(mut a, flag(args, "hidden"), "--hidden")
+    let ignore = opt_str(args, "ignore") ?? "normal"
+    when(mut a, ignore == "none", "--no-ignore")
+    when(mut a, ignore == "no_vcs", "--no-ignore-vcs")
+    repeat(mut a, "--ignore-file", str_list(args, "ignore_files"))
+    when(mut a, flag(args, "follow_symlinks"), "--follow")
+    if min is .Some(n) { repeat(mut a, "--min-depth", ["$n"]) }
+    if max is .Some(n) { repeat(mut a, "--max-depth", ["$n"]) }
+    for (key, option) in [("changed_within", "--changed-within"), ("changed_before", "--changed-before"), ("size", "--size")] {
+        if opt_str(args, key) is .Some(v) { repeat(mut a, option, [v]) }
+    }
+    when(mut a, flag(args, "absolute_paths"), "--absolute-path")
+    a.push("--print0")
+    let sorted = (opt_str(args, "sort") ?? "none") == "path"
+    if l.limit is .Some(n) {
+        if !l.last && !sorted && filter.is_none() { repeat(mut a, "--max-results", ["$n"]) }
+    }
+    repeat(mut a, "--search-path", str_list(args, "paths"))
+    if opt_str(args, "pattern") is .Some(p) { repeat(mut a, "--", [p]) }
+    let ran = match search("fd", move a, dir) {
+        .Ok(r) => r,
+        .Err(e) => return ToolResult.of(failure(e).done()),
+    }
+    if ran.code != 0 && ran.code != 1 { return search_failed("fd", ran, l) }
+    let paths = split_nul(ran.out)
+    if filter is .Some(m) { paths.retain({ p => m.is_match(p) }) }
+    if sorted { paths.sort() }
+    if flag(args, "details") {
+        return finish(ran, detail_items(paths, dir), l, { (i: Items, from: u64, to: u64) -> str => detail_table(i, from, to) }, "results")
+    }
+    finish(ran, path_items(paths), l, { (i: Items, from: u64, to: u64) -> str => toon_array("paths", i.paths.slice(from, to)) }, "results")
+}
+
+priv fn detail_items(paths: Vec<str>, dir: str) -> Items needs { std.sys.Fs } {
+    let items = no_items("paths")
+    for p in paths {
+        // A link describes itself, so this must not follow it.
+        match (try std.sys.Fs.stat(if p.starts_with("/") { p.clone() } else { std.path.join(dir, p) })) {
+            .Ok(s) => {
+                let kind = match s.kind {
+                    .File => "file",
+                    .Dir => "directory",
+                    .Symlink => "symlink",
+                    .Other => if s.mode & 0o170000 == 0o140000 { "socket" } else if s.mode & 0o170000 == 0o010000 { "pipe" } else { "other" },
+                }
+                let modified = iso_time(s.modified)
+                let j = Obj.new().str("path", p).str("type", kind).num("size_bytes", s.len.to_i64()).str("modified_at", modified).done()
+                items.spaced.push(char_count(j) + 7)
+                items.json.push(j)
+                items.rows.push([.Text(p.clone()), .Text(kind), .Int(s.len.to_i64()), .Text(modified)])
+            },
+            .Err(e) => {
+                let j = Obj.new().str("path", p).str("error", "${e.kind}: $p").done()
+                items.spaced.push(char_count(j) + 3)
+                items.json.push(j)
+                items.rows.push([.Text(p.clone()), .Null, .Null, .Null, .Text("${e.kind}: $p")])
+            },
+        }
+    }
+    items
+}
+
+priv fn detail_table(i: Items, from: u64, to: u64) -> str {
+    let failed = false
+    for r in from..to { failed = failed || i.rows[r].len() > 4 }
+    let rows: Vec<Vec<Cell>> = []
+    for r in from..to {
+        let row = i.rows[r].clone()
+        if failed && row.len() == 4 { row.push(.Null) }
+        rows.push(row)
+    }
+    let fields: Vec<str> = ["path", "type", "size_bytes", "modified_at"]
+    if failed { fields.push("error") }
+    toon_table("paths", fields, rows)
+}
+
+/// A UTC time as Python's `datetime.isoformat` writes it.
+priv fn iso_time(t: std.time.Timestamp) -> str {
+    let micros = t.ns / 1000
+    let part = micros % 1_000_000
+    if part < 0 { part += 1_000_000 }
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: (micros - part) * 1000 })
+    let digits = "${1_000_000 + part}"
+    let fraction = if part == 0 { "" } else { ".${digits[1..7]}" }
+    "${whole[0..whole.len() - 1]}$fraction+00:00"
+}

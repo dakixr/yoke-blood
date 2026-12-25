@@ -1,0 +1,6 @@
+[
+  {"calls": [["web_fetch", {"url": "$web/article"}], ["web_fetch", {"url": "$web/article", "mode": "raw", "limit": 40}], ["web_fetch", {"url": "$web/moved", "limit": 100}]]},
+  {"calls": [["web_fetch", {"url": "$web/long"}], ["web_fetch", {"url": "$web/long", "offset": 20001, "limit": 50}], ["web_fetch", {"url": "$web/long", "offset": 9999999}], ["web_fetch", {"url": "$web/zipped"}], ["web_fetch", {"url": "$web/data.json"}], ["web_fetch", {"url": "$web/plain"}], ["web_fetch", {"url": "$web/feed"}]]},
+  {"calls": [["web_fetch", {"url": "$web/missing"}], ["web_fetch", {"url": "$web/broken"}], ["web_fetch", {"url": "$web/loop"}], ["web_fetch", {"url": "ftp://x/y"}], ["web_fetch", {"url": "file:///etc/passwd"}], ["web_fetch", {"url": "$web/elsewhere"}], ["web_fetch", {"url": "$web/empty"}], ["web_fetch", {"url": "$web/article", "limit": 0}], ["web_fetch", {"url": "$web/article", "limit": 60000}]]},
+  {"text": "Done."}
+]

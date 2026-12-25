@@ -1,25 +1,55 @@
 """A scripted Chat Completions server that records every request.
 
-    python3 fake_model.py SCENARIO.json LOG.jsonl [PORT]
+    python3 fake_model.py SCENARIO.json LOG.jsonl [PORT [CERTIFICATE]]
 
-A scenario is a list of replies, served in order; the last one repeats.
+A scenario is a list of replies, served in order; the last one repeats. It may
+also be {"model": ID, "replies": [...]} to run another model than the default.
 Each reply is {"text": str} or {"calls": [[name, arguments], ...]}, with
 optional "chunks" (pieces the text is streamed in) and "delay" (seconds
 between pieces). Prints the port once it is listening.
+
+In call arguments, "$session0" stands for the first process session ID seen in
+earlier tool results and "$cursor0" for that session's latest cursor. "$web"
+at the start of a string stands for this server, which also offers pages.py.
+With a certificate it offers the same pages over TLS and prints that port too.
 
 Yoke asks for a session title in parallel with the first turn. Those requests
 get a fixed title, are logged with "title": true and never use up a reply.
 """
 
 import json
+import re
+import ssl
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from pages import page
+
+
+def fill(value: object, messages: list[dict], web: str) -> object:
+    """Replaces $sessionN and $cursorN with what earlier tool results returned."""
+    if isinstance(value, list):
+        return [fill(item, messages, web) for item in value]
+    if isinstance(value, dict):
+        return {key: fill(item, messages, web) for key, item in value.items()}
+    if str(value).startswith("$web"):
+        return web + str(value)[4:]
+    match = re.fullmatch(r"\$(session|cursor)(\d+)", str(value))
+    if match is None:
+        return value
+    text = "\n".join(str(m["content"]) for m in messages if m["role"] == "tool")
+    pairs = re.findall(r'"session_id":(\d+)(?:(?!"session_id").)*?"cursor":"(\w+[\w-]*)"', text)
+    sessions = dict(pairs)
+    session = list(sessions)[int(match[2])]
+    return int(session) if match[1] == "session" else sessions[session]
+
 
 def main() -> None:
     replies = json.load(open(sys.argv[1]))
+    if isinstance(replies, dict):
+        replies = replies["replies"]
     log = open(sys.argv[2], "a", buffering=1)
     lock = threading.Lock()
     served = 0
@@ -30,7 +60,16 @@ def main() -> None:
         def log_message(self, *_: object) -> None:
             pass
 
+        def do_GET(self) -> None:
+            status, headers, body = page(self.headers["Host"], self.path)
+            self.send_response(status)
+            for name, value in {**headers, "Content-Length": len(body)}.items():
+                self.send_header(name, str(value))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_POST(self) -> None:
+            web = f"http://127.0.0.1:{server.server_address[1]}"
             nonlocal served
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             last = str(body["messages"][-1].get("content"))
@@ -55,7 +94,7 @@ def main() -> None:
                         "index": i,
                         "id": f"call_{index}_{i}",
                         "type": "function",
-                        "function": {"name": name, "arguments": json.dumps(args)},
+                        "function": {"name": name, "arguments": json.dumps(fill(args, body["messages"], web))},
                     }
                     for i, (name, args) in enumerate(reply["calls"])
                 ]
@@ -82,7 +121,15 @@ def main() -> None:
 
     port = int(sys.argv[3]) if len(sys.argv) > 3 else 0
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(server.server_address[1], flush=True)
+    ports = [server.server_address[1]]
+    if len(sys.argv) > 4:
+        secure = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(sys.argv[4])
+        secure.socket = context.wrap_socket(secure.socket, server_side=True)
+        threading.Thread(target=secure.serve_forever, daemon=True).start()
+        ports.append(secure.server_address[1])
+    print(*ports, flush=True)
     server.serve_forever()
 
 

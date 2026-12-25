@@ -1,0 +1,286 @@
+/// `extract_file_context`: readable text from documents.
+namespace yoke
+
+priv const TEXT_SUFFIXES: [str; 18] = [
+    ".csv", ".css", ".html", ".ini", ".js", ".json", ".log", ".md", ".py", ".rst", ".scss", ".toml", ".ts", ".tsx",
+    ".txt", ".xml", ".yaml", ".yml",
+]
+priv const IMAGE_SUFFIXES: [str; 7] = [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tiff"]
+priv const MAX_DOCUMENT_BYTES: u64 = 268_435_456
+
+pub fn extract_file_context(w: Workspace, args: std.json.Value) -> ToolResult needs { std.sys.Fs, std.sys.Process } fails { BadArgs } {
+    let shown = filled_arg(args, "path")?
+    let max = int_arg(args, "max_chars", 500, 200_000)? ?? 20_000
+    let path = w.resolve(shown)?
+    let .Some(stat) = stat_target(path) else { return ToolResult.of(path_error(shown, shown)) }
+    if stat.kind != .File { return ToolResult.of(path_error(shown, "Path is not a regular file: $shown")) }
+    if stat.len > MAX_DOCUMENT_BYTES { return ToolResult.of(path_error(shown, "File is too large to extract: ${format_size(stat.len)}")) }
+    let bytes = std.sys.Fs.read(path) ?? return ToolResult.of(path_error(shown, "File could not be read: $shown"))
+    let name = base_name(path)
+    let suffix = suffix_of(name)
+    let extractor: str = ""
+    let text: str = ""
+    if one_of(TEXT_SUFFIXES, suffix) {
+        extractor = "text"
+        text = decode_text(bytes)
+    } else if one_of(IMAGE_SUFFIXES, suffix) || suffix == ".tif" {
+        extractor = suffix[1..suffix.len()].clone()
+        text = "[No text is read from images. Use attach_image to look at $name.]"
+    } else if one_of([".docx", ".docm", ".dotx", ".dotm", ".pptx", ".xlsx", ".pdf"], suffix) {
+        extractor = if one_of([".docm", ".dotx", ".dotm"], suffix) { "office_xml" } else { suffix[1..suffix.len()].clone() }
+        let found = match suffix[0..suffix.len()] {
+            ".pdf" => pdf_text(path, bytes),
+            ".xlsx" => sheet_text(bytes),
+            ".pptx" => office_text(bytes, ["slide"], "a:p"),
+            _ => office_text(bytes, ["document.xml", "header", "footer"], "w:p"),
+        }
+        text = match found {
+            .Ok(t) => if t.len() > 0 { t } else { "[No text detected in $name]" },
+            .Err(e) => "[Error extracting $name: ${first_chars(e, 160)}]",
+        }
+    } else if looks_binary(bytes) {
+        return ToolResult.of(ok().str("extractor", "binary").str("content", "[Unsupported binary file: $name]")
+            .raw("details", Obj.new().num("sizeBytes", stat.len.to_i64()).done()).done())
+    } else {
+        extractor = "best_effort_text"
+        text = decode_text(bytes)
+    }
+    let limited = first_chars(text, max)
+    let clipped = limited.len() < text.len()
+    let (kept, _, _) = head(limited)
+    let content = limited[0..kept].clone()
+    if clipped && kept == limited.len() { content = "${limited.trim_end()}\n\n[Output truncated by max_chars.]" }
+    let o = ok().str("extractor", extractor).str("content", content)
+        .raw("details", Obj.new().num("sizeBytes", stat.len.to_i64()).str("suffix", suffix).done())
+    if clipped || kept < limited.len() { o = o.bool("truncated", true) }
+    ToolResult.of(o.done())
+}
+
+priv fn base_name(path: str) -> str {
+    let slash = path.rfind("/") ?? return path.clone()
+    path[slash + 1..path.len()].clone()
+}
+
+/// The last suffix in lower case, dot included, or nothing.
+priv fn suffix_of(name: str) -> str {
+    let dot = name.rfind(".") ?? return ""
+    if dot == 0 || dot + 1 == name.len() { "" } else { std.text.ascii_lower_str(name[dot..name.len()].clone()) }
+}
+
+/// Decodes UTF-8, or UTF-16 with a byte order mark, or else Windows-1252.
+priv fn decode_text(bytes: Vec<u8>) -> str {
+    let n = bytes.len()
+    let text: str = ""
+    if n >= 2 && ((bytes[0] == 0xff && bytes[1] == 0xfe) || (bytes[0] == 0xfe && bytes[1] == 0xff)) {
+        let big = bytes[0] == 0xfe
+        let i: u64 = 2
+        while i + 1 < n {
+            let unit = utf16_unit(bytes, i, big)
+            i += 2
+            if unit >= 0xd800 && unit < 0xdc00 && i + 1 < n {
+                let low = utf16_unit(bytes, i, big)
+                if low >= 0xdc00 && low < 0xe000 {
+                    unit = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00)
+                    i += 2
+                }
+            }
+            text.push_scalar(if unit >= 0xd800 && unit < 0xe000 { 0xfffd } else { unit })
+        }
+    } else {
+        let from: u64 = if n >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { 3 } else { 0 }
+        text = std.text.from_utf8_slice(bytes.view_of()[from..n]) ?? std.text.from_windows_1252(bytes.view_of())
+    }
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+priv fn utf16_unit(bytes: Vec<u8>, i: u64, big: bool) -> u32 {
+    let a = bytes[i].to_u32()
+    let b = bytes[i + 1].to_u32()
+    if big { (a << 8) | b } else { (b << 8) | a }
+}
+
+priv fn looks_binary(bytes: Vec<u8>) -> bool {
+    let n = std.num.min(bytes.len(), 4096)
+    if n == 0 { return false }
+    let plain: u64 = 0
+    for i in 0..n {
+        let c = bytes[i]
+        if c == 0 { return true }
+        if (c >= 8 && c <= 10) || c == 12 || c == 13 || (c >= 32 && c <= 126) { plain += 1 }
+    }
+    plain * 4 < n * 3
+}
+
+// Office files -----------------------------------------------------------------------------------
+
+priv fn is_zip(bytes: Vec<u8>) -> bool { bytes.len() > 3 && bytes[0] == 'P' && bytes[1] == 'K' }
+
+priv fn office_text(bytes: Vec<u8>, members: Vec<str>, paragraph: str) -> Result<str, str> {
+    if !is_zip(bytes) { return .Err("File is not a zip file") }
+    try {
+        let options = zip.Options.default()
+        let archive = zip.Archive.from_bytes_with(bytes.view_of(), options)?
+        let parts: Vec<str> = []
+        let entries = archive.entries()
+        for i in 0..entries.len() {
+            let name = std.text.ascii_lower_str(entries[i].path)
+            if !members.any({ m => name.contains(m) }) { continue }
+            let xml = std.text.from_utf8_lossy(archive.bytes_at(i, options)?.view_of())
+            let text = tidy_xml(xml.replace("</$paragraph>", "\n"))
+            if text.len() > 0 { parts.push(text) }
+        }
+        .Ok(std.text.join(parts, "\n"))
+    } catch { e => .Err("$e") }
+}
+
+/// Drops tags and squeezes blanks, keeping line breaks.
+priv fn tidy_xml(xml: str) -> str {
+    let printable: str = ""
+    for c in xml.chars() { printable.push_scalar(if c == 10 || is_printable(c) { c } else { 32 }) }
+    let bare = strip_tags(html.decode_entities(printable))
+    let out: str = ""
+    let blank = false
+    let line = false
+    for c in bare.chars() {
+        if c == 32 || c == 9 {
+            blank = true
+            continue
+        }
+        if c == 10 {
+            // Runs of line breaks become one, but a break between blanks stays.
+            if blank { out.push(" ") }
+            if !line || blank { out.push("\n") }
+            line = true
+            blank = false
+            continue
+        }
+        if blank { out.push(" ") }
+        out.push_scalar(c)
+        blank = false
+        line = false
+    }
+    out.trim().clone()
+}
+
+/// Whether Python's `str.isprintable` accepts the character, for the ranges documents use.
+priv fn is_printable(c: u32) -> bool {
+    if c < 32 || (c >= 127 && c <= 160) || c == 0xad || c == 0x1680 || c == 0x3000 || c == 0xfeff { return false }
+    if (c >= 0x2000 && c <= 0x200f) || (c >= 0x2028 && c <= 0x202f) || (c >= 0x205f && c <= 0x206f) { return false }
+    c < 0xe000 || c > 0xf8ff
+}
+
+/// Replaces every `<...>` with a space.
+priv fn strip_tags(s: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while (try s.find_from("<", at)) is .Ok(open) {
+        let close = s.find_from(">", open + 1) ?? break
+        if close == open + 1 {
+            out.push(s[at..close])
+            at = close
+            continue
+        }
+        out.push(s[at..open])
+        out.push(" ")
+        at = close + 1
+    }
+    out.push(s[at..s.len()])
+    out
+}
+
+/// The next `<open...>body</close>` from `at`: its attributes, its body and where it ends.
+priv fn next_element(s: str, open: str, close: str, at: u64) -> Option<(str, str, u64)> {
+    let start = s.find_from(open, at) ?? return .None
+    let tag_end = s.find_from(">", start + open.len()) ?? return .None
+    let body_end = s.find_from(close, tag_end + 1) ?? return .None
+    .Some((s[start + open.len()..tag_end].clone(), s[tag_end + 1..body_end].clone(), body_end + close.len()))
+}
+
+priv fn sheet_text(bytes: Vec<u8>) -> Result<str, str> {
+    if !is_zip(bytes) { return .Err("File is not a zip file") }
+    try {
+        let options = zip.Options.default()
+        let archive = zip.Archive.from_bytes_with(bytes.view_of(), options)?
+        let shared: Vec<str> = []
+        if archive.find("xl/sharedStrings.xml") is .Some(i) {
+            let xml = std.text.from_utf8_lossy(archive.bytes_at(i, options)?.view_of())
+            let at: u64 = 0
+            while next_element(xml, "<t", "</t>", at) is .Some((_, body, end)) {
+                shared.push(html.decode_entities(strip_tags(body)).trim().clone())
+                at = end
+            }
+        }
+        let names: Vec<str> = []
+        for e in archive.entries() {
+            if e.path.starts_with("xl/worksheets/") && e.path.ends_with(".xml") { names.push(e.path.clone()) }
+        }
+        names.sort()
+        let lines: Vec<str> = []
+        for name in names {
+            let base = base_name(name)
+            lines.push("Sheet: ${base[0..base.len() - 4]}")
+            let xml = std.text.from_utf8_lossy(archive.bytes(name, options)?.view_of())
+            let at: u64 = 0
+            while next_element(xml, "<row", "</row>", at) is .Some((_, row, end)) {
+                let cells = row_cells(row, shared)
+                if cells.len() > 0 { lines.push(std.text.join(cells, " | ")) }
+                at = end
+            }
+        }
+        .Ok(std.text.join(lines, "\n"))
+    } catch { e => .Err("$e") }
+}
+
+priv fn row_cells(row: str, shared: Vec<str>) -> Vec<str> {
+    let cells: Vec<str> = []
+    let at: u64 = 0
+    while next_element(row, "<c", "</c>", at) is .Some((attributes, body, end)) {
+        at = end
+        let .Some((_, raw, _)) = next_element(body, "<v", "</v>", 0) else { continue }
+        let value = html.decode_entities(raw).trim().clone()
+        if attributes.contains(" t=\"s\"") {
+            let i = std.num.parse_u64(value) ?? shared.len()
+            if i < shared.len() { value = shared[i].clone() }
+        }
+        if value.len() > 0 { cells.push(value) }
+    }
+    cells
+}
+
+// PDF --------------------------------------------------------------------------------------------
+
+priv fn pdf_text(path: str, bytes: Vec<u8>) -> Result<str, str> needs { std.sys.Process } {
+    let pages = try {
+        let data = bytes.view_of()
+        let doc = pdf.parse_doc(data)?
+        let list = pdf.collect_pages(data, mut doc)?
+        let texts: Vec<str> = []
+        for i in 0..list.len() {
+            let out = std.bytes.Bytes.new()
+            pdf.extract_all_text(data, mut doc, list.view_of()[i..i + 1], mut out)?
+            texts.push(std.text.from_utf8_slice(out.view_of()) ?? std.text.from_windows_1252(out.view_of()))
+        }
+        texts
+    } catch {
+        // Blood's reader refuses embedded fonts, which most PDFs have. Poppler reads them.
+        e => poppler_pages(path) ?? return .Err(pdf.format_pdf_error(e)),
+    }
+    let shown: Vec<str> = []
+    for i in 0..pages.len() {
+        let text = pages[i].trim()
+        if text.len() > 0 { shown.push("Page ${i + 1}:\n$text") }
+    }
+    .Ok(std.text.join(shown, "\n\n"))
+}
+
+/// The text of each page from `pdftotext`, when it is installed.
+priv fn poppler_pages(path: str) -> Option<Vec<str>> needs { std.sys.Process } {
+    let cmd = std.sys.command("pdftotext")
+    cmd.args = ["-layout", "-enc", "UTF-8", path.clone(), "-"]
+    cmd.timeout_ns = TIMEOUT_NS
+    let runs = std.sys.run_capture_batch([cmd], 1) ?? return .None
+    if runs[0].timed_out || runs[0].spawn.is_some() || !(runs[0].status is .Code { code: 0 }) { return .None }
+    let pages = std.text.from_utf8_lossy(runs[0].stdout.view_of()).split("\x0c")
+    if pages.len() > 1 { pages.truncate(pages.len() - 1) }
+    .Some(pages)
+}

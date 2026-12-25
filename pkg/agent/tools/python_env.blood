@@ -1,0 +1,97 @@
+/// The environment of the processes tools start, with a stable `python` and `python3`.
+namespace yoke
+
+struct EnvList { items: Vec<str> }
+
+priv fn env_get(e: EnvList, key: str) -> Option<str> {
+    let prefix = "$key="
+    for item in e.items { if item.starts_with(prefix) { return .Some(item[prefix.len()..item.len()].clone()) } }
+    .None
+}
+
+priv fn env_set(mut e: EnvList, key: str, value: str) {
+    let prefix = "$key="
+    e.items.retain({ item => !item.starts_with(prefix) })
+    e.items.push("$prefix$value")
+}
+
+priv fn base_env(w: Workspace) -> EnvList needs { Processes } {
+    let e = EnvList { items: match w.env { .Some(items) => items.clone(), .None => Processes.environment() } }
+    if w.session_id.len() > 0 { env_set(mut e, "YOKE_ROOT_SESSION_ID", w.session_id) }
+    e
+}
+
+/// The interpreter of the active virtual environment, or the first `python3` on `PATH`.
+/// The flag tells the two apart.
+priv fn find_python(e: EnvList) -> Option<(str, bool)> needs { std.sys.Fs } {
+    for key in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        let dir = env_get(e, key) ?? ""
+        if dir.len() > 0 && is_file("$dir/bin/python") { return .Some(("$dir/bin/python", true)) }
+    }
+    for dir in (env_get(e, "PATH") ?? "/usr/bin:/bin").split(":") {
+        if dir.starts_with("/") && is_file("$dir/python3") { return .Some(("$dir/python3", false)) }
+    }
+    .None
+}
+
+/// Points `python` and `python3` at one interpreter for the child and everything it starts.
+///
+/// Python Yoke also puts the interpreter's own directory first on `PATH`. That is right for a
+/// virtual environment, but the host's `python3` lives in directories such as `/usr/bin`,
+/// which must not move ahead of the user's own.
+priv fn use_python(w: Workspace, mut e: EnvList, python: str, own_dir: bool) needs { std.sys.Fs, std.sys.Process } {
+    let bin = python_shims(w, python)
+    let path: Vec<str> = []
+    if own_dir { path.push(std.path.parent(python) ?? "/") }
+    if bin is .Some(dir) {
+        env_set(mut e, "YOKE_PYTHON_BIN_DIR", dir)
+        path.push(dir)
+    }
+    if env_get(e, "PATH") is .Some(p) { path.push(p) }
+    env_set(mut e, "PATH", std.text.join(path, ":"))
+    env_set(mut e, "YOKE_PYTHON_EXECUTABLE", python)
+    if env_get(e, "PYTHONIOENCODING").is_none() { env_set(mut e, "PYTHONIOENCODING", "utf-8:replace") }
+    if env_get(e, "PYTHONUTF8").is_none() { env_set(mut e, "PYTHONUTF8", "1") }
+}
+
+/// A directory holding `python` and `python3` scripts that run `python`.
+priv fn python_shims(w: Workspace, python: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let digest = std.crypto.sha256(std.bytes.of_str(python).view_of())
+    let name: str = ""
+    std.enc.push_hex(mut name, digest, 8)
+    let dir = "${w.home}/.yoke-blood/python/$name"
+    let text = "#!/bin/sh\nexec ${shell_quote(python)} \"$$@\"\n"
+    try {
+        for file in ["$dir/python", "$dir/python3"] {
+            if (std.sys.Fs.read_text(file) ?? "") != text {
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.Fs.write_atomic(file, std.bytes.of_str(text).view_of())?
+            }
+            if std.sys.Fs.stat(file)?.mode & 0o100 == 0 {
+                let chmod = std.sys.command("chmod")
+                chmod.args = ["755", file.clone()]
+                let _ = std.sys.Process.run(chmod)?
+            }
+        }
+        .Some(dir)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.sys.Nonzero { .. } => .None,
+    }
+}
+
+priv const SHELL_SAFE: str = "_@%+=:,./-"
+
+/// Quotes an argument for a POSIX shell the way Python's `shlex.quote` does.
+pub fn shell_quote(s: str) -> str {
+    let safe = s.len() > 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 128 { return shell_wrap(s) }
+        let word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        safe = safe && (word || SHELL_SAFE.contains(s[i..i + 1]))
+    }
+    if safe { s.clone() } else { shell_wrap(s) }
+}
+
+priv fn shell_wrap(s: str) -> str { "'${s.replace("'", "'\"'\"'")}'" }

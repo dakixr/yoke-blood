@@ -1,0 +1,284 @@
+/// `apply_patch`: Codex-style patches, checked against the files in full before any is written.
+namespace yoke
+
+struct Hunk { context: Option<str>, old: Vec<str>, new: Vec<str>, at_end: bool }
+
+enum PatchOp {
+    Add { path: str, lines: Vec<str> },
+    Delete { path: str },
+    Update { path: str, move_to: Option<str>, hunks: Vec<Hunk> },
+}
+
+priv const BEGIN: str = "*** Begin Patch"
+priv const END: str = "*** End Patch"
+priv const ADD: str = "*** Add File: "
+priv const DELETE: str = "*** Delete File: "
+priv const UPDATE: str = "*** Update File: "
+priv const MOVE: str = "*** Move to: "
+
+priv fn bad(message: str) -> BadArgs { BadArgs { message: message.clone() } }
+
+priv fn after(line: str, prefix: str) -> str fails { BadArgs } {
+    let path = line[prefix.len()..line.len()].trim().clone()
+    if path.len() == 0 { fail bad("Patch headers require a non-empty path") }
+    path
+}
+
+priv fn opens_file(line: str) -> bool { line.starts_with(ADD) || line.starts_with(DELETE) || line.starts_with(UPDATE) }
+
+priv fn parse_patch(text: str) -> Vec<PatchOp> fails { BadArgs } {
+    let lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if lines[0] != BEGIN { fail bad("Patch must start with '$BEGIN'") }
+    let ops: Vec<PatchOp> = []
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line.len() == 0 {
+            i += 1
+        } else if line == END {
+            for rest in lines.slice(i + 1, lines.len()) {
+                if rest.len() > 0 { fail bad("Patch contains content after '$END'") }
+            }
+            if ops.len() == 0 { fail bad("Patch must contain at least one file operation") }
+            return ops
+        } else if line.starts_with(ADD) {
+            let path = after(line, ADD)?
+            i += 1
+            let added: Vec<str> = []
+            while i < lines.len() && lines[i] != END && !opens_file(lines[i]) {
+                if !lines[i].starts_with("+") { fail bad("Add file content lines must start with '+': ${lines[i]}") }
+                added.push(lines[i][1..lines[i].len()].clone())
+                i += 1
+            }
+            if added.len() == 0 { fail bad("Add file operation requires content: $path") }
+            ops.push(.Add { path, lines: added })
+        } else if line.starts_with(DELETE) {
+            ops.push(.Delete { path: after(line, DELETE)? })
+            i += 1
+        } else if line.starts_with(UPDATE) {
+            let path = after(line, UPDATE)?
+            i += 1
+            let move_to: Option<str> = .None
+            if i < lines.len() && lines[i].starts_with(MOVE) {
+                let to = lines[i][MOVE.len()..lines[i].len()].trim().clone()
+                if to.len() == 0 { fail bad("Move target must be a non-empty path") }
+                move_to = .Some(to)
+                i += 1
+            }
+            let hunks: Vec<Hunk> = []
+            while i < lines.len() && lines[i] != END && !opens_file(lines[i]) {
+                if !lines[i].starts_with("@@") { fail bad("Expected hunk header for update file $path: ${lines[i]}") }
+                hunks.push(parse_hunk(lines, mut i)?)
+            }
+            if hunks.len() == 0 { fail bad("Update file operation requires at least one hunk: $path") }
+            ops.push(.Update { path, move_to, hunks })
+        } else {
+            fail bad("Unexpected patch header: $line")
+        }
+    }
+    fail bad("Patch is missing '$END'")
+}
+
+priv fn parse_hunk(lines: Vec<str>, mut i: u64) -> Hunk fails { BadArgs } {
+    let header = lines[i][2..lines[i].len()].trim().clone()
+    let hunk = Hunk { context: if header.len() > 0 { .Some(header) } else { .None }, old: [], new: [], at_end: false }
+    i += 1
+    let body = false
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line == "*** End of File" {
+            hunk.at_end = true
+            i += 1
+            break
+        }
+        if line.starts_with("@@") || line == END || opens_file(line) { break }
+        let kept = line.starts_with(" ")
+        if !kept && !line.starts_with("+") && !line.starts_with("-") { fail bad("Invalid hunk line: $line") }
+        let text = line[1..line.len()].clone()
+        if kept || line.starts_with("-") { hunk.old.push(text.clone()) }
+        if kept || line.starts_with("+") { hunk.new.push(text) }
+        body = true
+        i += 1
+    }
+    if !body { fail bad("Update hunks must contain at least one body line") }
+    hunk
+}
+
+/// What a file will hold once the patch is applied: `.None` when it will not exist.
+struct Pending { path: str, text: Option<str> }
+
+priv fn pending_text(mut state: Vec<Pending>, w: Workspace, path: str) -> Option<str> needs { std.sys.Fs } fails { BadArgs } {
+    for p in state { if p.path == path { return p.text.clone() } }
+    let text: Option<str> = .None
+    if exists(path) {
+        text = match read_text(w.display(path), path) { .Ok(t) => .Some(t), .Err(e) => fail bad(e) }
+    }
+    state.push(Pending { path: path.clone(), text: text.clone() })
+    text
+}
+
+priv fn set_pending(mut state: Vec<Pending>, path: str, text: Option<str>) {
+    for i in 0..state.len() {
+        if state[i].path == path {
+            state[i].text = text.clone()
+            return
+        }
+    }
+    state.push(Pending { path: path.clone(), text: text.clone() })
+}
+
+struct Change { action: str, path: str, from: Option<str>, text: Option<str> }
+
+priv fn check_op(mut state: Vec<Pending>, w: Workspace, op: PatchOp) -> Change needs { std.sys.Fs } fails { BadArgs } {
+    match op {
+        .Add { path, lines } => {
+            let to = w.resolve(path)?
+            if pending_text(mut state, w, to)?.is_some() { fail bad("File already exists: ${w.display(to)}") }
+            let text = "${std.text.join(lines, "\n")}\n"
+            set_pending(mut state, to, .Some(text.clone()))
+            Change { action: "A", path: to, from: .None, text: .Some(text) }
+        },
+        .Delete { path } => {
+            let at = w.resolve(path)?
+            if !exists(at) { fail bad("File not found: $path") }
+            if pending_text(mut state, w, at)?.is_none() { fail bad("File not found: ${w.display(at)}") }
+            set_pending(mut state, at, .None)
+            Change { action: "D", path: at, from: .None, text: .None }
+        },
+        .Update { path, move_to, hunks } => {
+            let at = w.resolve(path)?
+            if !exists(at) { fail bad("File not found: $path") }
+            let .Some(current) = pending_text(mut state, w, at)? else { fail bad("File not found: ${w.display(at)}") }
+            let text = apply_hunks(w.display(at), current, hunks)?
+            if move_to is .Some(target) {
+                let to = w.resolve(target)?
+                if to != at {
+                    if pending_text(mut state, w, to)?.is_some() { fail bad("Move target already exists: ${w.display(to)}") }
+                    set_pending(mut state, at, .None)
+                    set_pending(mut state, to, .Some(text.clone()))
+                    return Change { action: "M", path: to, from: .Some(at), text: .Some(text) }
+                }
+            }
+            set_pending(mut state, at, .Some(text.clone()))
+            Change { action: "M", path: at, from: .None, text: .Some(text) }
+        },
+    }
+}
+
+struct Replacement { at: u64, old: u64, new: Vec<str> }
+
+priv fn apply_hunks(shown: str, text: str, hunks: Vec<Hunk>) -> str fails { BadArgs } {
+    let lines = text.split("\n")
+    if lines.len() > 0 && lines[lines.len() - 1].len() == 0 { lines.truncate(lines.len() - 1) }
+    let plan: Vec<Replacement> = []
+    let from: u64 = 0
+    for h in hunks {
+        if h.context is .Some(c) {
+            let .Some(at) = seek(lines, [c.clone()], from, false) else {
+                fail bad("Failed to find context ${py_repr(c)} in $shown")
+            }
+            from = at + 1
+        }
+        if h.old.len() == 0 {
+            plan.push(Replacement { at: lines.len(), old: 0, new: h.new.clone() })
+            continue
+        }
+        let old = h.old.clone()
+        let new = h.new.clone()
+        let found = seek(lines, old, from, h.at_end)
+        if found.is_none() && old[old.len() - 1].len() == 0 {
+            // Models often add an empty line the file does not have.
+            old.truncate(old.len() - 1)
+            if new.len() > 0 && new[new.len() - 1].len() == 0 { new.truncate(new.len() - 1) }
+            found = seek(lines, old, from, h.at_end)
+        }
+        let .Some(at) = found else { fail bad("Failed to find expected lines in $shown") }
+        from = at + old.len()
+        plan.push(Replacement { at, old: old.len(), new })
+    }
+    // Hunks that only add go to the end of the file, whatever their place in the patch.
+    plan.reverse()
+    for r in plan {
+        let next = lines.slice(0, r.at)
+        for l in r.new { next.push(l.clone()) }
+        next.append_move(lines.slice(r.at + r.old, lines.len()))
+        lines = next
+    }
+    if lines.len() == 0 || lines[lines.len() - 1].len() > 0 { lines.push("") }
+    std.text.join(lines, "\n")
+}
+
+priv fn seek(lines: Vec<str>, needle: Vec<str>, from: u64, at_end: bool) -> Option<u64> {
+    if needle.len() == 0 { return .Some(if at_end { lines.len() } else { from }) }
+    let i = from
+    while i + needle.len() <= lines.len() {
+        let same = !at_end || i + needle.len() == lines.len()
+        let k: u64 = 0
+        while same && k < needle.len() {
+            same = lines[i + k] == needle[k]
+            k += 1
+        }
+        if same { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Text as Python's `repr` shows it.
+priv fn py_repr(s: str) -> str {
+    let quote = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let body = s.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    if quote == "'" { body = body.replace("'", "\\'") }
+    "$quote$body$quote"
+}
+
+priv fn perform(w: Workspace, c: Change) needs { std.sys.Fs } fails { BadArgs, std.sys.IoError } {
+    if c.text is .Some(text) {
+        if make_parent(w, c.path) is .Some(e) { fail bad(e) }
+        std.sys.Fs.write_atomic(c.path, std.bytes.of_str(text).view_of())?
+        if c.from is .Some(old) { std.sys.Fs.remove(old)? }
+    } else {
+        std.sys.Fs.remove(c.path)?
+    }
+}
+
+pub fn apply_patch(w: Workspace, args: std.json.Value) -> ToolResult needs { std.sys.Fs } fails { BadArgs } {
+    let input = filled_arg(args, "input")?
+    try {
+        let changes: Vec<Change> = []
+        let state: Vec<Pending> = []
+        for op in parse_patch(input)? { changes.push(check_op(mut state, w, op)?) }
+        let json: Vec<str> = []
+        let rows: Vec<Vec<Cell>> = []
+        let moved = changes.any({ c => c.from.is_some() })
+        let stdout: str = "Success. Updated the following files:\n"
+        for c in changes {
+            perform(w, c)?
+            let path = w.display(c.path)
+            let o = Obj.new().str("action", c.action).str("path", path)
+            let row: Vec<Cell> = [.Text(c.action.clone()), .Text(path.clone())]
+            if c.from is .Some(old) {
+                o = o.str("move_from", w.display(old))
+                row.push(.Text(w.display(old)))
+            } else if moved {
+                row.push(.Null)
+            }
+            stdout.push("${c.action} $path\n")
+            json.push(o.done())
+            rows.push(row)
+        }
+        let fields: Vec<str> = if moved { ["action", "path", "move_from"] } else { ["action", "path"] }
+        ToolResult {
+            json: ok().raw("changes", json_list(json)).num("changes_applied", changes.len().to_i64())
+                .str("stdout", stdout).str("stderr", "").done(),
+            shown: "ok: true\n${toon_table("changes", fields, rows, "\t")}",
+        }
+    } catch {
+        BadArgs { message } => patch_failure(message),
+        std.sys.IoError { path, kind } => patch_failure("$kind: ${w.display(path)}"),
+    }
+}
+
+priv fn patch_failure(error: str) -> ToolResult {
+    ToolResult { json: failure(error).str("stderr", error).done(), shown: failure(error).done(), ok: false }
+}

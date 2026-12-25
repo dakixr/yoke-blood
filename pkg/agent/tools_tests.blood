@@ -1,0 +1,124 @@
+namespace yoke
+
+priv fn names(s: ToolSet) -> Vec<str> { tool_names(json_list(s.definitions)) }
+
+priv fn context(model: str) -> ToolContext { ToolContext { model: model.clone() } }
+
+test "shell is denied until a file allows it, and later files win" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        assert !names(choose_tools(load_config([])?, context("deepseek"))).contains("command_exec")
+        std.sys.write_text("/h/global.json", r#"{"capabilities":{"shell":"allow","web.fetch":"deny"},"tools":{"write":"deny"}}"#)?
+        std.sys.write_text("/h/repo.json", r#"{"capabilities":{"web.fetch":"allow"},"default_model":"ZAI:glm","default_reasoning_effort":"MAX"}"#)?
+        let c = load_config(["/h/global.json", "/h/none.json", "/h/repo.json"])?
+        let got = names(choose_tools(c, context("deepseek")))
+        assert got.contains("command_exec") && got.contains("web_fetch") && got.contains("edit") && !got.contains("write")
+        assert c.default_model == .Some("zai:glm") && c.default_effort == .Some("max")
+    }
+}
+
+test "a broken config file is an error, never a more open policy" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        for text in ["{", "[]", r#"{"capabilities":{"shell":"yes"}}"#, r#"{"other":1}"#, r#"{"capabilities":[]}"#, r#"{"default_model":"x"}"#] {
+            std.sys.write_text("/h/c.json", text)?
+            assert (try load_config(["/h/c.json"])) is .Err(_)
+        }
+        // Tool globs from old versions stand for the default policy.
+        std.sys.write_text("/h/c.json", r#"{"capabilities":{"shell":"allow"},"tools":{"*":"allow"}}"#)?
+        assert !load_config(["/h/c.json"])?.allows("shell", "command_exec")
+    }
+}
+
+test "GPT models get apply_patch with its instructions" {
+    let s = choose_tools(Config.default(), context("gpt-6.1-sol"))
+    assert names(s).contains("apply_patch") && !names(s).contains("edit") && s.messages.len() == 1
+    assert choose_tools(Config.default(), context("glm-5.4")).messages.len() == 0
+    assert !names(choose_tools(Config.default(), ToolContext { model: "x", images: false })).contains("attach_image")
+}
+
+test "a model without image input gets a note for each image" {
+    let m = Message { role: .User, parts: [.Text("Look"), .Image { url: "data:image/png;base64,AA", label: "[Image #2]" }] }
+    assert next_image_number([m.clone()]) == 3
+    let json = omit_images([m])[0].to_chat_json()
+    assert json.contains("[Image omitted: [Image #2] was attached") && !json.contains("base64")
+}
+
+test "cursors survive a round trip and reject what is not theirs" {
+    let at = read_cursor(12345, .Some(cursor(12345, 3, 9)))?
+    assert at.seq == 3 && at.offset == 9
+    assert cursor(12345, 3, 0) == "pc1_AAAAAAAAMDkAAAAAAAAAAwAAAAAAAAAA"
+    for bad in ["", "pc1_", "pc1_!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!", cursor(1, 3, 9)] {
+        assert (try read_cursor(12345, .Some(bad.clone()))) is .Err(_)
+    }
+}
+
+test "deeply nested pages become plain text" {
+    let page = "${std.text.repeat("<div>", 50_000)}deep<b>er</b>"
+    assert html_to_markdown(page, "http://x/") == "deep\ner"
+}
+
+test "Wikipedia pages keep only the article" {
+    let page = "<title>t</title><body><nav>menu</nav><h1 id=firstHeading><i>Felis</i> catus</h1><div id=mw-content-text><p>A cat.</p></div></body>"
+    assert html_to_markdown(page, "https://en.wikipedia.org/wiki/Cat") == "# Felis catus\n\nA cat."
+}
+
+/// Damages a document in many ways. No input may stop the program.
+priv fn damage(source: str, mut seed: u64, junk: [str]) -> str {
+    let out: str = ""
+    for c in source.chars() {
+        seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+        let roll = (seed >> 8) % 60
+        if roll == 0 { continue }
+        if roll == 1 { out.push(junk[(seed >> 16) % junk.len()]) }
+        out.push_scalar(c)
+    }
+    if seed % 3 == 0 { out = first_chars(out, seed % (char_count(out) + 1)) }
+    out
+}
+
+test "damaged pages, feeds and patches are handled" {
+    let page = r#"<!DOCTYPE html><title>T</title><body><ul><li><a href="docs/a b?x=1#t" title="q">é D</a><ol start="3"><li>N</ol></ul><h1>M <em>t</em></h1><pre> x
+ y</pre><code>a`b</code><table><tr><td colspan="2">w</table><img src="data:x" alt='k'><input type=checkbox><dl><dt>T<dd>M</dl><blockquote>q</blockquote><video poster=p></video><item><title>a</title><link>http://b.c/</link></item><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fe.org%2F">T</a><a class=result__snippet>S</a>"#
+    let patch = "*** Begin Patch\n*** Update File: a\n*** Move to: b\n@@ ctx\n one\n-two\n+three\n\n*** End of File\n*** Add File: c\n+x\n*** Delete File: d\n*** End Patch\n"
+    let junk: [str; 16] = ["<", ">", "/", "\"", "'", "&", "&#x110000;", "]]>", "<!--", "<![CDATA[", "\n", " ", "=", "%", "\u{a0}", "</"]
+    let seed: u64 = 7
+    let accepted: u64 = 0
+    for _round in 0..400 {
+        let p = damage(page, mut seed, junk)
+        let _ = html_to_markdown(p, "https://en.wikipedia.org/wiki/X")
+        let _ = page_title(p)
+        let _ = clean_hits(duckduckgo_hits(p), 5)
+        let _ = clean_hits(bing_hits(p), 5)
+        let _ = search_terms(p)
+        let _ = link_target(first_chars(p, 60))
+        let _ = tidy_xml(p)
+        let _ = row_cells(p, [])
+        if (try parse_patch(damage(patch, mut seed, ["@@", "*** ", "+", "-", "\n", "é"]))) is .Ok(_) { accepted += 1 }
+    }
+    assert accepted < 400
+}
+
+test "hunks apply in order and keep the text around them" {
+    let one: Vec<Hunk> = [
+        Hunk { context: .Some("fn b"), old: ["  x"], new: ["  y"], at_end: false },
+        Hunk { context: .None, old: [], new: ["tail"], at_end: false },
+    ]
+    assert apply_hunks("f", "fn a\n  x\nfn b\n  x\n", one)? == "fn a\n  x\nfn b\n  y\ntail\n"
+    assert apply_hunks("f", "a\nb", [Hunk { context: .None, old: ["b", ""], new: ["c", ""], at_end: true }])? == "a\nc\n"
+    assert (try apply_hunks("f", "a\n", [Hunk { context: .Some("it's"), old: ["a"], new: [], at_end: false }])) is .Err(_)
+}
+
+test "text files decode from UTF-16 and Windows-1252" {
+    assert decode_text([0xff, 0xfe, 0x68, 0x00, 0x3d, 0xd8, 0x00, 0xde]) == "h😀"
+    assert decode_text([0x63, 0x61, 0x66, 0xe9]) == "café"
+    assert decode_text([0xff, 0xfe, 0x3d]) == "" && looks_binary([0, 1])
+}
+
+test "large images shrink and keep transparency" {
+    let pixels: Vec<u8> = Vec.filled<u8>(2000 * 100 * 4, 255)
+    assert image_url(image.bmp_encode(image.Image { w: 2000, h: 100, pixels: pixels.clone() })?.view_of())?.starts_with("data:image/jpeg")
+    pixels[3] = 10
+    assert image_url(image.bmp_encode(image.Image { w: 2000, h: 100, pixels })?.view_of())?.starts_with("data:image/png")
+    assert (try image_url(b"nothing")) is .Err(_)
+}

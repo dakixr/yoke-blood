@@ -1,0 +1,15 @@
+[
+  {"calls": [["command_exec", {"argv": ["sh", "-c", "echo out; sleep 0.1; echo err >&2; exit 4"]}], ["command_exec", {"cmd": "echo a; exec >&- 2>&-; sleep 0.5; exit 0"}]]},
+  {"calls": [["command_exec", {"cmd": "read line; echo \"got $line\"; sleep 30", "mode": "background"}], ["command_exec", {"cmd": "seq 1 5000", "max_output_tokens": 5}], ["command_exec", {"cmd": "printf 'caf\\351 \\303\\251 \\342\\202'"}]]},
+  {"calls": [["process_input", {"session_id": "$session2", "chars": "hello\n", "cursor": "$cursor2"}], ["process_read", {"sessions": [{"session_id": "$session3", "cursor": "$cursor3"}], "max_bytes": 1024}], ["process_input", {"session_id": "$session3", "chars": "x"}], ["process_cancel", {"session_id": "$session2"}]]},
+  {"calls": [["process_cancel", {"session_id": "$session2"}], ["process_read", {"sessions": [{"session_id": "$session2"}, {"session_id": "$session3", "cursor": "$cursor2"}, {"session_id": 7}]}], ["process_input", {"session_id": 1, "chars": "x"}], ["process_cancel", {"session_id": 1}]]},
+  {"calls": [["command_exec", {"cmd": "echo x", "argv": ["y"]}], ["command_exec", {}], ["command_exec", {"argv": ["no-such-program"]}], ["command_exec", {"cmd": "pwd", "workdir": "src"}], ["command_exec", {"cmd": "pwd", "workdir": "nowhere"}], ["command_exec", {"cmd": "pwd", "workdir": "notes.txt"}], ["command_exec", {"cmd": "ls", "mode": "fast"}], ["process_read", {"sessions": [{"session_id": 1}], "wait_ms": -1}], ["process_read", {"sessions": []}], ["command_exec", {"argv": ["echo", "a b", "c'd"], "timeout": 3}]]},
+  {"calls": [["command_exec", {"cmd": "sleep 0.3; echo late", "mode": "background"}], ["command_exec", {"cmd": "echo unseen; exit 3", "mode": "background"}]]},
+  {"calls": [["command_exec", {"cmd": "sleep 1"}]]},
+  {"calls": [["process_read", {"sessions": [{"session_id": "$session6"}, {"session_id": "$session7"}], "until": "output_or_completion"}]]},
+  {"calls": [["python_exec", {"code": "import sys\nprint('hi', flush=True)\nsys.exit(2)", "python_executable": "/usr/bin/python3"}], ["python_exec", {"code": "import time\nprint('start', flush=True)\ntime.sleep(20)", "python_executable": "/usr/bin/python3", "timeout": 1}], ["python_exec", {"code": ""}]]},
+  {"calls": [["command_exec", {"cmd": "[ -t 0 ] && [ -t 1 ] && echo tty; stty size; read x; echo \"<$x>\"", "tty": true, "mode": "background"}], ["command_exec", {"cmd": "cat; echo eof; trap 'echo int; exit 5' INT; sleep 5 & wait", "mode": "background"}]]},
+  {"calls": [["command_exec", {"argv": ["sleep", "0.7"]}], ["process_input", {"session_id": "$session11", "chars": "typed\n", "wait_ms": 2000}], ["command_exec", {"cmd": "yes 0123456789 | head -c 3000000"}]]},
+  {"calls": [["process_read", {"sessions": [{"session_id": "$session14"}], "wait_ms": 0, "max_bytes": 1024}], ["process_input", {"session_id": "$session12", "chars": "line\n", "wait_ms": 1000}], ["process_input", {"session_id": "$session12", "chars": "\u0003", "wait_ms": 2000}], ["process_read", {"sessions": [{"session_id": "$session14", "cursor": "pc1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]}]]},
+  {"text": "Done."}
+]

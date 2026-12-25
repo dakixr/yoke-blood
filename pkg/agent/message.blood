@@ -18,6 +18,8 @@ pub fn Role.name(r: Role) -> str {
     reasoning: Option<str> = .None
     calls: Vec<ToolCall> = []
     call_id: str = ""
+    /// Text and images in order. When set, these are the content and `content` is empty.
+    parts: Vec<Part> = []
 }
 
 pub fn Message.system(move content: str) -> Message { Message { role: .System, content } }
@@ -41,7 +43,7 @@ pub fn project_interruptions(messages: Vec<Message>) -> Vec<Message> {
                 noted = true
                 pending = false
             }
-            if m.role == .Assistant && (m.content.len() > 0 || m.calls.len() > 0) { noted = false }
+            if m.role == .Assistant && (m.content.len() > 0 || m.parts.len() > 0 || m.calls.len() > 0) { noted = false }
             out.push(m.clone())
         }
     }
@@ -93,7 +95,14 @@ priv fn drop_batch(mut out: Vec<Message>, at: u64, mut later: Vec<Message>) {
 
 pub fn Message.to_chat_json(m: Message) -> str {
     let shown = if m.projected.len() > 0 { m.projected.clone() } else { m.content.clone() }
-    let o = Obj.new().str("role", m.role.name()).str("content", shown)
+    let o = Obj.new().str("role", m.role.name())
+    if m.parts.len() > 0 {
+        let parts: Vec<str> = []
+        for p in m.parts { parts.append_move(p.to_chat_json()) }
+        o = o.raw("content", json_list(parts))
+    } else {
+        o = o.str("content", shown)
+    }
     if m.role == .Tool { o = o.str("tool_call_id", m.call_id) }
     if m.calls.len() > 0 {
         let calls = m.calls.map({ c =>

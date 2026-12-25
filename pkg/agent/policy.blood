@@ -1,0 +1,157 @@
+/// `config.json`, and which tools it leaves a model with.
+namespace yoke
+
+@derive(Show) pub struct ConfigError { message: str }
+
+/// The merged configuration. Names map to whether they are allowed.
+pub struct Config {
+    capabilities: Map<str, bool>
+    /// Exact tool names. These override the tool's capability.
+    tools: Map<str, bool>
+    default_model: Option<str> = .None
+    default_effort: Option<str> = .None
+}
+
+/// `shell` and `mcp` start denied.
+priv const DEFAULT_CAPABILITIES: [str; 8] = [
+    "file.read", "file.write", "file.search", "image.attach", "image.generate", "web.fetch", "web.research", "web.search",
+]
+
+pub fn Config.default() -> Config {
+    let capabilities: Map<str, bool> = Map.new()
+    for c in DEFAULT_CAPABILITIES { capabilities.insert(c.clone(), true) }
+    Config { capabilities, tools: Map.new() }
+}
+
+/// Reads the files in order over the defaults. Later files win key by key, and missing ones are skipped.
+pub fn load_config(files: Vec<str>) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let config = Config.default()
+    for path in files {
+        if !is_file(path) { continue }
+        let text = std.sys.Fs.read_text(path) ?? fail ConfigError { message: "Could not read yoke config file `$path`." }
+        merge_config(mut config, text) catch {
+            ConfigError { message } => fail ConfigError {
+                message: "Invalid yoke config file `$path`. $message Expected shape: {\"capabilities\": {\"capability_id\": \"allow|deny\"}, \"tools\": {\"exact_tool_name\": \"allow|deny\"}, \"default_model\": \"provider-name:model-name\", \"default_reasoning_effort\": \"provider-supported-level\"}. All fields are optional.",
+            },
+        }
+    }
+    config
+}
+
+priv fn merge_config(mut config: Config, text: str) fails { ConfigError } {
+    let v = std.json.Value.parse(text) ?? fail ConfigError { message: "Invalid JSON syntax." }
+    if !(v is .Object { .. }) { fail ConfigError { message: "Input should be an object." } }
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if !one_of(["capabilities", "tools", "default_model", "default_reasoning_effort"], keys[i]) {
+                fail ConfigError { message: "Invalid value at `${keys[i]}`. Extra inputs are not permitted" }
+            }
+        }
+    }
+    let tools = policies(v, "tools")?
+    let old = false
+    for (name, _) in tools { old = old || name.contains("*") || name.contains("?") || name.contains("[") }
+    if old {
+        // Files from before capabilities named tools with glob patterns. They count as the default policy.
+        for c in DEFAULT_CAPABILITIES { config.capabilities.insert(c.clone(), true) }
+    } else {
+        for (name, allowed) in policies(v, "capabilities")? { config.capabilities.insert(name.clone(), allowed) }
+        for (name, allowed) in tools { config.tools.insert(name.clone(), allowed) }
+    }
+    if config_text(v, "default_model")? is .Some(m) {
+        let colon = m.find(":") ?? fail ConfigError { message: "Invalid value at `default_model`. Expected `provider-name:model-name` separated by `:`." }
+        let provider = std.text.ascii_lower_str(m[0..colon].trim())
+        let model = m[colon + 1..m.len()].trim().clone()
+        if provider.len() == 0 || model.len() == 0 {
+            fail ConfigError { message: "Invalid value at `default_model`. Expected `provider-name:model-name` with both parts non-empty." }
+        }
+        config.default_model = .Some("$provider:$model")
+    }
+    if config_text(v, "default_reasoning_effort")? is .Some(e) {
+        if e.len() == 0 { fail ConfigError { message: "Invalid value at `default_reasoning_effort`. Expected a non-empty provider-supported effort." } }
+        config.default_effort = .Some(std.text.ascii_lower_str(e))
+    }
+}
+
+priv fn config_text(v: std.json.Value, key: str) -> Option<str> fails { ConfigError } {
+    if !present(v, key) { return .None }
+    let .Some(s) = opt_str(v, key) else { fail ConfigError { message: "Invalid value at `$key`. Input should be a valid string" } }
+    .Some(s.trim().clone())
+}
+
+priv fn policies(v: std.json.Value, key: str) -> Vec<(str, bool)> fails { ConfigError } {
+    let out: Vec<(str, bool)> = []
+    let .Some(map) = v.get_view(key) else { return out }
+    let .Object { keys, .. } = map else { fail ConfigError { message: "Invalid value at `$key`. Input should be an object" } }
+    for i in 0..keys.len() {
+        let word = opt_str(map, keys[i]) ?? ""
+        if word != "allow" && word != "deny" {
+            fail ConfigError { message: "Invalid value at `$key.${keys[i]}`. Input should be 'allow' or 'deny'" }
+        }
+        out.push((keys[i].clone(), word == "allow"))
+    }
+    out
+}
+
+pub fn Config.allows(c: Config, capability: str, tool: str) -> bool {
+    c.tools.lookup(tool) ?? c.capabilities.lookup(capability) ?? false
+}
+
+/// What decides which tools exist, before policy.
+pub struct ToolContext {
+    /// The model without its provider, such as `gpt-6.1-sol`.
+    model: str
+    images: bool = true
+    rg: bool = true
+    fd: bool = true
+}
+
+pub struct ToolSet {
+    /// JSON tool definitions, for `json_list`.
+    definitions: Vec<str>
+    /// System messages that explain some of these tools. They follow the preamble.
+    messages: Vec<Message>
+}
+
+/// The tools a model gets under a configuration. The `skill` tool is not part of any policy.
+pub fn choose_tools(c: Config, x: ToolContext) -> ToolSet {
+    // GPT models are trained on patches.
+    let patches = std.text.ascii_lower_str(x.model).contains("gpt")
+    let all: Vec<(str, str, str, bool)> = [
+        ("file.read", "read", TOOL_READ, true),
+        ("file.read", "extract_file_context", TOOL_EXTRACT_FILE_CONTEXT, true),
+        ("file.write", "apply_patch", TOOL_APPLY_PATCH, patches),
+        ("file.write", "edit", TOOL_EDIT, !patches),
+        ("file.write", "write", TOOL_WRITE, !patches),
+        ("shell", "command_exec", TOOL_COMMAND_EXEC, true),
+        ("shell", "python_exec", TOOL_PYTHON_EXEC, true),
+        ("shell", "process_input", TOOL_PROCESS_INPUT, true),
+        ("shell", "process_read", TOOL_PROCESS_READ, true),
+        ("shell", "process_cancel", TOOL_PROCESS_CANCEL, true),
+        ("image.attach", "attach_image", TOOL_ATTACH_IMAGE, x.images),
+        ("web.fetch", "web_fetch", TOOL_WEB_FETCH, true),
+        ("web.search", "web_search", TOOL_WEB_SEARCH, true),
+        ("web.research", "web_research", TOOL_WEB_RESEARCH, true),
+        ("file.search", "rg", TOOL_RG, x.rg),
+        ("file.search", "fd", TOOL_FD, x.fd),
+    ]
+    let set = ToolSet { definitions: [], messages: [] }
+    for (capability, name, definition, exists) in all {
+        if !exists || !c.allows(capability, name) { continue }
+        set.definitions.push(definition.clone())
+        if name == "apply_patch" { set.messages.push(Message.system(PATCH_INSTRUCTIONS.clone())) }
+    }
+    set
+}
+
+/// The names in a JSON array of tool definitions.
+priv fn tool_names(definitions: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = std.json.Value.parse(definitions) ?? return out
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(d) {
+            if d.get_view("function") is .Some(f) { out.push(opt_str(f, "name") ?? "") }
+        }
+    }
+    out
+}

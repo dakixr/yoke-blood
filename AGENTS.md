@@ -25,6 +25,7 @@ porting a feature, and match its behavior and its provider-visible text.
 | --- | --- | --- |
 | `pkg/ossl` | `ossl` | TLS over the system OpenSSL |
 | `pkg/agent` | `yoke` | Messages, tools, providers, agent loop |
+| `pkg/proc` | `proc` | Child processes behind the command tools, with their output |
 | `pkg/upstream` | `upstream` | Retry delays, error text and usage parsing shared by providers |
 | `pkg/codex` | `codex` | ChatGPT Codex: WebSocket transport, sign-in, accounts, quota |
 | `pkg/zai` | `zai` | Z.ai Coding Plan |
@@ -49,7 +50,9 @@ someone else is building.
 
 `tests/parity/run.sh YOKE YOKE_BLOOD` runs both programs against a scripted
 model and compares every request they send. Run it after any change to
-messages, tools or providers. Add a scenario when you port a tool.
+messages, tools or providers. Add a scenario when you port a tool. Scenarios
+cannot reach the internet: `pages.py` holds the web pages they see, and host
+names lead to the local test server. This needs Linux and a C compiler.
 
 `python tests/parity/providers/run.py build/probe` does the same for the Codex
 and Z.ai providers. It needs a Python environment with Yoke installed.

@@ -1,0 +1,219 @@
+/// `web_research`: searches, reads the best sources and has the model write a short brief.
+namespace yoke
+
+priv const RESEARCH_PROMPT: str = """
+    You are a focused web research synthesizer.
+    Use only the provided source payload and any web_fetch follow-up calls you make.
+    Ignore navigation, sidebars, headers, footers, and table-of-contents text.
+    Return concise, source-grounded structured output. Do not invent facts.
+    Use as many sources as needed to answer confidently; for non-trivial questions,
+    keep gathering and checking evidence rather than stopping at the first plausible
+    answer, and consult 20+ sources when useful.
+
+    """
+
+priv const SOURCES: u64 = 25
+priv const SEARCH_RESULTS: u64 = 30
+priv const SOURCE_CHARS: u64 = 75_000
+priv const ATTEMPTS: u64 = 3
+priv const STOP_WORDS: [str; 24] = [
+    "about", "after", "and", "are", "blog", "can", "docs", "documentation", "for", "from", "how", "into", "latest",
+    "official", "should", "site", "the", "this", "use", "used", "what", "when", "where", "with",
+]
+
+/// One fetched source. `json` is what the model reads.
+struct Source { title: str, url: str, snippet: str, ok: bool, summary: str = "", evidence: str = "", json: str = "" }
+
+pub fn web_research(p: Provider, mut cache: WebCache, args: std.json.Value) -> ToolResult
+    needs { WebNeeds, std.tasks.Tasks } fails { BadArgs } {
+    let question = filled_arg(args, "question")?
+    if std.tasks.scope_cancelled() { return cancelled_web() }
+    let terms = std.text.join(search_terms(question), " ")
+    if terms.len() == 0 { terms = strip(question) }
+    let query: str = ""
+    let found = Search { hits: [], provider: "" }
+    for q in ["$terms official docs", "$terms documentation", strip(question)] {
+        query = q.clone()
+        found = search_web(q, SEARCH_RESULTS, 30)
+        if found.error.len() > 0 { return search_result(found, q, SEARCH_RESULTS) }
+        if found.hits.len() > 0 { break }
+    }
+    let sources = read_sources(mut cache, found.hits)
+    if std.tasks.scope_cancelled() { return cancelled_web() }
+    let brief = try synthesize(p, mut cache, research_prompt(question, query, sources))
+    ToolResult.of(match brief {
+        .Ok(json) => json.clone(),
+        .Err(e) => {
+            let quotes = sources.map({ s =>
+                let text = if s.snippet.len() > 0 { s.snippet.clone() } else if s.summary.len() > 0 { s.summary.clone() } else { s.evidence.clone() }
+                Obj.new().str("title", s.title).str("url", s.url).str("quote", summarize(text, 500)).done()
+            })
+            ok().str("answer", plain_brief(question, sources))
+                .raw("notes", json_list([json_str("Provider synthesis failed: ${e.message}")])).raw("sources", json_list(quotes)).done()
+        },
+    })
+}
+
+priv fn source_score(h: Hit) -> u64 {
+    let kind = source_type(h.url)
+    let domain = net_location(h.url)
+    let score: u64 = if kind == "web" { 0 } else { 6 }
+    if domain.contains("docs.") || domain.contains("developer.") || domain.contains("github.com") { score += 2 }
+    score
+}
+
+priv fn read_sources(mut cache: WebCache, hits: Vec<Hit>) -> Vec<Source> needs { WebNeeds } {
+    let ranked: Vec<Hit> = []
+    // Documentation first. Equal scores keep the search order.
+    for score in [8u64, 6u64, 2u64, 0u64] {
+        for h in hits { if source_score(h) == score { ranked.push(h.clone()) } }
+    }
+    let sources: Vec<Source> = []
+    let domains: Vec<str> = []
+    let left = SOURCE_CHARS
+    for h in ranked {
+        if left == 0 || sources.len() >= SOURCES || std.tasks.scope_cancelled() { break }
+        let domain = net_location(h.url)
+        if domains.contains(domain) && sources.len() >= SOURCES / 2 { continue }
+        let o = Obj.new().str("title", h.title).str("url", h.url).str("domain", domain).str("sourceType", source_type(h.url)).str("searchSnippet", h.snippet)
+        let s = Source { title: h.title.clone(), url: h.url.clone(), snippet: h.snippet.clone(), ok: false }
+        let page = std.json.Value.parse(fetch_json(mut cache, h.url, false, 1, std.num.min(5000, left), 30)) ?? std.json.Value.Null
+        s.ok = flag(page, "ok")
+        if s.ok {
+            s.evidence = opt_str(page, "content") ?? ""
+            s.summary = summarize(s.evidence, 700)
+            left -= std.num.min(left, char_count(s.evidence))
+            let details = match page.get_view("details") { .Some(d) => d.encode(), .None => "{}" }
+            s.json = o.bool("ok", true).str("summary", s.summary).str("evidence", s.evidence).raw("details", details).done()
+        } else {
+            s.json = o.bool("ok", false).str("error", opt_str(page, "error") ?? "fetch failed").done()
+        }
+        sources.push(s)
+        domains.push(domain)
+    }
+    sources
+}
+
+priv fn summarize(text: str, max: u64) -> str {
+    let flat = squeeze(text)
+    let kept = first_chars(flat, max)
+    if kept.len() < flat.len() { "${strip_end(kept)}…" } else { flat }
+}
+
+priv fn plain_brief(question: str, sources: Vec<Source>) -> str {
+    let out = "Research brief for: $question"
+    let n: u64 = 0
+    for s in sources {
+        if !s.ok { continue }
+        n += 1
+        let title = if s.title.len() > 0 { s.title.clone() } else { s.url.clone() }
+        out.push("\n$n. $title: ${summarize(if s.summary.len() > 0 { s.summary.clone() } else { s.snippet.clone() }, 350)}")
+    }
+    if n == 0 { "No fetched source content was available. Inspect source errors." } else { out }
+}
+
+priv fn research_prompt(question: str, query: str, sources: Vec<Source>) -> str {
+    let payload = std.json.format_pretty(json_list(sources.map({ s => s.json.clone() }))) ?? "[]"
+    "Question: $question\nSearch query used: $query\n\nUse the fetched source payload below to answer the question. Review as many sources as needed to answer confidently rather than stopping early; for non-trivial questions, aim to consult 20+ relevant sources when the available results support it. Prioritize directly relevant evidence over page navigation, headers, sidebars, table-of-contents text, and generic intros. If the fetched payload is insufficient, you may call web_fetch on the listed URLs for targeted follow-up. Return only facts supported by the sources. Keep the answer concise and put any caveats in notes. Include only the best quote per source.\n\nFetched source payload:\n$payload"
+}
+
+/// Runs a separate conversation whose answer is the brief as JSON.
+priv fn synthesize(p: Provider, mut cache: WebCache, prompt: str) -> str needs { WebNeeds, std.tasks.Tasks } fails { WebError } {
+    let messages: Vec<Message> = [Message.system(RESEARCH_PROMPT.clone()), Message.user("$prompt\n\n$RESEARCH_FORMAT")]
+    let tools = json_list([TOOL_WEB_FETCH.clone()])
+    let attempt: u64 = 1
+    while true {
+        let reply = try { complete(p, messages, tools, { _d => () })? } catch {
+            ProviderError.Failed { message } => fail WebError { message },
+            ProviderError.Cancelled => fail WebError { message: "Request cancelled" },
+        }
+        let calls = reply.message.calls.clone()
+        let answer = reply.message.content.clone()
+        messages.push(reply.message)
+        for call in calls {
+            let args = std.json.Value.parse(call.arguments) ?? std.json.Value.Null
+            let result = if call.name != "web_fetch" {
+                ToolResult.of(failure("'Unknown tool: ${call.name}'").done())
+            } else {
+                try { web_fetch(mut cache, args)? } catch { BadArgs { message } => ToolResult.of(failure(message).done()) }
+            }
+            messages.push(Message { role: .Tool, content: result.json, call_id: call.id.clone() })
+        }
+        if calls.len() > 0 { continue }
+        if read_brief(answer) is .Some(json) { return json }
+        if attempt == ATTEMPTS { fail WebError { message: "Failed to parse structured output as ResearchBrief." } }
+        attempt += 1
+        // Corrections join the system prompt, ahead of the conversation.
+        let after = messages.slice(attempt - 1, messages.len())
+        messages.truncate(attempt - 1)
+        messages.push(Message.system("Your previous response did not match the required structured output schema. Retry now and adhere exactly to the schema. Return only one valid JSON object with no markdown fences, prose, comments, or extra keys.\n\nValidation error: Failed to parse structured output as ResearchBrief.\n\nPrevious response:\n$answer\n\n$RESEARCH_FORMAT"))
+        messages.append_move(after)
+        messages.push(Message.user("Retry with corrected structured output."))
+    }
+    fail WebError { message: "Request cancelled" }
+}
+
+/// Checks the model's brief and rewrites it as the tool result.
+priv fn read_brief(text: str) -> Option<str> {
+    let v = std.json.Value.parse(text) ?? return .None
+    if !v.is_object() { return .None }
+    let sources: Vec<str> = []
+    if v.get_view("sources") is .Some(list) {
+        if !list.is_array() { return .None }
+        for i in 0..list.len() {
+            let .Some(s) = list.at_view(i) else { continue }
+            if !s.is_object() { return .None }
+            sources.push(Obj.new().str("title", opt_str(s, "title") ?? "").str("url", opt_str(s, "url") ?? "").str("quote", opt_str(s, "quote") ?? "").done())
+        }
+    }
+    let notes = str_list(v, "notes").map({ n => json_str(n) })
+    .Some(ok().str("answer", opt_str(v, "answer") ?? "").raw("notes", json_list(notes)).raw("sources", json_list(sources)).done())
+}
+
+/// Dotted names, calls and issue numbers: the words that identify a subject best.
+priv const PRECISE: [str; 3] = [
+    r"\b[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+", r"\b[A-Za-z_][A-Za-z0-9_]*(?=\(\))", r"#[A-Za-z0-9_.-]+",
+]
+
+/// The words worth searching for: the precise ones first, then a few others.
+priv fn search_terms(text: str) -> Vec<str> {
+    let terms: Vec<str> = []
+    let precise: Vec<str> = []
+    for pattern in PRECISE {
+        let m = regex.compile_pcre(pattern) ?? continue
+        let at: u64 = 0
+        while m.find_at(text, at) is .Some(span) {
+            if span.hi <= at { break }
+            precise.push(trim_marks(std.text.ascii_lower_str(text[span.lo..span.hi].clone())))
+            at = span.hi
+        }
+    }
+    for t in precise { add_term(mut terms, t) }
+    let others: Vec<str> = []
+    let word: str = ""
+    let low = std.text.ascii_lower_str(text)
+    for k in 0..low.len() + 1 {
+        if k < low.len() && is_term_byte(low.byte(k)) {
+            word.push_byte(low.byte(k))
+            continue
+        }
+        let term = trim_marks(word)
+        word = ""
+        if term.len() < 3 || one_of(STOP_WORDS, term) || precise.any({ x => x.contains(term) }) { continue }
+        others.push(term)
+    }
+    if terms.len() > 0 { others.truncate(4) }
+    for t in others { add_term(mut terms, t) }
+    terms.truncate(10)
+    terms
+}
+
+priv fn is_term_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == ':' || c == '-' }
+
+priv fn trim_marks(s: str) -> str { std.text.trim_matches(s, ".:-_") }
+
+priv fn add_term(mut terms: Vec<str>, raw: str) {
+    let t = std.text.ascii_lower_str(trim_marks(raw)).clone()
+    if t.len() < 3 || one_of(STOP_WORDS, t) || terms.contains(t) { return }
+    terms.push(t)
+}

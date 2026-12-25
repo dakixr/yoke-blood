@@ -2,68 +2,136 @@ namespace app
 
 /// `yoke-blood [--model provider:model[:effort]] [--root DIR] --headless PROMPT`
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, http.DnsLookup, ossl.Live(true) } {
-        let args = std.os.args()
-        if args.len() == 1 && args[0] == "version" { return say("0.1.0\n") }
-        let model: str = "opencode-go:deepseek-v4.1-flash"
-        let root: str = std.sys.cwd() ?? "/"
-        let prompt: str = ""
-        let i: u64 = 0
-        while i < args.len() {
-            match args[i][0..args[i].len()] {
-                "--headless" | "-p" => {},
-                "--model" if i + 1 < args.len() => {
-                    i += 1
-                    model = args[i].clone()
-                },
-                "--root" if i + 1 < args.len() => {
-                    i += 1
-                    root = std.path.normalize(args[i])
-                },
-                _ => { prompt = args[i].clone() },
-            }
-            i += 1
-        }
-        if prompt.len() == 0 { return complain("Usage: yoke-blood [--model SEL] [--root DIR] --headless PROMPT") }
-        let parts = model.split(":")
-        if parts.len() < 2 || parts[0] != "opencode-go" { return complain("Only opencode-go models work so far, not $model.") }
-        let key = std.sys.Env.var("OPENCODE_API_KEY") ?? ""
-        if key.len() == 0 { return complain("Set OPENCODE_API_KEY.") }
-        let home = std.sys.Env.var("HOME") ?? "/"
-        let names: Vec<str> = [yoke.TOOL_READ, yoke.TOOL_EDIT, yoke.TOOL_WRITE, yoke.TOOL_COMMAND_EXEC, yoke.TOOL_RG, yoke.TOOL_FD]
-        let (skills, warnings) = yoke.find_skills(["$root/.yoke/skills", "$home/.yoke-blood/skills", "$home/.yoke/skills"])
-        for w in warnings { std.sys.Stdio.eprintln("Warning: $w") }
-        let preamble = yoke.preamble(root, "$home/.yoke-blood", "https://github.com/dakixr/yoke-blood")
-        if skills.len() > 0 {
-            preamble.push(yoke.skill_list(skills))
-            names.push(yoke.TOOL_SKILL.clone())
-        }
-        let session = yoke.Session {
-            provider: yoke.Provider {
-                name: "opencode-go",
-                base_url: std.sys.Env.var("YOKE_OPENCODE_GO_BASE_URL") ?? "https://opencode.ai/zen/go/v1",
-                api_key: key,
-                model: parts[1].clone(),
-                effort: .Some(if parts.len() > 2 { parts[2].clone() } else { "high" }),
-                max_tokens: 65_536,
-                session_id: "headless-${std.sys.Clock.wall().ns}",
-                max_retries: 5,
+    provide { std.sys.Host } {
+        // The variable means the same as in Python Yoke: it turns off certificate checks.
+        let off = std.text.ascii_lower_str(std.sys.Env.var("YOKE_DISABLE_TLS") ?? "")
+        let verify = ["", "0", "false", "no", "off"].any({ v => v == off })
+        provide { std.sys.FsSys, std.tasks.PoolTasks, http.DnsLookup, ossl.Live(verify), proc.Live } { start() }
+    }
+}
+
+fn start() -> u8 needs { yoke.TurnNeeds, std.sys.FsSys, std.sys.Signals, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "version" { return say("0.1.0\n") }
+    let model: str = ""
+    let root: str = std.sys.cwd() ?? "/"
+    let prompt: str = ""
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i][0..args[i].len()] {
+            "--headless" | "-p" => {},
+            "--model" if i + 1 < args.len() => {
+                i += 1
+                model = args[i].clone()
             },
-            workspace: yoke.Workspace { root: root.clone(), home: home.clone(), shell: std.sys.Env.var("SHELL") ?? "/bin/bash" },
-            tools: yoke.json_list(names),
-            preamble,
-            messages: [],
-            skills,
+            "--root" if i + 1 < args.len() => {
+                i += 1
+                root = std.path.normalize(args[i])
+            },
+            _ => { prompt = args[i].clone() },
         }
-        try {
-            let answer = yoke.run_turn(mut session, prompt, { e =>
-                if e is .ToolStart { call } { std.sys.Stdio.eprintln("• ${call.name} ${yoke.first_chars(call.arguments, 100)}") }
-            })?
-            say("$answer\n")
-        } catch {
-            yoke.ProviderError.Failed { message } => complain(message),
-            yoke.ProviderError.Cancelled => 130,
+        i += 1
+    }
+    if prompt.len() == 0 { return complain("Usage: yoke-blood [--model SEL] [--root DIR] --headless PROMPT") }
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let files: Vec<str> = ["$home/.yoke/config.json", "$home/.yoke-blood/config.json", "$root/.yoke/config.json"]
+    let config = try { yoke.load_config(files)? } catch { yoke.ConfigError { message } => return complain(message) }
+    if model.len() == 0 {
+        model = config.default_model.clone() ?? "opencode-go:deepseek-v4.1-flash"
+        if config.default_effort is .Some(e) { model.push(":$e") }
+    }
+    let parts = model.split(":")
+    if parts.len() < 2 || parts[0] != "opencode-go" { return complain("Only opencode-go models work so far, not $model.") }
+    let key = std.sys.Env.var("OPENCODE_API_KEY") ?? ""
+    if key.len() == 0 { return complain("Set OPENCODE_API_KEY.") }
+    let path = std.sys.Env.var("PATH") ?? ""
+    let tools = yoke.choose_tools(config, yoke.ToolContext {
+        model: parts[1].clone(),
+        rg: yoke.find_search_binary("rg", path).is_some(),
+        fd: yoke.find_search_binary("fd", path).is_some(),
+    })
+    let (skills, warnings) = yoke.find_skills(["$root/.yoke/skills", "$home/.yoke-blood/skills", "$home/.yoke/skills"])
+    for w in warnings { std.sys.Stdio.eprintln("Warning: $w") }
+    let preamble = yoke.preamble(root, "$home/.yoke-blood", "https://github.com/dakixr/yoke-blood")
+    preamble.append_move(tools.messages.clone())
+    if skills.len() > 0 {
+        preamble.push(yoke.skill_list(skills))
+        tools.definitions.push(yoke.TOOL_SKILL.clone())
+    }
+    let id = "headless-${std.sys.Clock.wall().ns}"
+    let session = yoke.Session {
+        provider: yoke.Provider {
+            name: "opencode-go",
+            base_url: std.sys.Env.var("YOKE_OPENCODE_GO_BASE_URL") ?? "https://opencode.ai/zen/go/v1",
+            api_key: key,
+            model: parts[1].clone(),
+            effort: .Some(if parts.len() > 2 { parts[2].clone() } else { "high" }),
+            max_tokens: 65_536,
+            session_id: id.clone(),
+            max_retries: 5,
+        },
+        workspace: yoke.Workspace {
+            root: root.clone(),
+            home: home.clone(),
+            shell: std.sys.Env.var("YOKE_SHELL") ?? std.sys.Env.var("SHELL") ?? "/bin/bash",
+            session_id: id,
+        },
+        tools: yoke.json_list(tools.definitions),
+        preamble,
+        messages: [],
+        skills,
+    }
+    let code = interruptible(mut session, prompt)
+    yoke.close_processes(mut session.processes)
+    code
+}
+
+/// Runs one turn, which SIGINT, SIGTERM and SIGHUP cancel. Commands run in sessions of their own,
+/// so a signal sent to this program does not reach them.
+fn interruptible(mut session: yoke.Session, prompt: str) -> u8
+    needs { yoke.TurnNeeds, std.sys.Signals, std.sys.Stdio } {
+    // Opened before any task starts, so that every thread leaves these signals to the watcher.
+    let hold = std.sys.Signals.open([.Int, .Term, .Hup]) ?? return run(mut session, prompt)
+    let code = scope {
+        let token = std.tasks.scope_token()
+        let watcher = fork {
+            wait_for_signal()
+            token.cancel()
         }
+        let code = run(mut session, prompt)
+        token.cancel()
+        std.tasks.Task.join_ok(move watcher)
+        code
+    }
+    hold.close() ?? ()
+    code
+}
+
+/// Returns at a signal or once the task is cancelled. A watcher cannot be shared between tasks.
+fn wait_for_signal() needs { std.sys.Signals, std.sys.Poll, std.sys.Clock } {
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) ?? return
+    // `Signals.wait` ignores cancellation, so this polls its descriptor.
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) { wait_readable(fd) ?? () }
+    signals.close() ?? ()
+}
+
+fn wait_readable(fd: std.os.BorrowedFd) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = http.poll.wait_until(mut poll, mut events, .None)?
+}
+
+fn run(mut session: yoke.Session, prompt: str) -> u8 needs { yoke.TurnNeeds, std.sys.Stdio } {
+    try {
+        let answer = yoke.run_turn(mut session, prompt, { e =>
+            if e is .ToolStart { call } { std.sys.Stdio.eprintln("• ${call.name} ${yoke.first_chars(call.arguments, 100)}") }
+        })?
+        say("$answer\n")
+    } catch {
+        yoke.ProviderError.Failed { message } => complain(message),
+        yoke.ProviderError.Cancelled => 130,
     }
 }
 
