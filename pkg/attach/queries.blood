@@ -1,0 +1,155 @@
+namespace attach
+
+priv fn pages(ep: Endpoint,path: str,tree: bool = false) -> Vec<std.json.Value> needs { Socket } fails { Error } {
+    let list: Vec<std.json.Value> = []
+    let suffix: str = ""
+    let seen: Set<str> = Set.new()
+    while true {
+        let response = request(ep,"GET","$path$suffix")?
+        let page = if tree { get(response,"data") } else { response }
+        let items = rows(get(page,if tree { "entries" } else { "data" }))
+        if tree {
+            items.append_move(list)
+            list = items
+        } else { list.append_move(items) }
+        let cursor = field(get(page,"cursor"),"next")
+        if cursor == "" { break }
+        if !seen.insert(cursor.clone()) { fail invalid() }
+        suffix = "&cursor=${escape(cursor)}"
+    }
+    list
+}
+
+priv fn models(s: Session) -> Vec<cli.Model> needs { Socket } fails { Error } {
+    let out: Vec<cli.Model> = []
+    for m in rows(get_data(s.ep,"/model?directory=${escape(s.root)}")?) {
+        out.push(cli.Model { id: field(m,"id"), provider: field(m,"provider"), context: number(m,"contextWindowTokens"), efforts: yoke.str_list(m,"reasoningEfforts") })
+    }
+    out
+}
+
+priv fn mcp_servers(list: std.json.Value) -> Vec<cli.McpServer> {
+    let out: Vec<cli.McpServer> = []
+    for m in rows(list) {
+        let active = get(m,"enabledTools")
+        let enabled = yoke.str_list(m,"enabledTools")
+        let disabled = yoke.str_list(m,"disabledTools")
+        let server = cli.McpServer { name: field(m,"name"), transport: field(m,"transport"), source: yoke.opt_str(m,"sourcePath") ?? field(m,"scope"),
+            enabled: yoke.flag(m,"enabled"), error: field(m,"error") }
+        for t in rows(get(m,"tools")) {
+            let name = field(t,"name")
+            let on = !disabled.contains(name) && (!active.is_array() || enabled.contains(name))
+            server.tools.push(cli.McpTool { name, description: field(t,"description"), enabled: on })
+        }
+        out.push(server)
+    }
+    out
+}
+
+priv fn context(list: std.json.Value) -> Vec<cli.Said> {
+    let out: Vec<cli.Said> = []
+    for v in rows(list) { out.push(cli.Said { by_user: field(v,"role") == "user", text: field(v,"text") }) }
+    out
+}
+
+priv fn calls(s: Session) -> cli.Event needs { Socket } fails { Error } {
+    let out: Vec<cli.ToolCall> = []
+    for v in pages(s.ep,"${s.base}/tool-call?limit=200")? {
+        let args = get(v,"arguments")
+        let item = cli.ToolCall {
+            id: field(v,"id"), name: field(v,"toolName"), arguments: raw(args,"raw"), executed: raw(args,"executed"), result: raw(v,"result"),
+            status: match field(v,"status") { "pending" => .Pending, "ok" => .Ok, "failed" => .Failed, "cancelled" => .Cancelled, _ => .Running },
+            iteration: yoke.opt_u64(v,"iteration"), duration_ms: yoke.opt_u64(get(v,"time"),"durationMs"),
+            before: context(get(v,"context")), after: context(get(v,"afterContext")),
+        }
+        let last = number(get(v,"output"),"latestSeq")
+        let seq: u64 = 0
+        while seq < last {
+            let prev = seq
+            let chunks = get_data(s.ep,"${s.base}/tool-call/${escape(item.id)}/output?afterSeq=$seq&limit=500") ?? break
+            for chunk in rows(chunks) {
+                seq = number(chunk,"seq")
+                item.output.push(cli.OutputChunk { stream: field(chunk,"stream"), text: field(chunk,"text") })
+            }
+            if seq <= prev { break }
+        }
+        out.push(item)
+    }
+    .ToolCalls(out)
+}
+
+priv fn info_lines(s: Session) -> cli.Event needs { Socket } fails { Error } {
+    let v = get_data(s.ep,s.base)?
+    let m = metadata(v)
+    let time = get(v,"time")
+    let tokens = raw(v,"contextWindowTokens")
+    let lines: Vec<cli.InfoLine> = []
+    for pair in [
+        ("Session id",m.id.clone()), ("Title",if m.title == "" { "Untitled session" } else { m.title.clone() }),
+        ("Pinned",if m.pinned { "yes" } else { "no" }), ("Root",m.root.clone()), ("Database",field(v,"databasePath")),
+        ("Provider",m.provider.clone()), ("Model",m.model.clone()), ("Messages","${transcript(s)?.messages.len()}"),
+        ("Conversation entries",raw(get(v,"tree"),"entryCount")), ("Created",field(time,"created")), ("Updated",field(time,"updated")),
+        ("Reasoning effort",m.effort.clone()), ("Context window",if tokens == "" { "unknown" } else { "$tokens tokens" }),
+    ] { lines.push(cli.InfoLine { name: pair.0.clone(), value: if pair.1 == "" { "unknown" } else { pair.1.clone() } }) }
+    .Info(lines)
+}
+
+priv fn query(s: Session,q: cli.Query) -> cli.Event needs { Socket } fails { Error } {
+    let id = escape(s.info.id)
+    match q {
+        .Models => .Models(models(s)?),
+        .Skills => {
+            let list: Vec<cli.Skill> = []
+            for v in rows(get_data(s.ep,"/skill?directory=${escape(s.root)}")?) {
+                list.push(cli.Skill { name: field(v,"name"), description: field(v,"description") })
+            }
+            .Skills(list)
+        },
+        .Tools => {
+            let list: Vec<cli.Tool> = []
+            for v in rows(get_data(s.ep,"/tool?sessionID=$id")?) {
+                list.push(cli.Tool { name: field(v,"name"), source: field(v,"source"), path: field(v,"sourcePath"),
+                    capability: field(v,"capabilityID"), enabled: yoke.flag(v,"enabled") })
+            }
+            .Tools(list)
+        },
+        .Mcp { tools } => .Mcp(mcp_servers(get_data(s.ep,"${s.base}/mcp?includeTools=$tools&includeDisabledTools=$tools")?)),
+        .Tree => {
+            let list: Vec<cli.TreeEntry> = []
+            for v in pages(s.ep,"${s.base}/tree?limit=200",true)? {
+                list.push(cli.TreeEntry { id: field(v,"id"), parent: field(v,"parentID"), kind: field(v,"kind"), text: field(v,"preview"),
+                    label: field(v,"label"), active: yoke.flag(v,"active"), current: yoke.flag(v,"current") })
+            }
+            .Tree(list)
+        },
+        .Info => info_lines(s)?,
+        .ToolCalls => calls(s)?,
+        .Processes => {
+            let list: Vec<cli.Process> = []
+            for v in rows(get_data(s.ep,"/process?sessionID=$id&limit=200")?) {
+                let out = get(v,"output")
+                list.push(cli.Process { session: number(v,"runtimeSessionID"), pid: number(v,"pid"), command: field(v,"command"), cwd: field(v,"cwd"),
+                    tty: yoke.flag(v,"tty"), status: match field(v,"status") { "exited" => .Exited, "failed" => .Failed, _ => .Running },
+                    started: field(v,"startedAt"), elapsed_ms: number(v,"elapsedMs"), exit_code: get(v,"exitCode").as_i64(),
+                    tail: field(out,"tail"), total_bytes: number(out,"originalBytes"), kept_bytes: number(out,"retainedBytes") })
+            }
+            .Processes(list)
+        },
+        .AgentRuns => {
+            let list: Vec<cli.AgentRun> = []
+            for v in rows(get_data(s.ep,"/agent-run?sessionID=$id")?) {
+                list.push(cli.AgentRun { agent: field(v,"agentId"), name: field(v,"name"), model: field(v,"model"), status: field(v,"status"),
+                    observation: field(v,"observation"), last_tool: field(v,"lastToolName"), started: field(v,"startedAt"), tools: yoke.opt_u64(get(v,"typedUsage"),"toolUses") })
+            }
+            .AgentRuns(list)
+        },
+        .Sessions { search, all } => {
+            let path: str = "/session?limit=200"
+            if !all { path.push("&directory=${escape(s.root)}") }
+            if search != "" { path.push("&search=${escape(search)}") }
+            let list: Vec<cli.SessionInfo> = []
+            for v in pages(s.ep,path)? { list.push(metadata(v)) }
+            .Sessions(list)
+        },
+    }
+}

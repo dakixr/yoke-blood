@@ -1,0 +1,45 @@
+namespace attach
+
+priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+test "the queue editor preserves uploads, tags skills and does not resume a hold" {
+    let v = json(r#"{"revision":7,"items":[{"id":"a","prompt":{"text":"before","attachments":[{"type":"file","uri":"saved"}]}},{"id":"b","prompt":{"text":"remove"}}]}"#)
+    let list: Vec<cli.QueueItem> = [cli.QueueItem { id: "a", text: "/skill demo", paused: true, steering: true }]
+    assert (try queue_edit(v,list,6)).is_err()
+    let patch = json(queue_edit(v,list,7) ?? "")
+    assert !yoke.flag(patch,"resume",true)
+    let ops = rows(get(patch,"operations"))
+    assert ops.len() == 5
+    assert field(ops[0],"op") == "remove" && field(ops[0],"id") == "b"
+    let p = get(ops[2],"prompt")
+    assert field(p,"skill") == "demo"
+    assert field(rows(get(p,"attachments"))[0],"uri") == "saved"
+    assert field(ops[3],"delivery") == "steer"
+    assert yoke.flag(ops[4],"paused")
+    assert get(json(prompt("/skill demo","[]",false,false)),"skill").is_null()
+}
+
+test "transcript keeps interruptions and separates answers by input" {
+    let t = Transcript {}
+    for m in rows(json(r#"[{"type":"user","inputID":"a"},{"type":"assistant","content":[{"type":"text","text":"one"}]},{"type":"control","control":"interrupted"},{"type":"user","inputID":"b"},{"type":"assistant","phase":"commentary","content":[{"type":"text","text":"partial"}]},{"type":"assistant","content":[{"type":"text","text":"two"}]}]"#)) {
+        add_message(mut t,m)
+    }
+    assert t.messages.len() == 6 && t.messages[2].kind == .Interrupted
+    assert t.answers.lookup("a") == .Some("one") && t.answers.lookup("b") == .Some("two")
+}
+
+test "stream chunks may split an event inside a scalar" {
+    let s = Stream {}
+    let bytes = std.bytes.of_str("data: {\"type\":\"session.notice\",\"data\":{\"message\":\"αβ\"}}\r\n\r\n")
+    for i in 0..bytes.len() {
+        assert (try feed(mut s,bytes.view_of()[i..i+1])).is_ok()
+    }
+    assert s.pending.len() == 1
+    assert field(get(s.pending[0],"data"),"message") == "αβ"
+    assert escape("x /α&") == "x%20%2F%CE%B1%26"
+}
+
+test "provider warnings include the affected model and retry timing" {
+    let data = json(r#"{"provider":"p","model":"m","attempt":1,"max_retries":3,"wait_seconds":90}"#)
+    assert provider_message("session.provider.rate_limited",data) == "p:m rate limited; retry 1/3; waiting 1.5 min"
+}

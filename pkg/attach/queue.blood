@@ -1,0 +1,99 @@
+namespace attach
+
+priv fn upload(s: Session,path: str) -> str needs { Needs } fails { Error } {
+    let names = path.split("/")
+    let name = names.get_cloned(names.len().saturating_sub(1)) ?? fail invalid()
+    let lower = name.lower()
+    let mime = if lower.ends_with(".png") { "image/png" } else if lower.ends_with(".webp") { "image/webp" }
+        else if lower.ends_with(".bmp") { "image/bmp" } else if lower.ends_with(".tif") || lower.ends_with(".tiff") { "image/tiff" }
+        else if lower.ends_with(".gif") { "image/gif" } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { "image/jpeg" }
+        else { "application/octet-stream" }
+    let stat = std.sys.Fs.stat(path) ?? fail Error { text: "Cannot read image: $path" }
+    if !(stat.kind is .File) || stat.len > 20_971_520 { fail Error { text: "Expected an image file of at most 20 MiB." } }
+    let bytes = std.sys.Fs.read(path) ?? fail Error { text: "Cannot read image: $path" }
+    if bytes.len() > 20_971_520 { fail Error { text: "Image exceeds the 20 MiB upload limit." } }
+    let boundary = "yoke-${s.owner}"
+    let body = std.bytes.Bytes.new()
+    let safe = name.replace("\r","%0D").replace("\n","%0A").replace("\"","%22")
+    body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$safe\"\r\nContent-Type: $mime\r\n\r\n")
+    body.push_bytes(bytes)
+    body.push_str("\r\n--$boundary--\r\n")
+    let response = fetch(s.ep,"POST","/upload?sessionID=${escape(s.info.id)}",body.view_of(),"multipart/form-data; boundary=$boundary")?
+    let uri = field(get(response,"data"),"uri")
+    if uri == "" { fail invalid() }
+    yoke.Obj.new().str("type","file").str("uri",uri).str("name",name).str("mime",mime).str("imageProjection","cli").done()
+}
+
+priv fn prompt(text: str,attachments: str,continuation: bool,interactive: bool) -> str {
+    let obj = yoke.Obj.new().str("text",text).raw("attachments",attachments).bool("continuation",continuation)
+    let line = text.trim()
+    if interactive && line.len() >= 7 && std.text.ascii_lower_str(line).starts_with("/skill ") {
+        let name = line[7..line.len()].trim()
+        if name != "" && !name.contains(" ") { obj = obj.str("skill",name) }
+    }
+    obj.done()
+}
+
+priv fn submit(mut s: Session,id: str,text: str,images: Vec<str>,delivery: cli.Delivery) needs { Needs } fails { Error } {
+    let files: Vec<str> = []
+    for path in images { files.push(upload(s,path)?) }
+    let content = prompt(text,yoke.json_list(files),false,!s.headless)
+    let body = yoke.Obj.new().str("id",id).str("clientID",s.owner).str("delivery",if delivery == .Steer { "steer" } else { "queue" })
+        .bool("resume",true).raw("prompt",content).done()
+    // Install the upload references and consume this draft at one revision.
+    // Steering still uses /prompt so the daemon interrupts its predecessor.
+    if images.len() > 0 && !s.headless && delivery == .Queue {
+        let path = "${s.base}/queue"
+        let q = get_data(s.ep,path)?
+        let patch = yoke.Obj.new().raw("expectedRevision",get(q,"revision").encode()).raw("operations","[]")
+            .raw("admissions","[$body]").bool("resume",true)
+        if yoke.str_list(q,"pendingImages") == images { patch = patch.raw("pendingImages","[]") }
+        let _ = request(s.ep,"PATCH",path,patch.done())?
+        return
+    }
+    let path = "${s.base}/prompt"
+    // A prompt is the only mutation whose identity is safe to replay.
+    if (try request(s.ep,"POST",path,body)) is .Err(e) {
+        if !e.lost && e.code != "client_not_attached" { fail e }
+        sync(mut s,.None)?
+        let _ = request(s.ep,"POST",path,body)?
+    }
+    if images.len() > 0 && !s.headless {
+        if (try save_images(s,[],images)) is .Err(e) { s.out.push(.Warning(e.text)) }
+    }
+}
+
+priv fn op(kind: str,id: str) -> yoke.Obj { yoke.Obj.new().str("op",kind).str("id",id) }
+
+priv fn queue_edit(current: std.json.Value,items: Vec<cli.QueueItem>,revision: u64) -> str fails { Error } {
+    if number(current,"revision") != revision { fail Error { text: "Queue changed.", code: "queue_revision_conflict" } }
+    let ops: Vec<str> = []
+    let prompts: Map<str,std.json.Value> = Map.new()
+    for old in rows(get(current,"items")) {
+        let id = field(old,"id")
+        if !items.any({ i => i.id == id }) { ops.push(op("remove",id).done()) }
+        prompts.insert(id,get(old,"prompt"))
+    }
+    let prev: str = ""
+    for i in items {
+        let old = prompts.lookup(i.id) ?? fail invalid()
+        let files = get(old,"attachments")
+        let updated = prompt(i.text,if files.is_array() { files.encode() } else { "[]" },yoke.flag(old,"continuation"),true)
+        if prev == "" { ops.push(op("moveToStart",i.id).done()) }
+        else { ops.push(op("moveAfter",i.id).str("afterID",prev).done()) }
+        ops.push(op("update",i.id).raw("prompt",updated).done())
+        ops.push(op("setDelivery",i.id).str("delivery",if i.steering { "steer" } else { "queue" }).done())
+        ops.push(op("setPaused",i.id).bool("paused",i.paused).done())
+        prev = i.id.clone()
+    }
+    yoke.Obj.new().raw("expectedRevision","$revision").raw("operations",yoke.json_list(ops)).bool("resume",false).done()
+}
+
+priv fn save_images(s: Session,images: Vec<str>,consumed: Vec<str> = []) needs { Socket } fails { Error } {
+    let path = "${s.base}/queue"
+    let current = get_data(s.ep,path)?
+    if consumed.len() > 0 && yoke.str_list(current,"pendingImages") != consumed { return }
+    let body = yoke.Obj.new().raw("expectedRevision",get(current,"revision").encode()).raw("operations","[]")
+        .raw("pendingImages",std.json.encode(images)).bool("resume",false).done()
+    let _ = request(s.ep,"PATCH",path,body)?
+}

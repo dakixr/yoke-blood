@@ -1,0 +1,19 @@
+namespace attach
+
+priv fn get(v: std.json.Value,k: str) -> std.json.Value {
+    match v.get_view(k) { .Some(x) => x.to_owned(), .None => .Null }
+}
+priv fn field(v: std.json.Value,k: str) -> str { yoke.opt_str(v,k) ?? "" }
+priv fn number(v: std.json.Value,k: str) -> u64 { yoke.opt_u64(v,k) ?? 0 }
+priv fn raw(v: std.json.Value,k: str) -> str {
+    let x = v.get_view(k) ?? return ""
+    if x.is_null() { return "" }
+    x.as_str() ?? x.encode()
+}
+priv fn rows(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+    out
+}
+priv fn nullable(s: str) -> str { if s == "" { "null" } else { std.json.encode(s) } }
+

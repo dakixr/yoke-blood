@@ -1,0 +1,194 @@
+namespace attach
+
+priv fn runtime(mut s: Session,v: std.json.Value) needs { std.sys.Clock } {
+    s.revision = number(v,"revision")
+    s.view.state = match field(v,"state") {
+        "running" => .Running, "stopping" => .Stopping, "waiting_input" => .WaitingInput, "error" => .Error, _ => .Idle,
+    }
+    let id = field(v,"inputID")
+    if s.view.input != id { s.view.prompt = s.prompts.lookup(id) ?? "" }
+    s.view.input = id
+    s.view.activity = field(v,"activity")
+    let now = std.sys.Clock.wall().ns
+    let started = std.time.parse_rfc3339(field(v,"startedAt")) ?? std.time.Timestamp { ns: now }
+    s.started_ns = started.ns
+    s.view.elapsed_ms = if started.ns > 0 && now > started.ns { (now-started.ns).to_u64()/1_000_000 } else { 0 }
+}
+
+priv fn queue(v: std.json.Value) -> cli.Queue {
+    let q = cli.Queue { revision: number(v,"revision") }
+    for i in rows(get(v,"items")) {
+        q.items.push(cli.QueueItem { id: field(i,"id"), text: field(get(i,"prompt"),"text"), steering: field(i,"delivery") == "steer",
+            paused: yoke.flag(i,"paused"), pause_cause: field(i,"pauseCause") })
+    }
+    q
+}
+
+priv fn reload_queue(mut s: Session) needs { Socket,std.sys.Clock } fails { Error } {
+    let q = get_data(s.ep,"${s.base}/queue")?
+    let now = std.sys.Clock.wall().ns
+    if s.started_ns > 0 && now > s.started_ns { s.view.elapsed_ms = (now-s.started_ns).to_u64()/1_000_000 }
+    s.queue_dirty = false
+    s.view.queue = queue(q)
+    s.view.held = field(get(q,"held"),"reason")
+    s.out.push(.View(s.view.clone()))
+}
+
+priv fn snapshot(mut s: Session) needs { Needs } fails { Error } {
+    let live = get_data(s.ep,"${s.base}/input?live=true")?
+    s.prompts = Map.new()
+    for i in rows(get(live,"inputs")) { s.prompts.insert(field(i,"id"),field(i,"prompt")) }
+    let active = get(get_data(s.ep,"/session/active")?,s.info.id)
+    runtime(mut s,active)
+    s.view.prompt = s.prompts.lookup(s.view.input) ?? ""
+    reload_queue(mut s)?
+}
+
+priv fn human_request(mut s: Session,kind: str,v: std.json.Value) {
+    let id = field(v,"id")
+    if id == "" || s.pending.contains(id) { return }
+    s.pending.push(id.clone())
+    if kind == "permission" {
+        s.out.push(.Permission(cli.PermissionRequest { id, permission: field(v,"permission"), message: field(v,"message"), tool: field(get(v,"toolCall"),"title") }))
+    } else {
+        s.out.push(.Question(cli.QuestionRequest { id, question: field(v,"question"), options: yoke.str_list(v,"options"), multiple: yoke.flag(v,"multiple") }))
+    }
+}
+
+priv fn human(mut s: Session) needs { Socket } fails { Error } {
+    let active: Vec<str> = []
+    for kind in ["permission","question"] {
+        if !yoke.flag(s.features,"${kind}s") { continue }
+        for v in rows(get_data(s.ep,"${s.base}/$kind")?) {
+            active.push(field(v,"id"))
+            human_request(mut s,kind,v)
+        }
+    }
+    for id in s.pending { if !active.contains(id) { s.out.push(.RequestClosed { id: id.clone() }) } }
+    s.pending = active
+}
+
+priv fn provider_message(kind: str,p: std.json.Value) -> str {
+    let source = "${yoke.opt_str(p,"provider") ?? "provider"}:${yoke.opt_str(p,"model") ?? "model"}"
+    if kind == "session.provider.recovered" {
+        let n = number(p,"attempts")
+        return if n > 0 { "$source recovered after $n retry(s)." } else { "$source recovered." }
+    }
+    let label = if kind.ends_with("rate_limited") { "rate limited" } else { "retrying" }
+    let retry: str = "retry scheduled"
+    if yoke.opt_u64(p,"attempt") is .Some(attempt) {
+        retry = "retry $attempt"
+        if yoke.opt_u64(p,"max_retries") is .Some(limit) { retry.push("/$limit") }
+    }
+    let wait: str = "waiting"
+    if get(p,"wait_seconds").as_f64() is .Some(n) {
+        if n <= 0.0 { wait = "retrying now" }
+        else if n >= 60.0 { wait = "waiting ${std.text.fmt_f64_fixed_ties_even(n/60.0,1)} min" }
+        else { wait = "waiting ${std.text.fmt_f64_fixed_ties_even(n,1)}s" }
+    }
+    let message = cli.shorten(field(p,"message"),180)
+    let line = "$source $label; $retry; $wait"
+    if message != "" { line.push("; $message") }
+    line
+}
+
+priv fn progress(kind: str,p: std.json.Value) -> Option<cli.TurnEvent> {
+    let call = field(p,"tool_call_id")
+    match kind {
+        "session.model.started" => .Some(.ModelStarted),
+        "session.model.ended" => .Some(.ModelEnded),
+        "session.message.updated" if field(p,"phase") == "commentary" => .Some(.Commentary(field(p,"content"))),
+        "session.tool.started" => .Some(.ToolStarted { id: call, name: field(p,"tool_name"), arguments: raw(p,"tool_arguments") }),
+        "session.tool.delta" => .Some(.ToolOutput { id: call, stream: field(p,"stream"), text: field(p,"delta") }),
+        "session.tool.ended" => {
+            let result = raw(p,"result")
+            .Some(.ToolEnded { id: call, ok: yoke.flag(p,"ok"), result: if result != "" { result } else { raw(p,"output") } })
+        },
+        "session.context.updated" => .Some(.ContextUsed(usage(p))),
+        "session.provider.retry" | "session.provider.rate_limited" => .Some(.ProviderRetry { text: provider_message(kind,p), limited: kind.ends_with("rate_limited") }),
+        "session.provider.recovered" => .Some(.ProviderRecovered { text: provider_message(kind,p) }),
+        "session.compaction.summary.started" => .Some(.CompactionStarted { tokens: number(p,"estimated_input_tokens") }),
+        "session.compaction.summary.ended" => .Some(.CompactionEnded { ok: yoke.flag(p,"ok"), seconds: raw(p,"duration_seconds"), chars: number(p,"response_chars"), error: field(p,"error") }),
+        "session.context.compacted" => .Some(.ContextCompacted(cli.Compaction { reason: field(p,"reason"), before: number(p,"input_tokens"), after: number(p,"compacted_input_tokens") })),
+        _ => .None,
+    }
+}
+
+priv fn changed(mut s: Session,p: std.json.Value,id: str) needs { Needs } fails { Error } {
+    let phase = field(p,"phase")
+    if phase == "settled" || phase == "removed" {
+        // A queue refresh may precede the idle runtime event. Never resurrect
+        // the retired input after the UI has removed its steering fence.
+        if s.view.input == id {
+            s.view.input = ""
+            s.view.prompt = ""
+        }
+        let _ = s.prompts.remove(id)
+        let outcome = field(p,"outcome")
+        if outcome != "failed" && (phase != "removed" || s.headless) {
+            let done = outcome == "completed"
+            let answer = if done { transcript(s)?.answers.lookup(id) ?? "" } else { "" }
+            s.out.push(.Settled { input: id.clone(), outcome: if done { .Completed } else { .Stopped }, text: answer })
+        }
+    } else {
+        s.prompts.insert(id.clone(),field(p,"prompt"))
+        if s.view.input == id { s.view.prompt = field(p,"prompt") }
+    }
+    s.queue_dirty = true
+}
+
+priv fn consume(mut s: Session,e: std.json.Value) needs { Needs } fails { Error } {
+    let seq = number(get(e,"durable"),"seq")
+    if seq != 0 && seq <= s.cursor { return }
+    let session_id = field(e,"sessionID")
+    if session_id != "" && session_id != s.info.id { return }
+    let kind = field(e,"type")
+    let p = get(e,"data")
+    let id = field(p,"inputID")
+    match kind {
+        "server.resyncRequired" => fail offline(),
+        "session.active.changed" => {
+            if number(p,"revision") > s.revision {
+                runtime(mut s,p)
+                s.out.push(.View(s.view.clone()))
+            }
+        },
+        "session.input.changed" => changed(mut s,p,id)?,
+        "session.queue.updated" | "session.queue.held" => { s.queue_dirty = true },
+        "session.selection.changed" | "session.updated" => refresh(mut s)?,
+        "session.runtime.failed" => {
+            if id == "" { s.out.push(.Warning(field(p,"error"))) }
+            else { s.out.push(.Settled { input: id, outcome: .Failed, text: field(p,"error") }) }
+        },
+        "session.compaction.failed" if s.compacting => {
+            s.compacting = false
+            s.out.push(.Failed { request: .Compact, text: field(p,"error") })
+        },
+        "session.compaction.ended" if s.compacting && seq > 0 => {
+            s.compacting = false
+            s.out.push(.Compacted(cli.Compaction { reason: if yoke.flag(p,"compacted") { "manual" } else { "none" },
+                before: number(p,"inputTokens"), after: number(p,"compactedInputTokens") }))
+        },
+        "session.permission.requested" => human_request(mut s,"permission",p),
+        "session.question.requested" => human_request(mut s,"question",p),
+        "session.permission.resolved" | "session.question.resolved" => {
+            let request = field(p,"requestID")
+            s.pending.retain({ x => x != request })
+            s.out.push(.RequestClosed { id: request })
+        },
+        "session.notice" => s.out.push(.Notice(field(p,"message"))),
+        "session.warning" | "session.error" => s.out.push(.Warning(field(p,"message"))),
+        _ => {
+            if progress(kind,p) is .Some(event) {
+                let input = if id == "" { s.view.input.clone() } else { id }
+                if event is .ContextUsed(ctx) { s.info.usage = .Some(ctx) }
+                if input != "" { s.out.push(.Turn { input, event }) }
+                else if event is .ContextUsed(c) {
+                    s.info.usage = .Some(c)
+                    s.out.push(.Session(s.info.clone()))
+                }
+            }
+        },
+    }
+    if seq > 0 { s.cursor = seq }
+}

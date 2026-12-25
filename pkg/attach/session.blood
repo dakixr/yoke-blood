@@ -1,0 +1,226 @@
+namespace attach
+
+pub struct Options {
+    endpoint: Endpoint
+    directory: str
+    /// Resume requires an existing session. session_id may also create a named one.
+    resume: str = ""
+    session_id: str = ""
+    relocate: str = ""
+    fork_from: str = ""
+    provider: str = ""
+    model: str = ""
+    effort: str = ""
+    skills: Vec<str> = []
+}
+
+priv bundle Needs = { Socket, Discovery, std.sys.Clock, std.sys.Fs }
+priv struct Session {
+    initial: Options
+    ep: Endpoint
+    owner: str
+    env: Vec<(str,str)>
+    root: str
+    headless: bool
+    base: str = ""
+    info: cli.SessionInfo = cli.SessionInfo { id: "" }
+    stream: Stream = Stream {}
+    cursor: u64 = 0
+    revision: u64 = 0
+    started_ns: i64 = 0
+    view: cli.View = cli.View {}
+    prompts: Map<str,str> = Map.new()
+    pending: Vec<str> = []
+    out: Vec<cli.Event> = []
+    features: std.json.Value = .Null
+    compacting: bool = false
+    queue_dirty: bool = false
+}
+
+priv fn client(s: Session) -> str {
+    let vars = yoke.Obj.new()
+    for pair in s.env { vars = vars.str(pair.0,pair.1) }
+    yoke.Obj.new().str("owner",s.owner).str("kind","cli").str("mode","full-access").str("cwd",s.root).raw("env",vars.done()).done()
+}
+
+priv fn discover(mut s: Session) needs { Needs } fails { Error } {
+    s.ep = Discovery.resolve(s.ep)
+    let caps = get_data(s.ep,"/capabilities")?
+    s.features = get(caps,"features")
+    for k in ["inputLifecycle","globalEvents","promptAdmission","steering","queueEditor"] {
+        if field(caps,"protocolVersion") != "3" || !yoke.flag(s.features,k) {
+            fail Error { text: "Incompatible daemon. Upgrade and restart the daemon." }
+        }
+    }
+}
+
+priv fn detach(mut s: Session) needs { Socket } {
+    close_stream(mut s.stream)
+    // Best effort on shutdown. A restarted daemon has already lost this attachment.
+    if s.base != "" { let _ = request(s.ep,"DELETE","${s.base}/client?owner=${s.owner}") ?? return }
+}
+
+priv fn usage(v: std.json.Value) -> cli.ContextUse {
+    cli.ContextUse { percent: std.num.min(number(v,"usage_percent"),100), input: number(v,"input_tokens"),
+        output: number(v,"output_tokens"), reasoning: number(v,"reasoning_tokens"), limit: yoke.opt_u64(v,"max_total_tokens") ?? number(v,"max_tokens") }
+}
+
+priv fn metadata(v: std.json.Value) -> cli.SessionInfo {
+    let sel = get(v,"selection")
+    let ctx = get(v,"contextUsage")
+    cli.SessionInfo { id: field(v,"id"), title: field(v,"title"), root: field(get(v,"location"),"directory"),
+        pinned: yoke.flag(v,"pinned"), provider: field(sel,"provider"), model: field(sel,"model"),
+        effort: field(sel,"reasoningEffort"), snippet: field(v,"searchSnippet"),
+        usage: if ctx.is_object() { .Some(usage(ctx)) } else { .None } }
+}
+
+priv fn refresh(mut s: Session) needs { Socket } fails { Error } {
+    let info = metadata(get_data(s.ep,s.base)?)
+    if info.id != s.info.id { fail invalid() }
+    if info.provider != s.info.provider || info.model != s.info.model {
+        let catalog = models(s) ?? []
+        for m in catalog {
+            if m.provider == info.provider && m.id == info.model { info.efforts = m.efforts.clone() }
+        }
+    } else { info.efforts = s.info.efforts.clone() }
+    s.info = info
+    s.out.push(.Session(s.info.clone()))
+}
+
+priv fn selection(provider: str, model: str, effort: str) -> str {
+    yoke.Obj.new().raw("provider",nullable(provider)).raw("model",nullable(model)).raw("reasoningEffort",nullable(effort)).done()
+}
+
+// Validate strict selections before creating a durable copy.
+priv fn validate_fork(s: Session,o: Options) needs { Socket } fails { Error } {
+    let provider = o.provider.clone()
+    let model = o.model.clone()
+    if model == "" && s.headless {
+        let saved = metadata(get_data(s.ep,"/session/${escape(o.fork_from)}")?)
+        provider = saved.provider.clone()
+        model = saved.model.clone()
+    }
+    if model == "" { return }
+    let choices = rows(get_data(s.ep,"/model?directory=${escape(s.root)}&provider=${escape(provider)}")?)
+    for m in choices {
+        if field(m,"id") != model { continue }
+        if o.effort != "" && !yoke.str_list(m,"reasoningEfforts").contains(o.effort) {
+            fail Error { text: "Unsupported thinking effort '${o.effort}' for $provider:$model." }
+        }
+        return
+    }
+    if choices.len() > 0 { fail Error { text: "Unknown model '$model' for provider '$provider'." } }
+}
+
+priv fn open_session(mut s: Session,o: Options,reason: cli.Opening) needs { Needs } fails { Error } {
+    let id = if o.resume != "" { o.resume.clone() } else { o.session_id.clone() }
+    let opening = reason
+    if o.relocate != "" {
+        if id == "" || o.fork_from != "" { fail Error { text: "--relocate requires an explicit session ID." } }
+        let _ = request(s.ep,"POST","/session/${escape(id)}/relocate",yoke.Obj.new().str("directory",o.relocate).done())?
+    }
+    if id != "" && o.fork_from == "" {
+        match (try get_data(s.ep,"/session/${escape(id)}")) {
+            .Ok(saved) => {
+                s.root = field(get(saved,"location"),"directory")
+                opening = .Resumed
+            },
+            .Err(e) => { if o.resume != "" || e.code != "session_not_found" { fail e } },
+        }
+    }
+    let loc = yoke.Obj.new().str("directory",s.root).done()
+    if o.fork_from != "" {
+        validate_fork(s,o)?
+        let fork_body = yoke.Obj.new().raw("location",loc)
+        if id != "" { fork_body = fork_body.str("id",id) }
+        let forked = request(s.ep,"POST","/session/${escape(o.fork_from)}/fork",fork_body.done())?
+        id = field(get(forked,"data"),"id")
+        if id == "" { fail invalid() }
+    }
+    let body = yoke.Obj.new().raw("location",loc).raw("client",client(s)).bool("startup",true).bool("headless",s.headless)
+        .raw("skills",std.json.encode(o.skills)).raw("selection",selection(o.provider,o.model,o.effort))
+    if id != "" { body = body.str("id",id) }
+    let page = request(s.ep,"POST","/session",body.done())?
+    s.info = metadata(get(page,"data"))
+    if s.info.id == "" || (id != "" && s.info.id != id) { fail invalid() }
+    s.base = "/session/${escape(s.info.id)}"
+    let catalog = models(s) ?? []
+    for m in catalog {
+        if m.provider == s.info.provider && m.id == s.info.model { s.info.efforts = m.efforts.clone() }
+    }
+    sync(mut s,.Some(opening))?
+    for w in yoke.str_list(get(page,"startup"),"warnings") { s.out.push(.Warning(w.clone())) }
+}
+
+priv struct Transcript {
+    messages: Vec<cli.Message> = []
+    answers: Map<str,str> = Map.new()
+    input: str = ""
+    seq: u64 = 0
+}
+
+priv fn add_message(mut t: Transcript,v: std.json.Value) {
+    let kind = field(v,"type")
+    if kind == "control" {
+        if field(v,"control") == "interrupted" { t.messages.push(cli.Message { kind: .Interrupted }) }
+        return
+    }
+    if kind == "tool" {
+        t.messages.push(cli.Message { kind: .ToolResult, text: raw(v,"result") })
+        return
+    }
+    if kind != "assistant" && kind != "user" { return }
+    let m = cli.Message { kind: if kind == "user" { .User } else if field(v,"phase") == "commentary" { .Commentary } else { .Assistant } }
+    for p in rows(get(v,"content")) {
+        if field(p,"type") == "text" { m.text.push(field(p,"text")) }
+    }
+    for c in rows(get(v,"toolCalls")) { m.calls.push(cli.ToolRequest { name: field(c,"name"), arguments: raw(c,"arguments") }) }
+    if m.kind == .User { t.input = field(v,"inputID") }
+    if m.kind == .Assistant && m.calls.len() == 0 { t.answers.insert(t.input.clone(),m.text.clone()) }
+    t.messages.push(m)
+}
+
+priv fn transcript(s: Session) -> Transcript needs { Socket } fails { Error } {
+    let t = Transcript {}
+    let suffix: str = ""
+    let seen: Set<str> = Set.new()
+    while true {
+        let page = request(s.ep,"GET","${s.base}/message?order=asc&limit=200$suffix")?
+        for v in rows(get(page,"data")) { add_message(mut t,v) }
+        t.seq = number(page,"snapshotSeq")
+        let cursor = field(get(page,"cursor"),"next")
+        if cursor == "" { break }
+        let next = "&cursor=${escape(cursor)}"
+        if !seen.insert(cursor.clone()) { fail invalid() }
+        suffix = next
+    }
+    t
+}
+
+priv fn sync(mut s: Session,opening: Option<cli.Opening>) needs { Needs } fails { Error } {
+    close_stream(mut s.stream)
+    if opening.is_none() {
+        discover(mut s)?
+        let _ = request(s.ep,"PUT","${s.base}/client",client(s))?
+    }
+    s.stream = subscribe(s.ep,"/event?sessionID=${escape(s.info.id)}&client=${s.owner}")?
+    errdefer { close_stream(mut s.stream) }
+    if opening is .Some(reason) {
+        let t = transcript(s)?
+        s.cursor = t.seq
+        let images = yoke.str_list(get_data(s.ep,"${s.base}/queue")?,"pendingImages")
+        s.out.push(.Opened { session: s.info.clone(), messages: t.messages, images, reason })
+    } else {
+        while true {
+            let prev = s.cursor
+            let page = request(s.ep,"GET","${s.base}/history?after=$prev&limit=200")?
+            for e in rows(get(page,"data")) { consume(mut s,e)? }
+            if !yoke.flag(page,"hasMore") { break }
+            if prev == s.cursor { fail invalid() }
+        }
+        refresh(mut s)?
+    }
+    snapshot(mut s)?
+    human(mut s)?
+}
+

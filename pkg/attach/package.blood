@@ -1,0 +1,16 @@
+Package {
+    name: "attach"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: ["ya_*"]
+        linux: Link { c_sources: ["socket.c"], c_flags: ["-std=gnu11", "-Wall", "-Wextra"] }
+        macos: Link { c_sources: ["socket.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+    }
+    deps: [
+        Dep { name: "cli", caps: [.Clock, .Env, .Fs, .Process, .Random], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "yoke", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,195 @@
+namespace attach
+
+@derive(Copy) priv struct Inbox { waker: Option<terminal.Waker> = .None }
+
+priv layer Bridge(events: view std.sync.Channel<Vec<cli.Event>>,requests: view std.sync.Channel<cli.Request>, move state: std.sync.Shared<std.sync.Mutex<Inbox>>, writer: i32): cli.Backend needs { Socket } {
+    fn attach(waker: terminal.Waker) { Shared.with_mutex(state, { mut box => box.waker = .Some(waker) }) }
+    fn poll() -> Vec<cli.Event> {
+        let out: Vec<cli.Event> = []
+        while true {
+            let .Ok(batch) = events.try_recv() else { break }
+            out.append_move(batch)
+        }
+        out
+    }
+    fn send(request: cli.Request) {
+        let _ = requests.try_send(request.clone())
+        Socket.wake(writer)
+    }
+}
+
+priv fn publish(mut s: Session,state: std.sync.Shared<std.sync.Mutex<Inbox>>,events: std.sync.Channel<Vec<cli.Event>>) needs { terminal.TermWakeSys } {
+    if s.out.len() == 0 { return }
+    let _ = events.try_send(std.mem.replace(mut s.out,[]))
+    let waker = Shared.with_mutex(state,{ mut box => box.waker })
+    if waker is .Some(w) { let _ = w.wake() }
+}
+
+priv fn start(mut s: Session,o: Options,choose: bool) needs { Needs } fails { Error } {
+    discover(mut s)?
+    if choose {
+        s.stream = subscribe(s.ep,"/daemon/lease?client=${s.owner}")?
+        return
+    }
+    let lease = subscribe(s.ep,"/daemon/lease?client=${s.owner}")?
+    defer { close_stream(mut lease) }
+    open_session(mut s,o,if o.resume != "" || o.fork_from != "" { .Resumed } else { .Started })?
+}
+
+priv fn read_events(mut s: Session,commands: i32,timeout: i32) needs { Needs } fails { Error } {
+    if s.stream.pending.len() == 0 { read_stream(mut s.stream,commands,timeout)? }
+    for event in std.mem.replace(mut s.stream.pending,[]) { consume(mut s,event)? }
+    // A single admission can deliver several input transitions and queue
+    // notifications together. Commit their cursor before fetching the view.
+    if s.queue_dirty { reload_queue(mut s)? }
+}
+
+priv fn worker(o: Options,env: Vec<(str,str)>,owner: str,choose: bool,commands: i32,requests: std.sync.Channel<cli.Request>,state: std.sync.Shared<std.sync.Mutex<Inbox>>,events: std.sync.Channel<Vec<cli.Event>>) -> u8 needs { Needs,terminal.TermWakeSys } {
+    let s = Session { initial: o.clone(), env: env.clone(), ep: o.endpoint.clone(), root: o.directory.clone(), owner: owner.clone(), headless: false }
+    defer { detach(mut s) }
+    if (try start(mut s,o,choose)) is .Err(e) {
+        s.out.push(.Failed { request: .OpenSession { id: o.resume.clone() }, text: e.text })
+        publish(mut s,state,events)
+        return 1
+    }
+    let connected = true
+    while true {
+        publish(mut s,state,events)
+        match requests.try_recv() {
+            .Ok(.Detach) => return 0,
+            .Ok(r) => {
+                if !connected {
+                    s.out.push(.Failed { request: r, text: "Daemon disconnected." })
+                } else if (try handle(mut s,r)) is .Err(e) {
+                    if e.code == "queue_revision_conflict" && r is .SaveQueue { .. } {
+                        match (try reload_queue(mut s)) {
+                            .Ok(_) => s.out.push(.QueueConflict),
+                            .Err(problem) => s.out.push(.Failed { request: r, text: problem.text }),
+                        }
+                    } else { s.out.push(.Failed { request: r, text: e.text }) }
+                    if e.lost { close_stream(mut s.stream) }
+                }
+                continue
+            },
+            .Err(.Closed) => return 0,
+            .Err(_) => {},
+        }
+        if connected {
+            if s.stream.fd < 0 || (try read_events(mut s,commands,-1)).is_err() {
+                connected = false
+                close_stream(mut s.stream)
+                s.out.push(.Connected(false))
+            }
+        } else {
+            let _ = Socket.wait(-1,commands,500)
+            let result = if s.base == "" { try start(mut s,o,true) } else { try sync(mut s,.None) }
+            if result.is_ok() {
+                connected = true
+                s.out.push(.Connected(true))
+            }
+        }
+    }
+    0
+}
+
+priv fn identity() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16) ?? return ""
+    std.enc.hex_str(bytes)
+}
+
+/// Runs cli.run_ui with a task owning the attachment and the SSE cursor.
+pub fn interactive(options: Options,setup: cli.Setup) -> u8 needs {
+    Socket, Discovery, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process,
+    std.tasks.Tasks, terminal.TermWakeSys, terminal.TermWakeCtlSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+} {
+    let tag = identity()
+    if tag == "" { return 1 }
+    let env = std.sys.Env.vars()
+    let ui = setup.clone()
+    ui.tag = tag.clone()
+    let writer: i32 = -1
+    let reader = Socket.pipe(mut writer)
+    if reader < 0 { return 1 }
+    defer {
+        Socket.close(reader)
+        Socket.close(writer)
+    }
+    let requests = std.sync.Channel.new<cli.Request>(0)
+    let events = std.sync.Channel.new<Vec<cli.Event>>(0)
+    let state = Shared.new_mutex(Inbox {})
+    let status: u8 = 0
+    scope {
+        let task = fork { worker(options,env,tag,setup.choose.is_some(),reader,requests,state,events) }
+        provide { Bridge(events,requests,state.share(),writer) } { status = cli.run_ui(ui) }
+        std.sync.Channel.close(requests)
+        Socket.wake(writer)
+        let result = task.join_ok()
+        if result != 0 { status = result }
+    }
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move events)
+    Shared.release_mutex(move state)
+    status
+}
+
+priv fn one(o: Options,text: str,images: Vec<str>) -> u8 needs { Needs,std.sys.Stdio,std.sys.Random,std.sys.Env } fails { Error } {
+    let owner = identity()
+    if owner == "" { fail invalid() }
+    let s = Session { initial: o.clone(), env: std.sys.Env.vars(), ep: o.endpoint.clone(), owner: owner.clone(), root: o.directory.clone(), headless: true }
+    defer { detach(mut s) }
+    start(mut s,o,false)?
+    let input = "inp_$owner"
+    if Socket.signal(0) != 0 { return 130 }
+    let files: Vec<str> = []
+    for path in images {
+        match cli.find_image(path,s.root) {
+            .Ok(file) => files.push(file),
+            .Err(message) => fail Error { text: message },
+        }
+    }
+    submit(mut s,input,text,files,.Queue)?
+    let retries: u64 = 0
+    while true {
+        if Socket.signal(0) != 0 {
+            if (try request(s.ep,"POST","${s.base}/input/$input/cancel")) is .Err(e) {
+                if e.code != "input_settled" { std.sys.Stdio.eprintln("Could not confirm cancellation: ${e.text}") }
+            }
+            return 130
+        }
+        for e in std.mem.replace(mut s.out,[]) {
+            if e is .Warning(message) { std.sys.Stdio.eprintln("Warning: $message") }
+            if e is .Settled { input: id,outcome,text: answer } {
+                if id != input { continue }
+                if outcome == .Completed {
+                    std.sys.Stdio.write_out("$answer\n") ?? return 1
+                    return 0
+                }
+                fail Error { text: if outcome == .Stopped { "Stopped current turn." } else { answer.clone() } }
+            }
+        }
+        if s.stream.fd < 0 || (try read_events(mut s,-1,100)).is_err() {
+            close_stream(mut s.stream)
+            if retries >= 10 { fail offline() }
+            retries += 1
+            let _ = Socket.wait(-1,-1,500)
+            if (try sync(mut s,.None)).is_ok() { retries = 0 } else { close_stream(mut s.stream) }
+        }
+    }
+    1
+}
+
+/// Writes just the final answer to stdout. Owns SIGINT for the duration of this call.
+pub fn headless(options: Options,text: str,images: Vec<str> = []) -> u8 needs {
+    Socket, Discovery, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio,
+} {
+    if Socket.signal(1) != 0 { return 1 }
+    defer { let _ = Socket.signal(-1) }
+    match (try one(options,text,images)) {
+        .Ok(status) => status,
+        .Err(e) => {
+            if Socket.signal(0) != 0 { return 130 }
+            std.sys.Stdio.eprintln("Error: ${e.text}")
+            1
+        },
+    }
+}

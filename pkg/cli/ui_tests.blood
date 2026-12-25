@@ -152,7 +152,7 @@ test "history search finds, repeats and can be given up" {
         assert u.editor.text() == "draft" && u.closing == .No
         keys(mut u, "c-c", SECOND)
         assert u.done(SECOND)
-        assert output(mut u).ends_with("note To resume this session run:\nyoke resume s1\n")
+        assert output(mut u).ends_with("note To resume this session run:\nyoke-blood resume s1\n")
     }
     Shared.release_mutex(move fake)
 }

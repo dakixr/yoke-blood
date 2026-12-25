@@ -350,7 +350,7 @@ priv fn line_key(mut u: Ui, p: Press) needs { Backend } {
 /// Stops the turn, says how to come back, and ends the UI.
 pub fn Ui.leave(mut u: Ui, now: u64, how: Closing) needs { Backend } {
     let _ = u.stop_turn(now)
-    if !u.said_goodbye && u.open { u.note("To resume this session run:\nyoke resume ${u.session.id}") }
+    if !u.said_goodbye && u.open { u.note("To resume this session run:\nyoke-blood resume ${u.session.id}") }
     u.said_goodbye = true
     u.closing = if how == .Now { .Now } else { .WhenIdle { until: now + CLOSE_NS } }
 }

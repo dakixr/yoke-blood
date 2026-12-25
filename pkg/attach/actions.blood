@@ -1,0 +1,197 @@
+namespace attach
+
+priv fn scope_text(scope: cli.Scope) -> str { match scope { .Session => "session", .Repo => "repo", .Global => "global" } }
+
+priv fn mcp_tool(s: Session,server: str,tool: str,scope: cli.Scope,on: bool) -> str needs { Socket } fails { Error } {
+    for v in rows(get_data(s.ep,"${s.base}/mcp")?) {
+        if field(v,"name") != server { continue }
+        let restricted = get(v,"enabledTools").is_array()
+        let enabled = yoke.str_list(v,"enabledTools")
+        let disabled = yoke.str_list(v,"disabledTools")
+        enabled.retain({ x => x != tool })
+        disabled.retain({ x => x != tool })
+        if restricted && on { enabled.push(tool.clone()) }
+        if !restricted && !on { disabled.push(tool.clone()) }
+        return yoke.Obj.new().str("scope",scope_text(scope)).raw("enabledTools",if restricted { std.json.encode(enabled) } else { "null" })
+            .raw("disabledTools",std.json.encode(disabled)).done()
+    }
+    fail Error { text: "Unknown MCP server: $server" }
+}
+
+priv fn policy_map(v: std.json.Value) -> Map<str,std.json.Value> fails { Error } {
+    let out: Map<str,std.json.Value> = Map.new()
+    if v.is_null() { return out }
+    let .Object { keys, values } = v else { fail Error { text: "Invalid tool policy configuration." } }
+    if keys.len() != values.len() { fail invalid() }
+    for i in 0..keys.len() { out.insert(keys[i].clone(),values[i].clone()) }
+    out
+}
+
+priv fn object(m: Map<str,std.json.Value>) -> str {
+    let obj = yoke.Obj.new()
+    for k in m.keys_view() { obj = obj.raw(k,(m.lookup(k) ?? .Null).encode()) }
+    obj.done()
+}
+
+priv fn policies(s: Session,scope: cli.Scope,on: Vec<str>,off: Vec<str>) needs { Needs } fails { Error } {
+    if scope == .Session { return }
+    let root = s.root.clone()
+    if scope == .Global {
+        root = ""
+        for pair in s.env { if pair.0 == "HOME" { root = pair.1.clone() } }
+        if root == "" { fail Error { text: "Missing HOME." } }
+    }
+    if scope == .Repo {
+        for pair in s.env {
+            if pair.0 == "HOME" && std.path.normalize(root) == std.path.normalize(pair.1) {
+                fail Error { text: "Use global settings in the home directory." }
+            }
+        }
+    }
+    let dir = if scope == .Repo { "$root/.yoke" } else { "$root/.yoke-blood" }
+    let path = "$dir/config.json"
+    let err = Error { text: "Could not update $path." }
+    if (try std.sys.Fs.lstat(dir)) is .Ok(st) { if !(st.kind is .Dir) { fail err } }
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) { if !(st.kind is .File) { fail err } }
+    let exists = std.sys.Fs.exists(path) ?? fail err
+    let v = if exists { std.json.Value.parse(std.sys.Fs.read_text(path) ?? fail err) ?? fail err } else { std.json.Value.parse("{}") ?? fail err }
+    if !v.is_object() { fail err }
+    let config = policy_map(v)?
+    let tools = policy_map(get(v,"tools"))?
+    let caps = policy_map(get(v,"capabilities"))?
+    let .Tools(list) = query(s,.Tools)? else { fail invalid() }
+    for t in list {
+        if !on.contains(t.name) && !off.contains(t.name) { continue }
+        let policy: std.json.Value = .Str { value: if on.contains(t.name) { "allow" } else { "deny" } }
+        if t.source == "default" && t.capability != "" {
+            caps.insert(t.capability.clone(),policy)
+            let _ = tools.remove(t.name)
+        } else { tools.insert(t.name.clone(),policy) }
+    }
+    config.insert("tools",std.json.Value.parse(object(tools)) ?? fail err)
+    config.insert("capabilities",std.json.Value.parse(object(caps)) ?? fail err)
+    std.sys.Fs.make_dir_all(dir) ?? fail err
+    std.sys.Fs.write_atomic(path,object(config)) ?? fail err
+}
+
+priv fn switch_model(mut s: Session,provider: str,model: str) needs { Socket } fails { Error } {
+    let chosen = cli.Model { provider: provider.clone(), id: model.clone() }
+    for m in models(s)? { if m.id == model && m.provider == provider { chosen = m.clone() } }
+    let effort = if chosen.efforts.contains(s.info.effort) { s.info.effort.clone() } else { "" }
+    let warning: str = ""
+    if (try request(s.ep,"POST","${s.base}/selection",selection(provider,model,effort))) is .Err(e) {
+        if e.code != "selection_metadata_not_saved" { fail e }
+        warning = e.text.clone()
+        s.info.provider = provider.clone()
+        s.info.model = model.clone()
+        s.info.effort = field(e.details,"reasoningEffort")
+    } else { refresh(mut s)? }
+    s.info.efforts = chosen.efforts.clone()
+    s.out.push(.Session(s.info.clone()))
+    s.out.push(.ModelSwitched { model: chosen, effort: s.info.effort.clone(), warning })
+}
+
+priv fn replace_session(mut s: Session,id: str,reason: cli.Opening) needs { Needs } fails { Error } {
+    let o = Options { endpoint: s.ep.clone(), directory: s.root.clone(), resume: id.clone(),
+        fork_from: if reason == .Forked { s.info.id.clone() } else { "" },
+        provider: if reason == .New { s.info.provider.clone() } else { "" }, model: if reason == .New { s.info.model.clone() } else { "" },
+        effort: if reason == .New { s.info.effort.clone() } else { "" } }
+    if s.base == "" {
+        o.provider = s.initial.provider.clone()
+        o.model = s.initial.model.clone()
+        o.effort = s.initial.effort.clone()
+        o.skills = s.initial.skills.clone()
+    }
+    let next = Session { initial: o.clone(), env: s.env.clone(), ep: s.ep.clone(), owner: s.owner.clone(), root: s.root.clone(), headless: false, features: s.features.clone() }
+    errdefer { detach(mut next) }
+    open_session(mut next,o,reason)?
+    detach(mut s)
+    s = next
+}
+
+priv fn handle(mut s: Session,r: cli.Request) needs { Needs } fails { Error } {
+    let b = s.base.clone()
+    match r {
+        .Load(q) => {
+            let event = query(s,q)?
+            s.out.push(event)
+            return
+        },
+        .NewSession => return replace_session(mut s,"",.New)?,
+        .ForkSession => return replace_session(mut s,"",.Forked)?,
+        .OpenSession { id } => return replace_session(mut s,id,.Resumed)?,
+        .Submit { id,text,images,delivery } => return submit(mut s,id,text,images,delivery)?,
+        .Stop { input } => {
+            if (try request(s.ep,"POST","$b/input/${escape(input)}/cancel")) is .Err(e) {
+                if e.code != "input_settled" && e.code != "input_not_found" { fail e }
+            }
+        },
+        .ResumeQueue => { let _ = request(s.ep,"POST","$b/queue/resume")? },
+        .SetImages { images } => save_images(s,images)?,
+        .SaveQueue { items,revision } => {
+            let body = queue_edit(get_data(s.ep,"$b/queue")?,items,revision)?
+            let _ = request(s.ep,"PATCH","$b/queue",body)?
+            reload_queue(mut s)?
+        },
+        .SetEffort { effort } => {
+            let _ = request(s.ep,"POST","$b/selection",selection(s.info.provider,s.info.model,effort))?
+            refresh(mut s)?
+        },
+        .SwitchModel { provider,model } => return switch_model(mut s,provider,model)?,
+        .Compact => {
+            let _ = request(s.ep,"POST","$b/compact",yoke.Obj.new().str("reason","manual").done())?
+            s.compacting = true
+            return
+        },
+        .SetTitle { title } => {
+            let _ = request(s.ep,"PATCH",b,yoke.Obj.new().str("title",title).done())?
+            refresh(mut s)?
+        },
+        .RegenerateTitle => {
+            let _ = request(s.ep,"POST","$b/title/regenerate")?
+            refresh(mut s)?
+        },
+        .SetPinned { pinned } => {
+            let _ = request(s.ep,"PATCH",b,yoke.Obj.new().bool("pinned",pinned).done())?
+            refresh(mut s)?
+        },
+        .ActivateSkill { name } => {
+            let _ = request(s.ep,"POST","$b/skill/${escape(name)}/activate","{}")?
+            s.out.push(.SkillActivated { name: name.clone() })
+            return
+        },
+        .Navigate { entry,summarize,instructions } => {
+            let rev = yoke.opt_u64(get_data(s.ep,"$b/tree")?,"revision") ?? fail invalid()
+            let body = yoke.Obj.new().raw("expectedRevision","$rev").str("targetID",entry)
+                .raw("branchSummary",if summarize { std.json.encode(instructions) } else { "null" }).done()
+            let data = get(request(s.ep,"POST","$b/tree/navigate",body)?,"data")
+            refresh(mut s)?
+            let t = transcript(s)?
+            s.out.push(.Navigated { messages: t.messages, editor: yoke.opt_str(data,"editorText"), summarized: yoke.flag(data,"summaryAdded") })
+            return
+        },
+        .LabelEntry { entry,label } => {
+            let rev = yoke.opt_u64(get_data(s.ep,"$b/tree")?,"revision") ?? fail invalid()
+            let _ = request(s.ep,"PATCH","$b/tree/${escape(entry)}",yoke.Obj.new().raw("expectedRevision","$rev").raw("label",nullable(label)).done())?
+        },
+        .SelectTools { scope,enabled,disabled } => {
+            policies(s,scope,enabled,disabled)?
+            let _ = request(s.ep,"PATCH","$b/tool",yoke.Obj.new().raw("enabled",std.json.encode(enabled)).raw("disabled",std.json.encode(disabled)).done())?
+        },
+        .SetMcpServer { server,scope,enabled } => {
+            let _ = request(s.ep,"PATCH","$b/mcp/${escape(server)}",yoke.Obj.new().str("scope",scope_text(scope)).bool("enabled",enabled).done())?
+        },
+        .SetMcpTool { server,tool,scope,enabled } => {
+            let _ = request(s.ep,"PATCH","$b/mcp/${escape(server)}",mcp_tool(s,server,tool,scope,enabled)?)?
+        },
+        .ReplyPermission { id,allow } => {
+            let _ = request(s.ep,"POST","$b/permission/${escape(id)}/reply",yoke.Obj.new().str("reply",if allow { "allow" } else { "deny" }).done())?
+        },
+        .ReplyQuestion { id,answers } => {
+            let _ = request(s.ep,"POST","$b/question/${escape(id)}/reply",yoke.Obj.new().raw("answers",std.json.encode(answers)).done())?
+        },
+        .RejectQuestion { id } => { let _ = request(s.ep,"POST","$b/question/${escape(id)}/reject")? },
+        .Detach => return,
+    }
+    s.out.push(.Done(r.clone()))
+}

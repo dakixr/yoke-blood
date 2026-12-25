@@ -1,0 +1,17 @@
+/// Integration probe. Use only with a disposable HOME and a scripted daemon.
+namespace attachprobe
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
+        terminal.TermWakeSys, std.tasks.PoolTasks, attach.Socket, attach.Fixed } {
+        let args = std.os.args()
+        let endpoint = attach.Endpoint { socket: std.sys.Env.var("ATTACH_SOCKET") ?? "",
+            address: std.sys.Env.var("ATTACH_ADDRESS") ?? "", token: std.sys.Env.var("ATTACH_TOKEN") ?? "" }
+        let options = attach.Options { endpoint, directory: std.sys.Env.var("PWD") ?? return 1,
+            resume: std.sys.Env.var("ATTACH_RESUME") ?? "", fork_from: std.sys.Env.var("ATTACH_FORK") ?? "",
+            provider: "opencode-go", model: "deepseek-v4.1-flash" }
+        if args.len() >= 2 && args[0] == "-p" { return attach.headless(options,args[1],args.slice(2,args.len())) }
+        attach.interactive(options,cli.Setup { version: "5.0.1", home: std.sys.Env.var("HOME") ?? "", parts: cli.BarParts.from_env(),
+            prompt: args.get_cloned(0) ?? "" })
+    }
+}

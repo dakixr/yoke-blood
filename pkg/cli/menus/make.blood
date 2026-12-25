@@ -76,7 +76,7 @@ priv fn list_menu(purpose: Purpose, title: str, subtitle: str, items: Vec<(str, 
 pub fn tool_scope_menu(on: Vec<str>, off: Vec<str>, root: str, home: str) -> Menu {
     let items: Vec<(str, str, str)> = [("session", "This session", "Current behavior; nothing is written to config.")]
     if root != home { items.push(("repo", "This root path", "Write $root/.yoke/config.json")) }
-    items.push(("global", "Globally", "Write $home/.yoke/config.json"))
+    items.push(("global", "Globally", "Write $home/.yoke-blood/config.json"))
     list_menu(.ToolScope { on: on.clone(), off: off.clone() }, "Apply tool changes where?", "Choose whether to keep changes temporary or persist them.", items, "$MOVE_KEYS, Enter to choose, q to cancel.")
 }
 
@@ -98,7 +98,7 @@ pub fn mcp_action_menu(s: McpServer) -> Menu {
         ("tools", "Drill into tools", "List this MCP's tools and toggle them individually."),
         ("session", "$verb for this session", "Temporary; nothing is written to config."),
         ("repo", "$verb for this repo", "Write the workspace .yoke/mcp.json file."),
-        ("global", "$verb globally", "Write the ~/.yoke/mcp.json file."),
+        ("global", "$verb globally", "Write the ~/.yoke-blood/mcp.json file."),
     ], "$MOVE_KEYS, Enter to choose, q to go back.")
 }
 
@@ -118,7 +118,7 @@ pub fn mcp_scope_menu(server: str, tool: str, root: str, home: str) -> Menu {
     list_menu(.McpToolScope { server: server.clone(), tool: tool.clone() }, "Apply MCP change where?", "Choose whether to keep changes temporary or persist them.", [
         ("session", "This session", "Temporary; nothing is written to config."),
         ("repo", "This repo", "Write $root/.yoke/mcp.json"),
-        ("global", "Globally", "Write $home/.yoke/mcp.json"),
+        ("global", "Globally", "Write $home/.yoke-blood/mcp.json"),
     ], "$MOVE_KEYS, Enter to choose, q to cancel.")
 }
 

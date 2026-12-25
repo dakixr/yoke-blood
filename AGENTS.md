@@ -33,7 +33,9 @@ porting a feature, and match its behavior and its provider-visible text.
 | `pkg/store` | `store` | Session database, session tree, input queue, handoffs, import from Yoke |
 | `app` | `app` | Command line |
 | `pkg/cli` | `cli` | Terminal UI. Talks to the agent only through `cli.Backend` |
+| `pkg/attach` | `attach` | `cli.Backend` and headless turns over the daemon's HTTP API |
 | `tools/fetch` | `fetch` | TLS test program |
+| `tools/attachprobe` | `attachprobe` | Terminal UI on any daemon, for tests |
 | `tools/uidemo` | `uidemo` | The terminal UI on a pretend daemon |
 | `tools/probe` | `probe` | Provider test program |
 | `tools/mcpprobe` | `mcpprobe` | MCP client test program |
@@ -84,3 +86,5 @@ python3 tests/cli/compare_markdown.py PYTHON_OF_YOKE build/uidemo
 
 `python3 tests/bench/bench.py YOKE YOKE_BLOOD` compares speed and memory on
 scripted work. Close other heavy programs first.
+
+`tests/attach` checks `pkg/attach` against Python Yoke's daemon. See its README.
