@@ -41,15 +41,10 @@ def token(account: str, life: int) -> str:
 def sign_in(data: Path, auth: dict) -> None:
     root = data / "providers" / "codex-auth"
     root.mkdir(parents=True)
-    if "accounts" not in auth:
-        life = auth.get("single", 36_000)
-        entry = {"type": "oauth", "access": token("acct-main", life), "refresh": "refresh-acct-main",
-                 "expires": int((time.time() + life) * 1000), "accountId": "acct-main"}
-        (root / "auth.json").write_text(json.dumps({"openai-codex": entry, "other": {"kept": True}}))
-    for name, life in auth.get("accounts", {}).items():
-        (root / "accounts" / name).mkdir(parents=True)
-        tokens = {"access_token": token(f"acct-{name}", life), "refresh_token": f"refresh-acct-{name}", "account_id": f"acct-{name}"}
-        (root / "accounts" / name / "auth.json").write_text(json.dumps({"tokens": tokens, "kept": 1}))
+    life = auth.get("single", 36_000)
+    entry = {"type": "oauth", "access": token("acct-main", life), "refresh": "refresh-acct-main",
+             "expires": int((time.time() + life) * 1000), "accountId": "acct-main"}
+    (root / "auth.json").write_text(json.dumps({"openai-codex": entry, "other": {"kept": True}}))
 
 
 def account_of(match: re.Match) -> str:
@@ -68,7 +63,7 @@ def stored(data: Path) -> list[str]:
     out = []
     for path in sorted((data / "providers" / "codex-auth").rglob("*.json")):
         text = tidy(json.dumps(json.loads(path.read_text()), sort_keys=True))
-        text = re.sub(r'"(expires|selected_at|last_refresh)": ("[^"]*"|[\d.]+)', r'"\1": TIME', text)
+        text = re.sub(r'"(expires)": ("[^"]*"|[\d.]+)', r'"\1": TIME', text)
         out.append(f"{path.relative_to(data)} {text}")
     return out
 

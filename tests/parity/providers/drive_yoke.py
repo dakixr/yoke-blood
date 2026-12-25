@@ -10,13 +10,12 @@ from __future__ import annotations
 import json
 import sys
 import time
+from unittest.mock import patch
 from pathlib import Path
 
 from yoke.agent.models import Message, ToolCall, ToolFunction
 from yoke.ai.providers.base import ProviderCancelledError, ProviderError
 from yoke.ai.providers.codex.subscription import oauth, quota
-from yoke.ai.providers.codex.subscription.config import CodexSubscriptionConfig
-from yoke.ai.providers.codex.subscription.provider import CodexSubscriptionProvider
 from yoke.ai.providers.codex.websocket.config import CodexConfig
 from yoke.ai.providers.codex.websocket.provider import CodexProvider
 from yoke.ai.providers.zai.models import ZAIConfig
@@ -51,8 +50,6 @@ def provider():
         "reasoning_effort": scenario.get("effort", "medium"), **common,
         **{k: scenario[k] for k in ("model",) if k in scenario},
     }
-    if scenario.get("sse"):
-        return CodexSubscriptionProvider(CodexSubscriptionConfig(**fields))
     return CodexProvider(CodexConfig(**fields, api_key=scenario.get("api_key")))
 
 
@@ -70,6 +67,10 @@ def show(m: Message) -> dict:
     return out
 
 
+# Python normally opens a browser after a rejected single-account sign-in.
+# Keep this comparison offline. auth.py verifies Blood's explicit login error.
+patch("yoke.ai.providers.codex.subscription.provider.login_openai_codex",
+      side_effect=AssertionError("unexpected interactive login")).start()
 client = provider()
 history: list[Message] = []
 for turn in scenario["turns"]:
@@ -77,10 +78,6 @@ for turn in scenario["turns"]:
         history = []
     if turn.get("start_turn"):
         client.start_turn()
-    if "model" in turn:
-        client.set_model(turn["model"], reasoning_effort=turn.get("effort"))
-    if "session" in turn:
-        client.set_session_id(turn["session"])
     history += [message(row) for row in turn.get("add", [])]
     time.sleep(turn.get("idle_ms", 0) / 1000)
     stop = time.monotonic() + turn.get("cancel_ms", 60_000) / 1000

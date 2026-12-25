@@ -1,4 +1,4 @@
-/// Private files, locks and the request log.
+/// Private credential files and refresh locks.
 namespace codex
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64() }
@@ -56,18 +56,4 @@ priv fn lock(path: str) -> std.os.Fd from {}
     }
     std.sys.Fs.close(move fd) ?? ()
     fail .Failed { message: "Timed out waiting for the Codex sign-in lock $path." }
-}
-
-/// Appends one line to the day's log. Logging never fails a request.
-priv fn log_event(c: Config, event: str, move fields: yoke.Obj) needs { std.sys.Fs, std.sys.Clock } {
-    let now = std.sys.Clock.wall()
-    let at = std.time.utc(std.time.Timestamp { ns: now.ns - now.ns % 1_000_000 })
-    let line = fields.str("event", event).str("provider", NAME).str("ts", std.time.format_datetime_utc(at)).done()
-    let path = "${c.logs_dir}/$NAME-${std.time.format_date(at.date)}.jsonl"
-    let _ = try {
-        std.sys.Fs.make_dir_all(c.logs_dir)?
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 384)?
-        defer { std.sys.Fs.close(move fd) ?? () }
-        std.sys.Fs.write_all(fd, "$line\n")?
-    }
 }

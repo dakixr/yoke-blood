@@ -1,0 +1,74 @@
+/// One subscription sign-in, or an explicit API key.
+namespace codex
+
+priv const STORED_AS: str = "openai-codex"
+priv fn auth_path(c: Config) -> str { "${c.auth_dir}/auth.json" }
+
+/// Copies an object with one key replaced or added.
+priv fn with_key(v: std.json.Value, key: str, move value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let found = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                found = true
+                out.push(key, value.clone())
+            } else {
+                out.push(keys[i], values[i])
+            }
+        }
+    }
+    if !found { out.push(key, value) }
+    out.finish()
+}
+
+priv fn json_text(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+priv fn read_single(c: Config) -> Option<Credentials> needs { std.sys.Fs } fails { yoke.ProviderError } {
+    let path = auth_path(c)
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let .Some(all) = read_json(path) else { fail .Failed { message: "Unable to parse Codex auth file $path." } }
+    let v = all.get_view(STORED_AS) ?? std.json.Value.Null
+    if (yoke.opt_str(v, "type") ?? "") != "oauth" { return .None }
+    let access = full(yoke.opt_str(v, "access")) ?? fail .Failed { message: "Stored Codex auth is missing an access token." }
+    let refresh = full(yoke.opt_str(v, "refresh")) ?? fail .Failed { message: "Stored Codex auth is missing a refresh token." }
+    let .Some(expires) = yoke.opt_u64(v, "expires") else {
+        fail .Failed { message: "Stored Codex auth is missing expiry metadata." }
+    }
+    let account_id = match full(yoke.opt_str(v, "accountId")) { .Some(id) => id, .None => account_of(access)? }
+    .Some(Credentials { access, refresh, expires_ms: expires, account_id })
+}
+
+priv fn write_single(c: Config, new: Credentials) needs { std.sys.Fs, std.sys.Random } fails { yoke.ProviderError } {
+    let entry = std.json.object()
+    entry.push("type", json_text("oauth"))
+    entry.push("access", json_text(new.access))
+    entry.push("refresh", json_text(new.refresh))
+    entry.push("expires", std.json.Value.from_u64(new.expires_ms))
+    entry.push("accountId", json_text(new.account_id))
+    let path = auth_path(c)
+    write_private(path, with_key(read_json(path) ?? std.json.object().finish(), STORED_AS, entry.finish()))?
+}
+
+priv fn fresh_credentials(c: Config) -> Credentials
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random }
+    fails { yoke.ProviderError } {
+    if c.api_key is .Some(key) {
+        return Credentials { access: key.clone(), refresh: "", expires_ms: std.u64.MAX, account_id: "api-key" }
+    }
+    let .Some(known) = read_single(c)? else { fail .Failed { message: SIGN_IN } }
+    if is_fresh(known) { return known }
+    let held = lock("${auth_path(c)}.lock")?
+    defer { std.sys.Fs.close(move held) ?? () }
+    // Another process may have refreshed it while this one waited.
+    let .Some(current) = read_single(c)? else { fail .Failed { message: SIGN_IN } }
+    if is_fresh(current) { return current }
+    let new = refresh_token(c, current)?
+    write_single(c, new)?
+    new
+}
+
+/// Check local credentials without refreshing or contacting the provider.
+pub fn ready(c: Config) -> bool needs { std.sys.Fs } {
+    c.api_key.is_some() || (read_single(c) ?? .None).is_some()
+}

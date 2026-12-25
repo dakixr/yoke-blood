@@ -3,20 +3,17 @@ namespace codex
 
 priv const TURN_STATE: str = "x-codex-turn-state"
 
-priv struct Field { name: str, json: str }
+@derive(Eq) priv struct Field { name: str, json: str }
 
 /// One request before the transport decides which input items to send.
 priv struct Request { fields: Vec<Field>, input: Vec<str> }
 
-@derive(Copy) priv enum Wire { WebSocket, Sse }
-
-priv fn build_request(c: Config, key: str, turn_state: Option<str>, messages: Vec<yoke.Message>, tools: str, wire: Wire) -> Request
+priv fn build_request(c: Config, key: str, turn_state: Option<str>, messages: Vec<yoke.Message>, tools: str) -> Request
     fails { yoke.ProviderError } {
     let (instructions, input) = yoke.responses_messages(messages, true, c.model == yoke.ASTRA)
-    let lite = is_lite(c.model)
-    let socket = wire is .WebSocket
+    let lite = c.model == yoke.ASTRA
     let reasoning = yoke.Obj.new().str("effort", c.effort).str("summary", "auto")
-    if lite || socket { reasoning = reasoning.str("context", "all_turns") }
+    reasoning = reasoning.str("context", "all_turns")
     let fields: Vec<Field> = []
     put(mut fields, "model", yoke.json_str(c.model))
     put(mut fields, "store", "false")
@@ -31,15 +28,15 @@ priv fn build_request(c: Config, key: str, turn_state: Option<str>, messages: Ve
     if instructions.len() > 0 { put(mut fields, "instructions", yoke.json_str(instructions)) }
     let converted = yoke.responses_tools(tools)?
     if converted.len() > 0 { put(mut fields, "tools", yoke.json_list(converted)) }
-    if turn_state.is_some() || (lite && socket) {
+    if turn_state.is_some() || lite {
         let metadata = yoke.Obj.new()
         if turn_state is .Some(state) { metadata = metadata.str(TURN_STATE, state) }
-        if lite && socket {
+        if lite {
             metadata = metadata.str("ws_request_header_x_openai_internal_codex_responses_lite", "true")
         }
         put(mut fields, "client_metadata", metadata.done())
     }
-    if socket { put(mut fields, "type", "\"response.create\"") }
+    put(mut fields, "type", "\"response.create\"")
     Request { fields, input }
 }
 
@@ -52,41 +49,26 @@ priv fn encode_request(r: Request, input: Vec<str>, previous: Option<str>) -> st
     o.done()
 }
 
-/// Keys whose values differ between two requests, apart from the ones that change every time.
-priv fn changed_fields(before: Request, now: Request) -> Vec<str> {
-    let out: Vec<str> = []
-    collect_changed(before, now, mut out)
-    collect_changed(now, before, mut out)
-    out.sort()
-    out
+/// Turn routing metadata changes independently of the prompt cache.
+priv fn stable_fields(r: Request) -> Vec<Field> {
+    r.fields.filter({ f => f.name != "client_metadata" })
 }
 
-priv fn collect_changed(a: Request, b: Request, mut out: Vec<str>) {
-    for f in a.fields {
-        if f.name == "input" || f.name == "client_metadata" || out.contains(f.name) { continue }
-        if !b.fields.any({ g => g.name == f.name && g.json == f.json }) { out.push(f.name.clone()) }
-    }
-}
-
-/// Headers shared by both transports. `session_id` keeps retries and reconnects on the same cache.
-priv fn request_headers(c: Config, key: str, turn_state: Option<str>, credentials: Credentials, wire: Wire) -> Vec<upstream.Header>
+priv fn request_headers(c: Config, key: str, turn_state: Option<str>, credentials: Credentials) -> Vec<upstream.Header>
     needs { std.sys.Random } fails { yoke.ProviderError } {
-    let lite = is_lite(c.model)
+    let lite = c.model == yoke.ASTRA
     let originator = if lite && c.originator == "yoke" { "codex_cli_rs" } else { c.originator.clone() }
-    let socket = wire is .WebSocket
     let out: Vec<upstream.Header> = [
         header("Authorization", "Bearer ${credentials.access}"),
         header("originator", originator),
         header("User-Agent", user_agent()),
-        header("OpenAI-Beta", if socket { "responses_websockets=2026-02-06" } else { "responses=experimental" }),
+        header("OpenAI-Beta", "responses_websockets=2026-02-06"),
         header("Content-Type", "application/json"),
         header("session_id", key),
         header("x-client-request-id", std.enc.hex_str(random(16)?)),
     ]
     if !c.api_key.is_some() { out.push(header("chatgpt-account-id", credentials.account_id)) }
-    if !socket { out.push(header("Accept", "text/event-stream")) }
     if turn_state is .Some(state) { out.push(header(TURN_STATE, state)) }
-    if !socket && lite { out.push(header("x-openai-internal-codex-responses-lite", "true")) }
     out
 }
 

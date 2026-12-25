@@ -27,7 +27,8 @@ for a single turn. Omit the prompt in headless mode to read from a pipe.
 ## Audio and video with GPT-6.3 Astra
 
 Select `codex:gpt-6.3-astra` in `/model` or pass it for one session.
-The Codex default stays the same. Astra defaults to low reasoning effort
+Astra uses the same 400,000-token context window and 272,000-token input
+budget as the other Codex models. Astra defaults to low reasoning effort
 and accepts `low`, `medium`, `high`, `xhigh` and `max`.
 
 ```sh
@@ -69,6 +70,27 @@ contacting the providers. Set `OPENCODE_API_KEY`, `ZAI_API_KEY` or
 `YOKE_CODEX_API_KEY` for API key authentication. Codex also accepts the
 subscription credentials saved by `login codex` (use `--paste` for a manual
 redirect). Codex provides the hosted `image_generation` tool.
+
+### Codex and CLIProxy
+
+Codex uses a single subscription sign-in in
+`~/.yoke-blood/providers/codex-auth/auth.json`. A nonempty
+`YOKE_CODEX_API_KEY` takes precedence. Retries keep the same sign-in.
+The provider ignores old account directories, quota selections and
+`YOKE_CODEX_WEBSOCKETS_*` aliases. It no longer writes per-request logs.
+
+For a CLIProxy endpoint that serves Responses over WebSockets, set
+`YOKE_CODEX_DOMAIN` to the proxy URL including its route (for example
+`https://proxy.example/v1`) and `YOKE_CODEX_API_KEY` to its key. The
+example connects to `wss://proxy.example/v1/responses`. A bare domain URL
+defaults to the ChatGPT `/backend-api` path. `YOKE_CODEX_DOMAIN` overrides
+`YOKE_CODEX_BASE_URL`. To switch back to direct subscription access, unset
+both endpoint variables and the API key before starting the daemon.
+
+Conversation streaming uses WebSockets. Hosted image generation and editing
+still use HTTP streaming. Only models in `yoke-blood models list` are supported.
+
+### Other endpoints
 
 Define additional OpenAI-compatible streaming Chat Completions endpoints in
 the **global** config. Only the global file may bind an environment variable
@@ -135,6 +157,7 @@ You need Blood 0.0.23, Clang and OpenSSL 3 with its headers.
 . scripts/env.sh          # macOS only: finds Homebrew's OpenSSL 3
 blood check
 blood build app.main -o build/yoke-blood
+uv run --with websockets tests/parity/providers/auth.py build/yoke-blood
 uv run --with websockets tests/parity/providers/media.py build/yoke-blood
 blood build fetch.main -o build/fetch
 scripts/test_tls.sh build/fetch

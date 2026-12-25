@@ -173,9 +173,8 @@ class Http:
             return self.reply(200, "application/json", json.dumps(
                 {"access_token": token(account), "refresh_token": f"refresh-{account}", "expires_in": 36_000}))
         if path == "/usage":
-            account = headers.get("chatgpt-account-id", "")
-            record({"kind": "usage", "account": account})
-            return self.reply(200, "application/json", json.dumps(self.quota(account)))
+            record({"kind": "unexpected quota request"})
+            return self.reply(404, "application/json", "{}")
         number, step = next_step()
         record({"kind": "http", "path": path, "headers": headers, "body": json.loads(body)})
         if "json" in step:
@@ -197,13 +196,6 @@ class Http:
             self.file.flush()
         self.file.write(b"0\r\n\r\n")
         self.file.flush()
-
-    def quota(self, account: str) -> dict:
-        used = scenario.get("quota", {}).get(account, [10, 10])
-        now = int(time.time())
-        return {"rate_limit": {
-            "primary_window": {"used_percent": used[0], "reset_at": now + 9000, "limit_window_seconds": 18_000},
-            "secondary_window": {"used_percent": used[1], "reset_at": now + 300_000, "limit_window_seconds": 604_800}}}
 
     def reply(self, status: int, kind: str, body: str, extra: dict | None = None) -> None:
         raw = body.encode()

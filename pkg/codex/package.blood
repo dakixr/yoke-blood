@@ -1,4 +1,4 @@
-/// `codex`: ChatGPT Codex over the Responses WebSocket, with an SSE fallback and OAuth sign-in.
+/// `codex`: ChatGPT Codex over the Responses WebSocket, with API key or OAuth sign-in.
 Package {
     name: "codex"
     src: "."

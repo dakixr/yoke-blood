@@ -27,7 +27,7 @@ porting a feature, and match its behavior and its provider-visible text.
 | `pkg/agent` | `yoke` | Messages, tools, providers, agent loop |
 | `pkg/proc` | `proc` | Child processes behind the command tools, with their output |
 | `pkg/upstream` | `upstream` | Retry delays, error text and usage parsing shared by providers |
-| `pkg/codex` | `codex` | ChatGPT Codex: WebSocket transport, sign-in, accounts, quota |
+| `pkg/codex` | `codex` | ChatGPT Codex: WebSocket transport, single OAuth sign-in, API key, hosted images |
 | `pkg/zai` | `zai` | Z.ai Coding Plan |
 | `pkg/mcpclient` | `mcpclient` | Configured MCP servers and the `mcp_inspect` and `mcp_call` tools |
 | `pkg/store` | `store` | Session database, session tree, input queue, handoffs, import from Yoke |

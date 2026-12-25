@@ -36,10 +36,6 @@ def failed(code: str, message: str = "no", **extra: object) -> dict:
     return {"events": [{"type": "error", "error": {"type": "x", "code": code, "message": message}, **extra}]}
 
 
-def sse(name_to_scenario: dict) -> dict:
-    return {f"sse {k}": {**v, "sse": True} for k, v in name_to_scenario.items()}
-
-
 OVERLOADED = {"events": [{"type": "response.failed", "response": {"status": "failed", "error": {"code": "server_is_overloaded"}}}]}
 SNAPSHOT = {"events": [
     {"type": "response.output_item.done", "item": {"type": "message", "phase": "final-answer", "content": [
@@ -56,10 +52,7 @@ SCENARIOS: dict[str, dict] = {
     "snapshot only": {**TWO, "server": [SNAPSHOT, TEXT]},
     "history": {"turns": [{"add": MIXED_HISTORY}, {"add": [{"role": "system", "content": "Later."}, user("d")]}], "server": [TEXT]},
     "history replaced": {"turns": [HELLO, {"reset": True, "add": [user("compacted")]}], "server": [TEXT]},
-    "model changed": {"turns": [HELLO, {**AGAIN, "model": "gpt-6-luna", "effort": "none"}], "server": [TEXT]},
-    "session changed": {"turns": [HELLO, {**AGAIN, "session": "session-2"}], "server": [TEXT]},
     "turn state": {"turns": [HELLO, AGAIN, {**AGAIN, "start_turn": True}], "server": [{**TEXT, "turn_state": " ts-1 "}, TEXT]},
-    "lite model": {**TWO, "model": "gpt-5.6-luna", "effort": "max", "server": [TEXT]},
     "unsupported effort": {**ONE, "effort": "minimal", "server": [TEXT]},
     "api key": {**TWO, "api_key": "sk-test", "path": "/v1", "server": [TEXT]},
     "large": {"turns": [{"add": [user("x\u00e9" * 1_500_000)]}, AGAIN], "server": [{"text": "y" * 200_000}, TEXT]},
@@ -89,37 +82,12 @@ SCENARIOS: dict[str, dict] = {
     # Sign-in.
     "expired token": {**TWO, "auth": {"single": -10}, "server": [TEXT]},
     "refresh refused": {**ONE, "auth": {"single": -10}, "server": [TEXT], "token_error": {"error": {"message": "refresh token reused"}}},
-    "accounts": {**TWO, "auth": {"accounts": {"a": 36000, "b": 36000, "c": -10}},
-                 "quota": {"acct-a": [90, 50], "acct-b": [20, 10], "acct-c": [20, 99]}, "server": [TEXT]},
-    "accounts rate limited": {**TWO, "auth": {"accounts": {"a": 36000, "b": 36000}}, "quota": {"acct-a": [1, 1]},
-                              "server": [TEXT, failed("rate_limit_exceeded"), TEXT]},
-    "account rejected": {**ONE, "auth": {"accounts": {"a": 36000, "b": 36000}}, "quota": {"acct-a": [1, 1]},
-                         "server": [{"status": 401}, TEXT]},
-    "account rejected twice": {**ONE, "auth": {"accounts": {"a": 36000, "b": 36000}}, "quota": {"acct-a": [1, 1]},
-                               "server": [{"status": 401}, {"status": 401}, TEXT]},
-    "token revoked mid session": {**TWO, "auth": {"accounts": {"a": 36000, "b": 36000}}, "quota": {"acct-a": [1, 1]},
-                                  "server": [TEXT, failed("x", "Encountered invalidated oauth token", status=401), TEXT]},
+    "single sign-in rate limited": {**TWO, "auth": {"single": -10}, "server": [TEXT, failed("rate_limit_exceeded"), TEXT]},
     "api key rejected": {**ONE, "api_key": "sk-test", "server": [{"status": 401}, TEXT]},
     # Images go over HTTP.
     "image": {"turns": [{"image": True}, {"image": True, "references": ["data:image/png;base64,AA"]}], "server": [
         {"events": [{"type": "response.image_generation_call.partial_image", "partial_image_b64": "cGFydA=="}]},
         {"events": [{"type": "response.output_item.done", "item": {"type": "image_generation_call", "result": "ZG9uZQ=="}}]}]},
-    **sse({
-        "tls": {**ONE, "tls": True, "server": [{"text": "y" * 50_000}]},
-        "text": {**TWO, "server": [{**TEXT, "phase": "final_answer", "turn_state": "ts"}]},
-        "tool calls": {"turns": LOOP, "tools": TOOLS, "server": [CALL, TEXT]},
-        "lite model": {**ONE, "model": "gpt-5.6-luna", "server": [TEXT]},
-        "cut mid answer": {**ONE, "server": [{**TEXT, "cut": 4}, TEXT], "loose_error": True},
-        "hang before events": {**ONE, "timeout_ms": 300, "server": [{**TEXT, "hang": 0}, TEXT]},
-        "hang mid answer": {**ONE, "timeout_ms": 300, "server": [{**TEXT, "hang": 4}, TEXT]},
-        "cancelled": {"turns": [{**HELLO, "cancel_ms": 400}, AGAIN], "server": [{**TEXT, "hang": 5}, TEXT]},
-        "overloaded": {**ONE, "server": [failed("overloaded"), TEXT]},
-        "429": {**ONE, "server": [{"status": 429, "body": "slow down", "headers": {"Retry-After": "0.05"}}, TEXT]},
-        "500 forever": {**ONE, "max_retries": 1, "server": [{"status": 500, "body": '{"error":{"message":"boom"}}'}]},
-        "token revoked": {**ONE, "auth": {"accounts": {"a": 36000, "b": 36000}}, "quota": {"acct-a": [1, 1]},
-                          "server": [{"status": 401, "body": '{"error":{"message":"Invalid OAuth token"}}'}, TEXT]},
-        "400": {**ONE, "server": [{"status": 400, "body": '{"detail":"bad input"}'}]},
-    }),
 }
 
 ZAI: dict[str, dict] = {

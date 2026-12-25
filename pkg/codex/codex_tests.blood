@@ -1,5 +1,12 @@
 namespace codex
 
+test "Astra uses the shared 400k window with low effort" {
+    let astra = find_model(yoke.ASTRA)?
+    assert astra.context_window == 400_000
+    assert yoke.budget(astra.context_window).input == 272_000
+    assert astra.default_effort == "low"
+}
+
 test "the WebSocket address follows the base URL" {
     assert websocket_url("https://chatgpt.com/backend-api") == "wss://chatgpt.com/backend-api/codex/responses"
     assert websocket_url("https://a.b/v1/") == "wss://a.b/v1/responses"
@@ -18,7 +25,7 @@ test "a domain becomes a base URL" {
 test "variables override the defaults" {
     let c = Config.from_env("/d", .None, .None, { k =>
         match k[0..] {
-            "YOKE_CODEX_WEBSOCKETS_MODEL" => .Some("gpt-6.1-terra"),
+            "YOKE_CODEX_MODEL" => .Some("gpt-6.1-terra"),
             "YOKE_CODEX_REASONING_EFFORT" => .Some("none"),
             "YOKE_CODEX_TIMEOUT_SECONDS" => .Some("1.5"),
             "YOKE_CODEX_API_KEY" => .Some(""),
@@ -31,25 +38,20 @@ test "variables override the defaults" {
     assert (try Config.from_env("/d", .None, .None, { k => if k == "YOKE_CODEX_MAX_RETRIES" { .Some("many") } else { .None } })).is_err()
 }
 
-priv fn window(used: u64, resets_at: u64, minutes: u64) -> Option<Window> {
-    .Some(Window { used_percent: .Some(used), resets_at: .Some(resets_at), minutes: .Some(minutes) })
-}
-
-// Expected scores come from Python Yoke's `score_quota_snapshot` at the same clock reading.
-priv fn points(primary: Option<Window>, secondary: Option<Window>) -> i64 {
-    match score(sort_windows(primary, secondary), 1_000_000.0) { .Some(x) => (x * 100.0).to_i64(), .None => -1 }
-}
-
-test "accounts are scored by use and pace" {
-    let five_hours = window(50, 1_009_000, 300)
-    let week = window(20, 1_300_000, 10_080)
-    assert points(five_hours, week) == 5960
-    assert points(week, five_hours) == 5960
-    assert points(window(30, 1_300_000, 10_080), .None) == 103_860
-    assert points(.None, .None) == 299_700
-    assert points(window(99, 1_000_500, 300), week) > 0
-    assert points(window(99, 1_009_000, 300), week) == -1
-    assert points(window(10, 1_009_000, 300), window(98, 1_300_000, 10_080)) == -1
+test "custom endpoints keep their routes and old aliases are ignored" {
+    let c = Config.from_env("/d", .None, .None, { k =>
+        match k[0..] {
+            "YOKE_CODEX_DOMAIN" => .Some("https://proxy.example/v1"),
+            "YOKE_CODEX_BASE_URL" => .Some("https://other.example"),
+            "YOKE_CODEX_API_KEY" => .Some("test"),
+            "YOKE_CODEX_WEBSOCKETS_MODEL" => .Some("gpt-6-luna"),
+            _ => .None,
+        }
+    })?
+    assert c.model == DEFAULT_MODEL && c.api_key == .Some("test")
+    assert websocket_url(c.base_url) == "wss://proxy.example/v1/responses"
+    assert (try find_model("gpt-5.6-luna")).is_err()
+    assert (try find_model("gpt-6-sol")).is_err()
 }
 
 test "a pasted address, query or code signs in" {
@@ -63,5 +65,5 @@ test "a pasted address, query or code signs in" {
 }
 
 test "malformed tokens are errors" {
-    for text in ["", "a", "a.b.c", "a.!!!.c", "e30.e30.x"] { assert (try account_of(text)).is_err() && (try expiry_of(text)).is_err() }
+    for text in ["", "a", "a.b.c", "a.!!!.c", "e30.e30.x"] { assert (try account_of(text)).is_err() }
 }

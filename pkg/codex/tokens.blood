@@ -28,14 +28,6 @@ priv fn account_of(token: str) -> str fails { yoke.ProviderError } {
         ?? fail .Failed { message: "Codex access token does not include an account ID." }
 }
 
-priv fn expiry_of(token: str) -> u64 fails { yoke.ProviderError } {
-    let exp = claims(token)?.get("exp") ?? std.json.Value.Null
-    let .Some(seconds) = exp.as_f64() else {
-        fail .Failed { message: "Codex access token does not include expiry metadata." }
-    }
-    (seconds * 1000.0).to_u64()
-}
-
 priv fn refresh_token(c: Config, old: Credentials) -> Credentials
     needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
     fails { yoke.ProviderError } {

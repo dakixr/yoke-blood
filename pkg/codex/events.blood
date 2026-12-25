@@ -26,7 +26,6 @@ priv enum Item {
 priv struct Call { item_id: str, call_id: str = "", name: str = "", arguments: str = "" }
 
 priv struct Stream {
-    wire: Wire
     text: str = ""
     has_text: bool = false
     /// Text of finished message items, used when no deltas arrived.
@@ -41,7 +40,6 @@ priv struct Stream {
 
 priv struct Finished {
     reply: yoke.Reply
-    phase: Option<str>
     response_id: Option<str>
     /// Output items exactly as received, for replay.
     output: Vec<str>
@@ -67,7 +65,7 @@ priv fn accept(mut s: Stream, event: std.json.Value, on_delta: |yoke.Delta| -> (
     let kind = yoke.opt_str(event, "type") ?? ""
     let response = event.get_view("response") ?? std.json.Value.Null
     match kind[0..] {
-        "error" | "response.failed" => fail classify(event, s.wire),
+        "error" | "response.failed" => fail classify(event),
         "response.created" => {
             if full(yoke.opt_str(response, "id")) is .Some(id) { s.response_id = .Some(id) }
         },
@@ -116,7 +114,6 @@ priv fn finish_item(mut s: Stream, item: Item) {
     match item {
         .Call { item_id, call_id, name, arguments } => store_call(mut s.calls, item_id, call_id, name, arguments),
         .Message { texts, phase, .. } => {
-            if !(s.wire is .WebSocket) { return }
             if (phase ?? "") == "final_answer" || (phase.is_some() && !s.phase.is_some()) { s.phase = phase.clone() }
             for t in texts { s.snapshot.push(t) }
         },
@@ -181,7 +178,7 @@ priv fn read_phase(v: std.json.Value) -> Option<str> {
 
 /// Builds the assistant message from everything the stream delivered.
 priv fn finish(move s: Stream) -> Finished {
-    let text = if s.has_text || !(s.wire is .WebSocket) { s.text.clone() } else { s.snapshot.clone() }
+    let text = if s.has_text { s.text.clone() } else { s.snapshot.clone() }
     let phase = s.phase.clone()
     if s.completed is .Some(response) {
         let seen = text.clone()
@@ -212,7 +209,7 @@ priv fn finish(move s: Stream) -> Finished {
     let usage = match s.usage { .Some(u) => upstream.usage(u), .None => yoke.Usage {} }
     Finished {
         reply: yoke.Reply { message: yoke.Message { role: .Assistant, content: text, phase: phase.clone(), calls }, usage },
-        phase, response_id: s.response_id.clone(), output: s.output.clone(),
+        response_id: s.response_id.clone(), output: s.output.clone(),
     }
 }
 
@@ -227,19 +224,14 @@ priv fn is_transient(text: str) -> bool {
 }
 
 /// Sorts an `error` or `response.failed` event into what to do about it.
-priv fn classify(event: std.json.Value, wire: Wire) -> Fault {
+priv fn classify(event: std.json.Value) -> Fault {
     let shown = event.encode()
     let response = event.get_view("response") ?? std.json.Value.Null
     let error = event.get_view("error") ?? std.json.Value.Null
-    if wire is .WebSocket && !error.is_object() { error = response.get_view("error") ?? std.json.Value.Null }
+    if !error.is_object() { error = response.get_view("error") ?? std.json.Value.Null }
     let words: Vec<str> = []
     for key in ["type", "code", "message"] { words.push(std.text.lower(yoke.opt_str(error, key) ?? "")) }
     let text = std.text.join(words, " ")
-    if !(wire is .WebSocket) {
-        if is_transient(text) { return .Server { message: "Codex stream failed: $shown" } }
-        if text.contains("rate_limit") { return .RateLimited { message: "Codex stream rate limited: $shown", wait_ms: .None } }
-        return .Rejected { message: "Codex stream failed: $shown", status: .None }
-    }
     let status = status_of(event) ?? status_of(response) ?? 0
     if text.contains("websocket_connection_limit_reached") {
         return .Server { message: "Codex WebSocket connection limit reached: $shown" }

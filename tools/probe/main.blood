@@ -51,7 +51,7 @@ fn read_messages(list: std.json.Value) -> Vec<yoke.Message> {
 
 fn tools_of(s: std.json.Value) -> str { if get(s, "tools").is_array() { get(s, "tools").encode() } else { "" } }
 
-fn show(result: Result<yoke.Reply, yoke.ProviderError>, phase: Option<str>) -> yoke.Obj {
+fn show(result: Result<yoke.Reply, yoke.ProviderError>) -> yoke.Obj {
     match result {
         .Ok(r) => {
             let calls = r.message.calls.map({ c =>
@@ -60,7 +60,7 @@ fn show(result: Result<yoke.Reply, yoke.ProviderError>, phase: Option<str>) -> y
             let o = yoke.Obj.new().str("text", r.message.content).raw("calls", yoke.json_list(calls))
                 .num("input", r.usage.input.to_i64()).num("output", r.usage.output.to_i64()).num("cached", r.usage.cached.to_i64())
             if r.message.reasoning is .Some(t) { o = o.str("reasoning", t) }
-            if phase is .Some(p) { o = o.str("phase", p) }
+            if r.message.phase is .Some(p) { o = o.str("phase", p) }
             o
         },
         .Err(.Cancelled) => yoke.Obj.new().bool("cancelled", true),
@@ -78,7 +78,6 @@ fn run_codex(s: std.json.Value, base_url: str, dir: str)
     let config = codex.Config.from_env(dir, yoke.opt_str(s, "model"), yoke.opt_str(s, "effort"), { k => std.sys.Env.var(k) })?
     config.base_url = "$base_url${yoke.opt_str(s, "path") ?? "/backend-api"}"
     config.token_url = "$base_url/oauth/token"
-    config.usage_url = "$base_url/usage"
     config.session_id = .Some("session-1")
     config.api_key = yoke.opt_str(s, "api_key")
     config.max_retries = yoke.opt_u64(s, "max_retries") ?? 3
@@ -87,15 +86,12 @@ fn run_codex(s: std.json.Value, base_url: str, dir: str)
     let client = codex.open(config)?
     defer codex.Client.close(move client)
     let tools = tools_of(s)
-    let sse = yoke.flag(s, "sse")
     let history: Vec<yoke.Message> = []
     let turns = get(s, "turns")
     for i in 0..turns.len() {
         let t = turns.at(i) ?? std.json.Value.Null
         if yoke.flag(t, "reset") { history = [] }
         if yoke.flag(t, "start_turn") { client.start_turn() }
-        if yoke.opt_str(t, "model") is .Some(id) { client.set_model(id, yoke.opt_str(t, "effort"))? }
-        if yoke.opt_str(t, "session") is .Some(id) { client.set_session(id) }
         history.append_move(read_messages(get(t, "add")))
         let idle = yoke.opt_u64(t, "idle_ms") ?? 0
         for _ in 0..idle / 50 {
@@ -115,8 +111,6 @@ fn run_codex(s: std.json.Value, base_url: str, dir: str)
                         let made = codex.generate_image(mut client, "a cat", yoke.str_list(t, "references"))?
                         yoke.Reply { message: yoke.Message { role: .Assistant, content: made }, usage: yoke.Usage {} }
                     }
-                } else if sse {
-                    try codex.complete_sse(mut client, history, tools, { d => if d is .Text(x) { streamed.push(x) } })
                 } else {
                     try codex.complete(mut client, history, tools, { d => if d is .Text(x) { streamed.push(x) } })
                 }
@@ -124,7 +118,7 @@ fn run_codex(s: std.json.Value, base_url: str, dir: str)
             }
         }
         let prompt = limit == 60_000 || (std.sys.Clock.now() - began) / 1_000_000 < limit + 500
-        print(show(result, client.phase()).str("streamed", streamed).bool("prompt", prompt))
+        print(show(result).str("streamed", streamed).bool("prompt", prompt))
         if result is .Ok(r) { history.push(r.message.clone()) }
     }
 }
@@ -154,7 +148,7 @@ fn run_zai(s: std.json.Value, base_url: str)
             }
         }
         let prompt = limit == 60_000 || (std.sys.Clock.now() - began) / 1_000_000 < limit + 500
-        print(show(result, .None).str("streamed", streamed).bool("prompt", prompt))
+        print(show(result).str("streamed", streamed).bool("prompt", prompt))
         if result is .Ok(r) { history.push(r.message.clone()) }
     }
 }
