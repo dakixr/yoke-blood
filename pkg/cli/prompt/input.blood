@@ -1,0 +1,158 @@
+/// Turns raw terminal input into key presses, pastes and terminal reports.
+namespace cli
+
+pub enum Signal {
+    Pressed(Press),
+    Resized { cols: u64, rows: u64 },
+    /// Where the terminal says its cursor is, counted from 0.
+    CursorAt { row: u64 },
+}
+
+priv const PASTE_OPEN: str = "\x1b[200~"
+priv const PASTE_CLOSE: str = "\x1b[201~"
+priv const HOLD_NS: u64 = 25_000_000
+
+/// Pastes are taken out before the decoder sees them: it drops one that is over 1 MiB.
+pub struct Keyboard {
+    priv stream: terminal.InputStream = terminal.input_stream()
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv pasting: bool = false
+    priv paste: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Bytes that may be the start of a paste marker.
+    priv held: str = ""
+    priv held_until: u64 = 0
+}
+
+/// When an unfinished key becomes a complete one, or 0.
+pub fn Keyboard.deadline(k: Keyboard) -> u64 {
+    if k.held_until != 0 && !k.pasting { k.held_until } else { k.stream.deadline }
+}
+
+/// Expect an answer to a cursor position request. Without this it would read as a key.
+pub fn Keyboard.expect_cursor(mut k: Keyboard) { k.stream.cursor.form.expect_cpr = true }
+
+/// Decodes what `bytes` completes. Call with no bytes at `deadline`.
+pub fn Keyboard.feed(mut k: Keyboard, bytes: [u8], report: bool, now: u64) -> Vec<Signal> {
+    let out: Vec<Signal> = []
+    if report {
+        decode_keys(mut k, bytes, true, now, mut out)
+        return out
+    }
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(k.held)
+    // An Esc the decoder still waits on may open a paste too.
+    if bytes.len > 0 && bytes[0] == '[' && waiting(k) == 1 && k.buf.view_of()[k.buf.len() - 1] == 27 {
+        k.buf.clear()
+        let form = k.stream.cursor.form
+        k.stream = terminal.input_stream()
+        k.stream.cursor.form = form
+        raw.push_byte(27)
+    }
+    let give_up = bytes.len == 0 && !k.pasting
+    k.held = ""
+    k.held_until = 0
+    raw.push_bytes(bytes)
+    let all: [u8] = raw.view_of()
+    let at: u64 = 0
+    while at < all.len {
+        let marker: str = if k.pasting { PASTE_CLOSE } else { PASTE_OPEN }
+        let hit = find_marker(all, at, marker)
+        let end = if hit < all.len || give_up { hit } else { all.len - partial_marker(all, at, marker) }
+        if k.pasting { k.paste.push_bytes(all[at..end]) } else { decode_keys(mut k, all[at..end], false, now, mut out) }
+        if hit == all.len {
+            if end < all.len {
+                k.held = std.text.from_utf8_lossy(all[end..all.len])
+                k.held_until = now + HOLD_NS
+            }
+            break
+        }
+        if k.pasting {
+            let s = std.text.from_utf8_lossy(k.paste.view_of()).replace("\r\n", "\n").replace("\r", "\n")
+            k.paste.clear()
+            out.push(.Pressed(Press { name: "paste", text: s, pasted: true }))
+        }
+        k.pasting = !k.pasting
+        at = hit + marker.len()
+    }
+    if bytes.len == 0 { decode_keys(mut k, bytes, false, now, mut out) }
+    out
+}
+
+/// Where `marker` starts in `all` at or after `at`, or the end.
+priv fn find_marker(all: [u8], at: u64, marker: str) -> u64 {
+    let want: [u8] = marker
+    let i = at
+    while true {
+        i = std.bytes.find_byte(all, i, all.len, 27)
+        if i + want.len > all.len { return all.len }
+        if std.slice.eq(all[i..i + want.len], want) { return i }
+        i += 1
+    }
+    all.len
+}
+
+/// How many bytes at the end could begin `marker`. A lone Esc is a key, so it does not count
+/// outside a paste.
+priv fn partial_marker(all: [u8], at: u64, marker: str) -> u64 {
+    let want: [u8] = marker
+    let least: u64 = if marker == PASTE_OPEN { 2 } else { 1 }
+    let n = std.num.min(want.len - 1, all.len - at)
+    while n >= least {
+        if std.slice.eq(all[all.len - n..all.len], want[0..n]) { return n }
+        n -= 1
+    }
+    0
+}
+
+priv fn waiting(k: Keyboard) -> u64 { if k.stream.cursor.at < k.buf.len() { k.buf.len() - k.stream.cursor.at } else { 0 } }
+
+priv fn decode_keys(mut k: Keyboard, bytes: [u8], report: bool, now: u64, mut out: Vec<Signal>) {
+    let at: u64 = 0
+    while true {
+        // The decoder calls both CR and LF Enter. LF is Ctrl+J.
+        let end = std.bytes.find_byte(bytes, at, bytes.len, 10)
+        push_events(mut k, bytes[at..end], report, now, mut out)
+        if end == bytes.len { break }
+        if waiting(k) == 0 {
+            out.push(.Pressed(Press { name: "c-j" }))
+        } else {
+            push_events(mut k, bytes[end..end + 1], report, now, mut out)
+        }
+        at = end + 1
+    }
+}
+
+priv fn push_events(mut k: Keyboard, bytes: [u8], report: bool, now: u64, mut out: Vec<Signal>) {
+    terminal.compact_input(mut k.stream, mut k.buf)
+    k.buf.push_bytes(bytes)
+    while true {
+        let ev = if report { terminal.decode_host_report(mut k.stream, k.buf.view_of(), now) } else { terminal.decode(mut k.stream, k.buf.view_of(), now) }
+        match ev {
+            .None => break,
+            .Key { code, mods, kind, .. } => {
+                if kind != terminal.KEY_RELEASE { out.push(.Pressed(press_of(code, mods))) }
+            },
+            .Resize { cols, rows, .. } => out.push(.Resized { cols: cols.to_u64(), rows: rows.to_u64() }),
+            .Unknown { span } => {
+                let from = span.off.to_u64()
+                let to = from + span.len.to_u64()
+                if to <= k.buf.len() {
+                    if cursor_row(k.buf.view_of()[from..to]) is .Some(row) { out.push(.CursorAt { row }) }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// The row in `ESC [ row ; column R`.
+priv fn cursor_row(b: [u8]) -> Option<u64> {
+    if b.len < 6 || b[b.len - 1] != 'R' { return .None }
+    let n: u64 = 0
+    let i: u64 = 2
+    while i < b.len && b[i] >= '0' && b[i] <= '9' && n < 100_000 {
+        n = n * 10 + (b[i] - '0').to_u64()
+        i += 1
+    }
+    if n == 0 { .None } else { .Some(n - 1) }
+}

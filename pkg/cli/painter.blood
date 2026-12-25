@@ -1,0 +1,168 @@
+/// Draws frames under the output in the terminal's normal screen, and sends finished output above
+/// them, where it scrolls into the terminal's own history.
+namespace cli
+
+pub struct Painter {
+    cols: u64
+    rows: u64
+    /// The rows on screen now, encoded, from the top of the part the UI owns.
+    priv shown: Vec<str> = []
+    /// The row the cursor is on, counted from the top of that part.
+    priv at: u64 = 0
+    /// The screen row that part starts on, once the terminal has said.
+    priv top: Option<u64> = .None
+    /// The cursor row at the time of the position request that is still open.
+    priv asked: Option<u64> = .None
+    priv stale: bool = false
+    priv full: bool = false
+    priv saved: Vec<str> = []
+    priv title: str = ""
+}
+
+priv fn csi(mut out: std.bytes.Bytes, n: u64, end: str) {
+    out.push_str("\x1b[")
+    out.push_u64(n)
+    out.push_str(end)
+}
+
+/// Moves to column 0 of `row`. Going down makes new rows when the screen ends.
+priv fn go_to(mut p: Painter, row: u64, mut out: std.bytes.Bytes) {
+    if row < p.at { csi(mut out, p.at - row, "A") }
+    for _i in p.at..std.num.max(row, p.at) { out.push_str("\n") }
+    out.push_str("\r")
+    p.at = row
+}
+
+/// Asks where the cursor is. True when a request was written, so the answer is expected.
+priv fn ask_position(mut p: Painter, mut out: std.bytes.Bytes) -> bool {
+    if p.asked.is_some() || p.top.is_some() || p.full { return false }
+    out.push_str("\x1b[6n")
+    p.asked = .Some(p.at)
+    p.stale = false
+    true
+}
+
+/// The terminal's answer. True when the frame can now fill the screen.
+pub fn Painter.cursor_at(mut p: Painter, row: u64) -> bool {
+    let .Some(at) = p.asked else { return false }
+    p.asked = .None
+    if p.stale { return true }
+    p.top = .Some(row.saturating_sub(at))
+    true
+}
+
+/// The screen changed size, or another program wrote on it.
+pub fn Painter.reset(mut p: Painter, cols: u64, rows: u64, mut out: std.bytes.Bytes) {
+    p.cols = std.num.max(cols, 1)
+    p.rows = std.num.max(rows, 1)
+    if p.full {
+        p.shown = []
+        out.push_str("\x1b[H\x1b[2J")
+        p.at = 0
+        p.saved = []
+    } else {
+        go_to(mut p, 0, mut out)
+        out.push_str("\x1b[J")
+        p.shown = []
+    }
+    p.top = .None
+    p.stale = true
+}
+
+/// Draws waiting output, then the frame. True when a position request went out.
+pub fn Painter.paint(mut p: Painter, mut u: Ui, now: u64, mut out: std.bytes.Bytes) -> bool {
+    out.push_str("\x1b[?2026h\x1b[?25l")
+    if !p.full && u.mode == .Prompt { flush_blocks(mut p, mut u, mut out) }
+    let room = match p.top { .Some(t) => p.rows.saturating_sub(t), .None => 0 }
+    let f = u.frame(p.cols, p.rows, room, now)
+    if f.full != p.full {
+        switch_screen(mut p, f.full, mut out)
+        if !p.full && u.mode == .Prompt && u.blocks.len() > 0 {
+            flush_blocks(mut p, mut u, mut out)
+            f = u.frame(p.cols, p.rows, match p.top { .Some(t) => p.rows.saturating_sub(t), .None => 0 }, now)
+        }
+    }
+    draw_rows(mut p, f.rows, mut out)
+    if f.cursor is .Some(c) {
+        go_to(mut p, c.0, mut out)
+        if c.1 > 0 { csi(mut out, c.1, "C") }
+        out.push_str("\x1b[?25h")
+    }
+    let asked = ask_position(mut p, mut out)
+    out.push_str("\x1b[?2026l")
+    let title = u.title()
+    if title != p.title && u.open {
+        out.push_str("\x1b]2;$title\x07")
+        p.title = title
+    }
+    asked
+}
+
+priv fn draw_rows(mut p: Painter, rows: Vec<Text>, mut out: std.bytes.Bytes) {
+    let next: Vec<str> = []
+    for i in 0..rows.len() {
+        let line = std.bytes.Bytes.new()
+        rows[i].draw(mut line)
+        let s = std.text.from_utf8_lossy(line.view_of())
+        if i >= p.shown.len() || p.shown[i] != s {
+            go_to(mut p, i, mut out)
+            out.push_str("\x1b[K")
+            out.push_str(s)
+        }
+        next.push(s)
+    }
+    if next.len() < p.shown.len() {
+        go_to(mut p, next.len(), mut out)
+        out.push_str("\x1b[J")
+    }
+    p.shown = next
+    if !p.full && p.top is .Some(t) { if t + p.shown.len() > p.rows { p.top = .Some(p.rows.saturating_sub(p.shown.len())) } }
+}
+
+priv fn switch_screen(mut p: Painter, full: bool, mut out: std.bytes.Bytes) {
+    if full {
+        // The terminal saves the cursor here and puts it back on return.
+        go_to(mut p, 0, mut out)
+        p.saved = std.mem.replace(mut p.shown, [])
+        out.push_str("\x1b[?1049h\x1b[H\x1b[2J")
+    } else {
+        out.push_str("\x1b[?1049l")
+        p.shown = std.mem.replace(mut p.saved, [])
+        if p.shown.len() == 0 { out.push_str("\r\x1b[J") }
+    }
+    p.at = 0
+    p.full = full
+}
+
+priv fn flush_blocks(mut p: Painter, mut u: Ui, mut out: std.bytes.Bytes) {
+    if u.blocks.len() == 0 { return }
+    go_to(mut p, 0, mut out)
+    out.push_str("\x1b[J")
+    let n: u64 = 0
+    for b in u.blocks {
+        if b is .Bell { out.push_str("\x07") }
+        for r in b.rows(p.cols, u.setup.diagrams) {
+            r.draw(mut out)
+            out.push_str("\r\n")
+            n += 1
+        }
+    }
+    u.blocks = []
+    p.shown = []
+    if p.top is .Some(t) { p.top = .Some(std.num.min(t.saturating_add(n), p.rows - 1)) }
+    if n > 0 { p.stale = true }
+}
+
+/// Clears the UI's rows, so the shell prompt follows the output.
+pub fn Painter.finish(mut p: Painter, mut u: Ui, mut out: std.bytes.Bytes) {
+    if p.full { switch_screen(mut p, false, mut out) }
+    flush_blocks(mut p, mut u, mut out)
+    go_to(mut p, 0, mut out)
+    out.push_str("\x1b[J")
+}
+
+/// Forgets where the UI was drawn. The next frame starts at the cursor.
+pub fn Painter.forget(mut p: Painter) {
+    p.shown = []
+    p.at = 0
+}

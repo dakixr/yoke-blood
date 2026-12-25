@@ -1,6 +1,14 @@
 Lock {
   deps: [
     LockedDep {
+      name: "ansi"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:b864048934c46c722a31dd0620dedaff891ec6af515303737d317db56d186634"
+      path: "pkg/ansi"
+    }
+    LockedDep {
       name: "bsqlite"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -40,6 +48,16 @@ Lock {
       path: "pkg/image"
     }
     LockedDep {
+      name: "md"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:cc5541fe98de46ff69c2a2cb8c8bc17aed24513a6fdf129e87a81ac8267f47fb"
+      path: "pkg/md"
+      deps: ["ansi", "html"]
+    }
+    LockedDep {
       name: "pdf"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -67,6 +85,27 @@ Lock {
       caps: [.Clock]
     }
     LockedDep {
+      name: "syntax"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:766fa31e2f50aed883fbf7fc5e5e79a43b9f765fb22b3e48d018837ac1831ad4"
+      path: "pkg/syntax"
+    }
+    LockedDep {
+      name: "terminal"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:5d3b4f1b884b63de79095710554faee4b285a508a59136c74120cd0181ca5b13"
+      path: "pkg/terminal"
+      deps: ["ansi", "ui.tokens"]
+      caps: [.Env]
+      allow_ffi: true
+    }
+    LockedDep {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -84,6 +123,14 @@ Lock {
       path: "pkg/tls/io"
       deps: ["tls"]
       caps: [.Fs, .Net]
+    }
+    LockedDep {
+      name: "ui.tokens"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:d275be61948974cf0b468b96c8951d0096cb70eac0be945800abdc2e294dfe42"
+      path: "pkg/ui/tokens"
     }
     LockedDep {
       name: "zip"

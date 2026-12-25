@@ -1,0 +1,193 @@
+/// Mermaid diagrams as box-drawing text.
+///
+/// The files in this directory are a port of grok-mermaid v0.2.2
+/// (https://github.com/xl0/grok-mermaid), Copyright Alexey Zaytsev, licensed under the Apache
+/// License, Version 2.0, which Python Yoke uses. The same source gives the same drawing.
+namespace cli
+
+@derive(Copy, Eq) priv enum Paint_ { None, Border, Text, Edge, EdgeLabel, Title }
+
+priv const UP: u8 = 1
+priv const DOWN: u8 = 2
+priv const LEFT: u8 = 4
+priv const RIGHT: u8 = 8
+priv const DOTTED: u8 = 1
+priv const THICK: u8 = 2
+priv const SOLID: u8 = 4
+
+/// A bigger drawing would never fit a terminal.
+priv const CANVAS_MAX: u64 = 262_144
+
+/// A grid of cells. A wide character leaves the cell after it empty.
+priv struct Canvas {
+    w: u64
+    h: u64
+    ch: Vec<str>
+    cls: Vec<Paint_>
+    /// Which ways a line leaves each cell, resolved to a character at the end.
+    mask: Vec<u8>
+    line: Vec<u8>
+    taken: Vec<bool>
+    pen: u8 = SOLID
+}
+
+priv fn canvas(w: u64, h: u64) -> Canvas {
+    let n = w * h
+    Canvas { w, h, ch: Vec.filled(n, " "), cls: Vec.filled(n, .None), mask: Vec.filled(n, 0), line: Vec.filled(n, 0), taken: Vec.filled(n, false) }
+}
+
+priv fn put(mut c: Canvas, x: u64, y: u64, s: str, cls: Paint_) {
+    if x >= c.w || y >= c.h { return }
+    c.ch[y * c.w + x] = s.clone()
+    c.cls[y * c.w + x] = cls
+}
+
+/// Adds ways to a free cell. A border stays a border.
+priv fn add_ways(mut c: Canvas, x: u64, y: u64, ways: u8, cls: Paint_) {
+    if x >= c.w || y >= c.h { return }
+    let i = y * c.w + x
+    if c.taken[i] { return }
+    c.mask[i] = c.mask[i] | ways
+    c.line[i] = c.line[i] | c.pen
+    if c.cls[i] != .Border { c.cls[i] = cls }
+}
+
+/// Adds ways even to a taken cell, so a line can meet a border.
+priv fn join_ways(mut c: Canvas, x: u64, y: u64, ways: u8) {
+    if x >= c.w || y >= c.h { return }
+    let i = y * c.w + x
+    c.mask[i] = c.mask[i] | ways
+    if c.cls[i] != .Border { c.cls[i] = .Edge }
+}
+
+priv fn line_down(mut c: Canvas, x: u64, y0: u64, y1: u64) {
+    let a = std.num.min(y0, y1)
+    let b = std.num.max(y0, y1)
+    for y in a..=b { add_ways(mut c, x, y, (if y > a { UP } else { 0 }) | (if y < b { DOWN } else { 0 }), .Edge) }
+}
+
+priv fn line_across(mut c: Canvas, y: u64, x0: u64, x1: u64) {
+    let a = std.num.min(x0, x1)
+    let b = std.num.max(x0, x1)
+    for x in a..=b { add_ways(mut c, x, y, (if x > a { LEFT } else { 0 }) | (if x < b { RIGHT } else { 0 }), .Edge) }
+}
+
+/// Copies a finished drawing into this one.
+priv fn stamp(mut c: Canvas, sub: Canvas, ox: u64, oy: u64) {
+    for sy in 0..sub.h {
+        for sx in 0..sub.w {
+            if ox + sx >= c.w || oy + sy >= c.h { continue }
+            let from = sy * sub.w + sx
+            let to = (oy + sy) * c.w + ox + sx
+            c.ch[to] = sub.ch[from].clone()
+            c.cls[to] = sub.cls[from]
+            c.line[to] = sub.line[from]
+            c.taken[to] = true
+        }
+    }
+}
+
+priv const WAY_CHARS: [str; 16] = [" ", "│", "│", "│", "─", "┘", "┐", "┤", "─", "└", "┌", "├", "─", "┴", "┬", "┼"]
+
+/// Turns the ways of each cell into characters.
+priv fn draw_ways(mut c: Canvas) {
+    for i in 0..c.ch.len() {
+        if c.mask[i] == 0 || c.ch[i] != " " { continue }
+        let s = WAY_CHARS[(c.mask[i] & 15).to_u64()]
+        c.ch[i] = if c.line[i] == DOTTED { swap_char(s, "─╌│╎", false) } else if c.line[i] == THICK { swap_char(s, "─━│┃┌┏┐┓└┗┘┛├┣┤┫┬┳┴┻┼╋", false) } else { s.clone() }
+    }
+}
+
+/// Looks `s` up in a list of pairs. With `both` the pairs work in either direction.
+priv fn swap_char(s: str, pairs: str, both: bool) -> str {
+    let first: Option<u32> = .None
+    for c in pairs.chars() {
+        match first {
+            .None => { first = .Some(c) },
+            .Some(a) => {
+                if std.text.from_scalar(a) == s { return std.text.from_scalar(c) }
+                if both && std.text.from_scalar(c) == s { return std.text.from_scalar(a) }
+                first = .None
+            },
+        }
+    }
+    s.clone()
+}
+
+priv fn swap_cells(mut c: Canvas, i: u64, j: u64) {
+    let a = c.ch[i].clone()
+    c.ch[i] = c.ch[j].clone()
+    c.ch[j] = a
+    let p = c.cls[i]
+    c.cls[i] = c.cls[j]
+    c.cls[j] = p
+}
+
+/// Mirrors top to bottom. Text still reads left to right.
+priv fn flip_rows(mut c: Canvas) {
+    for y in 0..c.h / 2 { for x in 0..c.w { swap_cells(mut c, y * c.w + x, (c.h - 1 - y) * c.w + x) } }
+    for s in mut c.ch { s = swap_char(s, "┌└┐┘┏┗┓┛╭╰╮╯┬┴┳┻▼▲▽△", true) }
+}
+
+/// Mirrors left to right, then turns each run of text back around.
+priv fn flip_columns(mut c: Canvas) {
+    for y in 0..c.h { for x in 0..c.w / 2 { swap_cells(mut c, y * c.w + x, y * c.w + c.w - 1 - x) } }
+    for s in mut c.ch { s = swap_char(s, "┌┐└┘┏┓┗┛╭╮╰╯├┤┣┫▶◄▷◁", true) }
+    for y in 0..c.h {
+        let x: u64 = 0
+        while x < c.w {
+            let cls = c.cls[y * c.w + x]
+            let from = x
+            x += 1
+            if cls != .Text && cls != .EdgeLabel { continue }
+            while x < c.w && c.cls[y * c.w + x] == cls { x += 1 }
+            let i = y * c.w + from
+            let j = y * c.w + x - 1
+            while i < j {
+                swap_cells(mut c, i, j)
+                i += 1
+                j -= 1
+            }
+        }
+    }
+}
+
+priv fn paint_style(p: Paint_) -> Style {
+    match p {
+        .Border => Style { fg: GREY, attrs: DIM },
+        .Edge => Style { fg: ACCENT },
+        .EdgeLabel => Style { fg: ACCENT, attrs: ITALIC },
+        .Title => Style { attrs: BOLD },
+        _ => PLAIN,
+    }
+}
+
+/// The drawing as rows, without the empty ones above and below.
+priv fn canvas_rows(c: Canvas) -> Vec<Text> {
+    let out: Vec<Text> = []
+    for y in 0..c.h {
+        let end: u64 = 0
+        for x in 0..c.w { if c.ch[y * c.w + x] != " " { end = x + 1 } }
+        let row = Text {}
+        for x in 0..end { row.push(c.ch[y * c.w + x], paint_style(c.cls[y * c.w + x])) }
+        if end > 0 || out.len() > 0 { out.push(row) }
+    }
+    while out.len() > 0 && out[out.len() - 1].is_empty() { out.truncate(out.len() - 1) }
+    out
+}
+
+/// Writes text from `x` on. With `over`, lines under it go away.
+priv fn write_text(mut c: Canvas, s: str, x: u64, y: u64, cls: Paint_, over: bool) {
+    let at: u64 = 0
+    let col = x
+    while at < s.len() {
+        let next = std.text.next_grapheme(s, at)
+        let w = std.text.str_width_range(s, at, next)
+        for k in 0..w {
+            if over && col + k < c.w && y < c.h { c.mask[y * c.w + col + k] = 0 }
+            put(mut c, col + k, y, if k == 0 { s[at..next].clone() } else { "" }, cls)
+        }
+        col += w
+        at = next
+    }
+}

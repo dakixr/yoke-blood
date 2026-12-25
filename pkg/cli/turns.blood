@@ -1,0 +1,219 @@
+/// What backend events do to the UI: turns, output, and answers to requests.
+namespace cli
+
+pub fn Ui.on(mut u: Ui, e: Event, now: u64) needs { Backend } {
+    match e {
+        .View(v) => on_view(mut u, v, now),
+        .Session(s) => { u.session = s.clone() },
+        .Opened { session, messages, images, reason } => on_opened(mut u, session, messages, images, reason, now),
+        .Turn { input, event } => {
+            if u.fenced.contains(input) { return }
+            if u.turn.input != input { switch_turn(mut u, input, now) }
+            on_progress(mut u, event)
+        },
+        .Settled { input, outcome, text } => on_settled(mut u, input, outcome, text, now),
+        .Compacted(c) => {
+            u.turn.running = false
+            u.note(if c.reason == "none" { "Nothing to compact right now." } else { compaction_line(c) })
+        },
+        .Permission(r) => {
+            u.waiting.push(.Permission(r.clone()))
+            u.say(.Bell)
+        },
+        .Question(q) => {
+            u.waiting.push(.Question(q.clone()))
+            u.say(.Bell)
+        },
+        .RequestClosed { id } => close_request(mut u, id),
+        .Skills(list) => { u.skills = list.clone() },
+        .Notice(s) => u.note(s),
+        .Warning(s) => u.say(.Warning(s.clone())),
+        .Connected(up) => u.note(if up { "Reconnected to the daemon." } else { "Lost the daemon. Reconnecting..." }),
+        _ => on_answer(mut u, e, now),
+    }
+    next_request(mut u)
+}
+
+priv fn on_view(mut u: Ui, v: View, now: u64) {
+    u.view = v.clone()
+    u.view_at = now
+    if v.input.len() > 0 && v.input != u.turn.input && !u.fenced.contains(v.input) && !u.local.contains(v.input) { observe(mut u, v.input, v.prompt, now) }
+}
+
+/// Starts showing a turn this terminal did not send: a queued prompt, or another client's.
+priv fn observe(mut u: Ui, input: str, prompt: str, now: u64) {
+    if u.local.contains(input) { return }
+    u.turn = Turn { input: input.clone(), running: true, started: now, number: u.turn.number + 1 }
+    if prompt.len() > 0 { u.say(.User(prompt.clone())) }
+}
+
+priv fn switch_turn(mut u: Ui, input: str, now: u64) {
+    if !u.local.contains(input) {
+        observe(mut u, input, "", now)
+    } else {
+        // Line mode sends several prompts at once and shows them in turn.
+        u.turn = Turn { input: input.clone(), running: true, local: true, started: now, number: u.turn.number + 1 }
+    }
+}
+
+priv fn on_opened(mut u: Ui, session: SessionInfo, messages: Vec<Message>, images: Vec<str>, reason: Opening, now: u64) needs { Backend } {
+    let old = u.session.id.clone()
+    if !u.open && !u.setup.basic { u.say(.Remark("Version ${u.setup.version}")) }
+    u.session = session.clone()
+    u.images = images.clone()
+    u.view = View {}
+    u.turn = Turn { number: u.turn.number }
+    u.calls = []
+    match reason {
+        .New => u.note("Started new session ${session.id}"),
+        .Forked => u.note("Forked session $old -> ${session.id}"),
+        .Resumed => u.blocks.append_move(history_blocks(messages)),
+        .Started => {},
+    }
+    let first = !u.open
+    u.open = true
+    Backend.send(.Load(.Skills))
+    if first && (u.setup.prompt.len() > 0 || u.setup.images.len() > 0) {
+        u.images.append_move(u.setup.images.clone())
+        u.submit(u.setup.prompt.clone(), false, now)
+    }
+}
+
+priv fn tool_text(mut u: Ui, text: str, failed: bool) {
+    if !u.turn.said_tools { u.say(.Tool { text: "", failed: false }) }
+    u.turn.said_tools = true
+    u.say(.Tool { text: text.clone(), failed })
+}
+
+priv fn on_progress(mut u: Ui, e: TurnEvent) {
+    match e {
+        .ModelStarted | .ModelEnded => {},
+        .Commentary(s) => { if s.trim().len() > 0 { u.say(.Agent(s.trim())) } },
+        .ToolStarted { id, name, arguments } => {
+            tool_text(mut u, tool_line(name, arguments), false)
+            u.turn.tools += 1
+            u.calls.push(ToolCall { id: id.clone(), name: name.clone(), arguments: arguments.clone() })
+        },
+        .ToolOutput { id, stream, text } => {
+            for c in mut u.calls { if c.id == id { c.output.push(OutputChunk { stream: stream.clone(), text: text.clone() }) } }
+        },
+        .ToolEnded { id, ok, result } => {
+            for c in mut u.calls {
+                if c.id != id { continue }
+                c.status = if ok { .Ok } else { .Failed }
+                c.result = result.clone()
+            }
+            if !ok { tool_text(mut u, tool_error_line(result), true) }
+        },
+        .ContextUsed(c) => { u.session.usage = .Some(c) },
+        .ProviderRetry { text, .. } => u.say(.Warning(text.clone())),
+        .ProviderRecovered { text } => u.say(.Warning(text.clone())),
+        .CompactionStarted { tokens } => tool_text(mut u, "compact: summarizing $tokens input tokens…", false),
+        .CompactionEnded { ok, seconds, chars, error } => {
+            tool_text(mut u, if ok { "compact: ✓ ${seconds}s ($chars chars)" } else { "compact: ✗ failed after ${seconds}s ($error)" }, !ok)
+        },
+        .ContextCompacted(c) => u.note(compaction_line(c)),
+    }
+    if u.mode == .Panes && u.panes.kind == .Tools { fill_panes(mut u) }
+}
+
+priv fn drop_id(mut list: Vec<str>, id: str) { list.retain({ x => x != id }) }
+
+priv fn on_settled(mut u: Ui, input: str, outcome: Outcome, text: str, now: u64) {
+    if u.fenced.contains(input) {
+        drop_id(mut u.fenced, input)
+        return
+    }
+    let local = u.local.contains(input)
+    drop_id(mut u.local, input)
+    let mine = u.turn.input == input
+    match outcome {
+        .Completed => u.say(if u.setup.basic { .Remark(text.trim_end()) } else { .Agent(text.clone()) }),
+        .Failed => { if local { u.say(.Error(text.clone())) } else { u.note("Current turn failed. Check the daemon error for details.") } },
+        .Stopped => u.note(STOPPED),
+    }
+    if local && u.setup.basic && outcome == .Completed { u.say(.Bell) }
+    if !mine { return }
+    u.turn.running = false
+    if local { summarize(mut u, now, false) }
+    if local && !u.setup.basic && outcome == .Completed { u.say(.Bell) }
+}
+
+priv const STOPPED: str = "Stopped current turn. Send a correction to continue from here."
+
+/// The "Worked for" line, for turns of a minute or more unless `always`.
+priv fn summarize(mut u: Ui, now: u64, always: bool) {
+    if u.turn.started == 0 { return }
+    let ms = now.saturating_sub(u.turn.started) / 1_000_000
+    if ms < 60_000 && !always { return }
+    let tools: str = if u.turn.tools == 0 { "" } else if u.turn.tools == 1 { " · 1 tool" } else { " · ${u.turn.tools} tools" }
+    u.say(.Remark("Worked for ${duration_text(ms)}$tools"))
+}
+
+/// Stops the turn on screen. What it still sends is dropped.
+pub fn Ui.stop_turn(mut u: Ui, now: u64) -> bool needs { Backend } {
+    if !u.busy() { return false }
+    let input: str = if u.view.input.len() > 0 { u.view.input.clone() } else { u.turn.input.clone() }
+    if input.len() == 0 || u.fenced.contains(input) { return false }
+    u.fenced.push(input.clone())
+    drop_id(mut u.local, input)
+    Backend.send(.Stop { input })
+    u.note(STOPPED)
+    summarize(mut u, now, true)
+    u.turn.running = false
+    true
+}
+
+/// Sends `text` with the draft images: as a new turn, steering the current one, or to the queue.
+pub fn Ui.submit(mut u: Ui, text: str, queue: bool, now: u64) needs { Backend } {
+    let busy = u.busy()
+    u.sent += 1
+    let id = "inp_${u.setup.tag}${u.sent}"
+    let images = std.mem.replace(mut u.images, [])
+    let steer = busy && !queue && !u.setup.basic
+    if busy && u.setup.basic {
+        u.local.push(id.clone())
+        u.say(.User(text.clone()))
+    }
+    if !busy || steer {
+        if steer {
+            let old: str = if u.view.input.len() > 0 { u.view.input.clone() } else { u.turn.input.clone() }
+            if old.len() > 0 && !u.fenced.contains(old) { u.fenced.push(old.clone()) }
+            drop_id(mut u.local, old)
+        }
+        let kept = steer && u.turn.started != 0
+        u.turn = Turn {
+            input: id.clone(), running: true, local: true, number: u.turn.number + 1,
+            started: if kept { u.turn.started } else { now },
+            tools: if kept { u.turn.tools } else { 0 },
+        }
+        u.local.push(id.clone())
+        u.say(.User(text.clone()))
+        if steer { u.note("Model steered.") }
+    }
+    Backend.send(.Submit { id, text: text.clone(), images, delivery: if steer { .Steer } else { .Queue } })
+}
+
+priv fn close_request(mut u: Ui, id: str) {
+    let shown = u.mode == .Menu && (u.menu.purpose == .Permission { id: id.clone() } || is_question(u.menu.purpose, id))
+    if shown || (u.mode == .Line && u.line.purpose == .Answer { id: id.clone() }) { u.mode = .Prompt }
+    u.waiting.retain({ w => match w { .Permission(p) => p.id != id, .Question(q) => q.id != id } })
+}
+
+priv fn is_question(p: Purpose, want: str) -> bool { match p { .Question { id, .. } => id == want, _ => false } }
+
+/// Shows the next permission request or question once the prompt is free.
+priv fn next_request(mut u: Ui) {
+    if u.mode != .Prompt || u.waiting.len() == 0 { return }
+    let w = u.waiting[0].clone()
+    u.waiting = u.waiting.slice(1, u.waiting.len())
+    match w {
+        .Permission(r) => u.open_menu(permission_menu(r)),
+        .Question(q) => { if q.options.len() == 0 { u.ask_line("${q.question}\n› ", "", .Answer { id: q.id.clone() }, "") } else { u.open_menu(question_menu(q)) } },
+    }
+}
+
+pub fn Ui.open_menu(mut u: Ui, m: Menu) {
+    u.menu = m.clone()
+    u.mode = .Menu
+}

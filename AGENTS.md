@@ -32,7 +32,9 @@ porting a feature, and match its behavior and its provider-visible text.
 | `pkg/mcpclient` | `mcpclient` | Configured MCP servers and the `mcp_inspect` and `mcp_call` tools |
 | `pkg/store` | `store` | Session database, session tree, input queue, handoffs, import from Yoke |
 | `app` | `app` | Command line |
+| `pkg/cli` | `cli` | Terminal UI. Talks to the agent only through `cli.Backend` |
 | `tools/fetch` | `fetch` | TLS test program |
+| `tools/uidemo` | `uidemo` | The terminal UI on a pretend daemon |
 | `tools/probe` | `probe` | Provider test program |
 | `tools/mcpprobe` | `mcpprobe` | MCP client test program |
 | `tools/storetest` | `storetest` | Storage test program |
@@ -70,3 +72,14 @@ Known limits of the store: a damaged `created_at` value is not detected, and
 results, also with Yoke's Python environment.
 
 `scripts/test_tls.sh build/fetch` checks certificate handling.
+
+`tests/cli` compares the terminal UI with Python Yoke's. Build `uidemo.main` to
+`build/uidemo` first, and use a Python that has `pyte`:
+
+```sh
+python3 tests/cli/compare_ui.py slow 80x24 120x40    # same keys, screens side by side
+python3 tests/cli/compare_markdown.py PYTHON_OF_YOKE build/uidemo
+```
+
+`python3 tests/bench/bench.py YOKE YOKE_BLOOD` compares speed and memory on
+scripted work. Close other heavy programs first.

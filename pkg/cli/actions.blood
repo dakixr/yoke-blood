@@ -1,0 +1,206 @@
+/// Slash commands, and what to do with the answers to menus and questions.
+namespace cli
+
+/// Runs a submitted line: a slash command, `exit`, or a prompt.
+pub fn Ui.run_line(mut u: Ui, line: str, queue: bool, now: u64) needs { Backend, std.sys.Fs } {
+    if line.len() == 0 && u.images.len() == 0 { return }
+    if is_exit(line) {
+        u.leave(now, .WhenIdle { until: 0 })
+        return
+    }
+    let .Some(found) = find_slash(line) else {
+        u.submit(line, queue, now)
+        return
+    }
+    let (c, rest) = found
+    if c.changes_session && u.busy() {
+        u.note("Finish or stop the active turn before using /new or /fork.")
+    } else if u.setup.basic && !c.in_basic {
+        u.note("${c.name} is only available in the prompt-toolkit TUI.")
+    } else if (!c.takes_args && rest.len() > 0) || (c.needs_arg && rest.len() == 0) {
+        u.note("Usage: ${c.with_usage()}")
+    } else if c.id == .Skill && queue && (u.busy() || u.view.queue.items.len() > 0) {
+        u.submit(line, true, now)
+    } else {
+        run_slash(mut u, c.id, rest)
+    }
+}
+
+priv fn run_slash(mut u: Ui, id: Slash, rest: str) needs { Backend, std.sys.Fs } {
+    match id {
+        .Help => u.note(command_help(u.setup.basic)),
+        .Shortcuts => u.note(shortcut_help(u.setup.basic)),
+        .Compact => {
+            u.note("Compacting conversation...")
+            Backend.send(.Compact)
+        },
+        .New => Backend.send(.NewSession),
+        .Fork => Backend.send(.ForkSession),
+        .Pin => Backend.send(.SetPinned { pinned: !u.session.pinned }),
+        .Info => u.load(.Info, .Info),
+        .Title => Backend.send(.SetTitle { title: rest.clone() }),
+        .RegenerateTitle => Backend.send(.RegenerateTitle),
+        .Tree => u.load(.Tree { at: "" }, .Tree),
+        .Model => { if rest.len() > 0 { u.note("Usage: /model") } else { u.load(.Models, .Models) } },
+        .Tools => u.load(.Tools, .Tools),
+        .Mcp => u.load(.Mcp { open: rest.clone() }, .Mcp { tools: false }),
+        .Queue => u.open_queue(),
+        .Ps => u.load(.Processes, .Processes),
+        .Agents => u.load(.Agents, .AgentRuns),
+        .Image => attach_named(mut u, rest),
+        .Skill => {
+            let name = words_of(rest)[0].clone()
+            u.after_skill = rest[name.len()..].trim()
+            Backend.send(.ActivateSkill { name })
+        },
+    }
+}
+
+// ---------------------------------------------------------------- answers from menus
+
+/// The menu closed with `keys`, or without an answer.
+priv fn close_menu(mut u: Ui, keys: Option<Vec<str>>) needs { Backend } {
+    u.mode = .Prompt
+    if !u.menu.full { u.say_first(u.menu.view(MENU_WIDTH, u.height)) }
+    let purpose = u.menu.purpose.clone()
+    let .Some(picked) = keys else {
+        menu_cancelled(mut u, purpose)
+        return
+    }
+    let key: str = if picked.len() > 0 { picked[0].clone() } else { "" }
+    let home = u.setup.home.clone()
+    match purpose {
+        .None => {},
+        .SwitchModel => {
+            let i = std.num.parse_u64(key) ?? 0
+            if i < u.models.len() { Backend.send(.SwitchModel { provider: u.models[i].provider.clone(), model: u.models[i].id.clone() }) }
+        },
+        .PickTools => {
+            let on: Vec<str> = []
+            let off: Vec<str> = []
+            let changed = false
+            for g in tool_groups(u.tools) {
+                let want = picked.contains(g.name)
+                changed = changed || want != g.on
+                for t in g.tools { if want { on.push(t.clone()) } else { off.push(t.clone()) } }
+            }
+            if changed { u.open_menu(tool_scope_menu(on, off, u.session.root, home)) } else { u.note("No tool changes applied.") }
+        },
+        .ToolScope { on, off } => {
+            u.tool_note = tool_change(u.tools, on, off, key)
+            Backend.send(.SelectTools { scope: scope_of(key), enabled: on.clone(), disabled: off.clone() })
+        },
+        .McpServer => { if find_server(u.servers, key) is .Some(s) { u.open_menu(mcp_action_menu(s)) } },
+        .McpAction { server } => {
+            let .Some(s) = find_server(u.servers, server) else { return }
+            if key != "tools" {
+                Backend.send(.SetMcpServer { server: server.clone(), scope: scope_of(key), enabled: !s.enabled })
+            } else if s.enabled {
+                u.load(.McpTools { server: server.clone() }, .Mcp { tools: true })
+            } else {
+                u.note("MCP server $server is disabled. Enable it before drilling into tools.")
+                u.open_menu(mcp_menu(u.servers))
+            }
+        },
+        .McpTool { server } => u.open_menu(mcp_scope_menu(server, key, u.session.root, home)),
+        .McpToolScope { server, tool } => {
+            let on = false
+            if find_server(u.servers, server) is .Some(s) { for t in s.tools { if t.name == tool { on = t.enabled } } }
+            Backend.send(.SetMcpTool { server: server.clone(), tool: tool.clone(), scope: scope_of(key), enabled: !on })
+        },
+        .BranchSummary { entry } => {
+            if key == "custom" { u.ask_line("Custom summary guidance: ", "", .Summary { entry: entry.clone() }, "") } else { navigate(mut u, entry, key == "plain", "") }
+        },
+        .Permission { id } => Backend.send(.ReplyPermission { id: id.clone(), allow: key == "allow" }),
+        .Question { id, .. } => Backend.send(.ReplyQuestion { id: id.clone(), answers: picked.clone() }),
+    }
+}
+
+priv const MENU_WIDTH: u64 = 1000
+
+priv fn menu_cancelled(mut u: Ui, purpose: Purpose) needs { Backend } {
+    match purpose {
+        .SwitchModel => u.note("Model switch cancelled."),
+        .PickTools | .ToolScope { .. } => u.note("Tool changes cancelled."),
+        .McpServer => u.note("MCP menu closed."),
+        .McpAction { .. } | .McpTool { .. } => u.open_menu(mcp_menu(u.servers)),
+        .McpToolScope { server, .. } => { if find_server(u.servers, server) is .Some(s) { u.open_menu(mcp_tool_menu(s)) } },
+        .BranchSummary { entry } => u.load(.Tree { at: entry.clone() }, .Tree),
+        .Permission { id } => Backend.send(.ReplyPermission { id: id.clone(), allow: false }),
+        .Question { id, .. } => Backend.send(.RejectQuestion { id: id.clone() }),
+        .None => {},
+    }
+}
+
+priv fn scope_of(key: str) -> Scope { if key == "repo" { .Repo } else if key == "global" { .Global } else { .Session } }
+
+priv fn scope_name(s: Scope) -> str { match s { .Session => "this session", .Repo => "this repo", .Global => "globally" } }
+
+priv fn find_server(servers: Vec<McpServer>, name: str) -> Option<McpServer> {
+    for s in servers { if s.name == name { return .Some(s.clone()) } }
+    .None
+}
+
+/// What the note says after tools change: only the ones that did.
+priv fn tool_change(tools: Vec<Tool>, on: Vec<str>, off: Vec<str>, scope: str) -> str {
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    for t in tools {
+        if !t.enabled && on.contains(t.name) { added.push(t.name.clone()) }
+        if t.enabled && off.contains(t.name) { removed.push(t.name.clone()) }
+    }
+    added.sort()
+    removed.sort()
+    let parts: Vec<str> = []
+    if added.len() > 0 { parts.push("enabled ${std.text.join(added, ", ")}") }
+    if removed.len() > 0 { parts.push("disabled ${std.text.join(removed, ", ")}") }
+    let place: str = if scope == "repo" { "this root path" } else if scope == "global" { "globally" } else { "this session" }
+    "Updated tools for $place: ${std.text.join(parts, "; ")}"
+}
+
+priv fn pick_entry(mut u: Ui, id: str) {
+    u.mode = .Prompt
+    if u.tree.current_id() == id { u.note("Already at this point.") } else { u.open_menu(branch_menu(id)) }
+}
+
+priv fn navigate(mut u: Ui, entry: str, summarize: bool, instructions: str) needs { Backend } {
+    u.note("Navigating session tree...")
+    Backend.send(.Navigate { entry: entry.clone(), summarize, instructions: instructions.clone() })
+}
+
+priv fn answer_line(mut u: Ui, answer: Option<str>) needs { Backend } {
+    let purpose = u.line.purpose.clone()
+    match purpose {
+        .Label { entry } => {
+            if answer is .Some(label) { Backend.send(.LabelEntry { entry: entry.clone(), label: label.clone() }) }
+            u.load(.Tree { at: entry.clone() }, .Tree)
+        },
+        .Summary { entry } => { if answer is .Some(s) { navigate(mut u, entry, true, s) } else { u.load(.Tree { at: entry.clone() }, .Tree) } },
+        .QueueItem => {
+            u.mode = .Queue
+            u.queue.notice = "Edit cancelled."
+            if answer is .Some(s) {
+                if s.trim().len() > 0 && u.queue.index < u.queue.items.len() {
+                    u.queue.items[u.queue.index].text = s.clone()
+                    u.queue.notice = "Saved queue item."
+                }
+            }
+        },
+        .Session => {
+            let n = std.num.parse_u64((answer ?? "").trim()) ?? 0
+            if n >= 1 && n <= u.sessions.len() {
+                Backend.send(.OpenSession { id: u.sessions[n - 1].id.clone() })
+            } else {
+                u.say(.Rows([error_line("Invalid session selection.")]))
+                u.closing = .Now
+            }
+        },
+        .Answer { id } => { if answer is .Some(s) { Backend.send(.ReplyQuestion { id: id.clone(), answers: [s.clone()] }) } else { Backend.send(.RejectQuestion { id: id.clone() }) } },
+    }
+}
+
+pub fn error_line(s: str) -> Text {
+    let t = styled("Error:", ansi(1, BOLD))
+    t.push(" $s")
+    t
+}

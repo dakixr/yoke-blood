@@ -1,0 +1,2 @@
+[{"calls":[["command_exec",{"command":"printf 'héllo wörld 日本語' && echo a-very-long-argument-that-goes-on-and-on-and-on-and-on-until-it-is-cut-somewhere"}],["read",{"path":"src","limit":3,"deep":[1,2,{"x":null}]}]]},
+ {"text":"日本語のテキストはスペースなしで折り返す必要がありますので長い文を書いてみます。\n\nEmoji 👨‍👩‍👧 and e\u0301 and averyveryveryveryveryveryveryveryveryveryveryveryveryveryveryveryverylongword end."}]

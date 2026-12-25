@@ -1,0 +1,67 @@
+/// Nodes, edges and subgraphs, as the parsers leave them for the layout.
+namespace cli
+
+priv const NODES_MAX: u64 = 128
+priv const EDGES_MAX: u64 = 512
+priv const GROUPS_MAX: u64 = 24
+priv const GROUP_DEPTH: u64 = 6
+priv const MEMBERS_MAX: u64 = 8
+
+@derive(Copy, Eq) priv enum Shape { Rect, Round, Diamond }
+@derive(Copy, Eq) priv enum Head { None, Arrow, Circle, Cross, DiamondFill, DiamondOpen, Triangle }
+@derive(Copy, Eq) priv enum Flow { Down, Up, Right, Left }
+
+priv struct GraphNode { label: str, shape: Shape = .Rect, group: Option<u64> = .None }
+priv struct GraphEdge { from: u64, to: u64, label: str = "", head_to: Head = .Arrow, head_from: Head = .None, line: u8 = SOLID }
+priv struct Group { id: str, label: str, parent: Option<u64> }
+priv struct ClassInfo { note: str = "", fields: Vec<str> = [], methods: Vec<str> = [] }
+
+priv struct Graph {
+    nodes: Vec<GraphNode> = []
+    edges: Vec<GraphEdge> = []
+    names: Map<str, u64> = Map.new()
+    groups: Vec<Group> = []
+    group: Option<u64> = .None
+    infos: Vec<ClassInfo> = []
+    warnings: Vec<str> = []
+    flow: Flow = .Down
+}
+
+/// The diagram is not one this can draw. The source is shown instead.
+@derive(Copy) priv struct NotDrawn {}
+
+priv fn flow_of(token: str) -> Flow {
+    let t = token.upper()
+    if t == "LR" { .Right } else if t == "RL" { .Left } else if t == "BT" { .Up } else { .Down }
+}
+
+/// The node called `id`, made if it is new. A label replaces the one an edge gave it.
+priv fn node(mut g: Graph, id: str, label: Option<str>, shape: Shape) -> u64 fails { NotDrawn } {
+    if g.names.lookup(id) is .Some(i) {
+        if label is .Some(s) {
+            g.nodes[i].label = s.clone()
+            g.nodes[i].shape = shape
+        }
+        return i
+    }
+    if g.nodes.len() >= NODES_MAX { fail NotDrawn {} }
+    let i = g.nodes.len()
+    g.names.insert(id.clone(), i)
+    g.nodes.push(GraphNode { label: match label { .Some(s) => s.clone(), .None => id.clone() }, shape, group: g.group })
+    g.infos.push(ClassInfo {})
+    i
+}
+
+/// Names a node and leaves its shape alone.
+priv fn name_node(mut g: Graph, id: str, label: str) -> u64 fails { NotDrawn } {
+    if g.names.lookup(id) is .Some(i) {
+        g.nodes[i].label = label.clone()
+        return i
+    }
+    node(mut g, id, .Some(label.clone()), .Round)?
+}
+
+priv fn edge(mut g: Graph, move e: GraphEdge) fails { NotDrawn } {
+    if g.edges.len() >= EDGES_MAX { fail NotDrawn {} }
+    g.edges.push(e)
+}

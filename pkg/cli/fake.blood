@@ -1,0 +1,13 @@
+/// A backend for tests and the demo: it keeps requests for the test to read and hands out the
+/// events the test adds.
+namespace cli
+
+pub struct FakeState { requests: Vec<Request> = [], events: Vec<Event> = [], waker: Option<terminal.Waker> = .None }
+
+pub fn FakeState.take_requests(mut f: FakeState) -> Vec<Request> { std.mem.replace(mut f.requests, []) }
+
+pub layer Backend.Fake(move state: std.sync.Shared<std.sync.Mutex<FakeState>>): Backend {
+    fn attach(waker: terminal.Waker) { Shared.with_mutex(state, { mut s => s.waker = .Some(waker) }) }
+    fn poll() -> Vec<Event> { Shared.with_mutex(state, { mut s => std.mem.replace(mut s.events, []) }) }
+    fn send(request: Request) { Shared.with_mutex(state, { mut s => s.requests.push(request.clone()) }) }
+}

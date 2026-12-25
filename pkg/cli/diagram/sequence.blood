@@ -1,0 +1,249 @@
+/// Sequence diagrams.
+namespace cli
+
+@derive(Copy, Eq) priv enum NoteAt { Over { from: u64, to: u64 }, LeftOf(u64), RightOf(u64) }
+
+priv enum Step_ {
+    Message { from: u64, to: u64, text: str, dashed: bool, cross: bool },
+    Note { at: NoteAt, text: str },
+    Divider(str),
+}
+
+priv struct Sequence { labels: Vec<str> = [], names: Map<str, u64> = Map.new(), steps: Vec<Step_> = [] }
+
+priv fn person(mut s: Sequence, id: str, label: str) -> u64 fails { NotDrawn } {
+    if s.names.lookup(id) is .Some(i) {
+        if label.len() > 0 { s.labels[i] = label.clone() }
+        return i
+    }
+    if s.labels.len() >= NODES_MAX { fail NotDrawn {} }
+    s.names.insert(id.clone(), s.labels.len())
+    s.labels.push(if label.len() > 0 { label.clone() } else { id.clone() })
+    s.labels.len() - 1
+}
+
+priv fn parse_sequence(source: str) -> Sequence fails { NotDrawn } {
+    let all = statements(source)
+    let s = Sequence {}
+    let numbers = false
+    let count: u64 = 0
+    // Whether each open block has a line of its own.
+    let blocks: Vec<bool> = []
+    for k in 1..all.len() {
+        let st = all[k].clone()
+        let word = first_word(st)
+        let rest = st[words_of(st)[0].len()..].trim()
+        let step: Option<Step_> = .None
+        if word == "participant" || word == "actor" {
+            if rest.len() == 0 { fail NotDrawn {} }
+            let (id, label) = split_at(rest, " as ") ?? (rest.clone(), "")
+            let _ = person(mut s, id.trim(), clean_label(label))?
+        } else if word == "autonumber" {
+            numbers = true
+        } else if one_of(["activate", "deactivate", "create", "destroy", "title", "acctitle", "accdescr", "links", "link", "properties"], word) {
+            continue
+        } else if word == "note" {
+            step = .Some(read_note(rest, mut s)?)
+        } else if one_of(["loop", "alt", "opt", "par", "critical", "break"], word) {
+            blocks.push(true)
+            step = .Some(.Divider(decode_entities(st)))
+        } else if one_of(["else", "and", "option"], word) {
+            if blocks.len() > 0 && blocks[blocks.len() - 1] { step = .Some(.Divider(decode_entities(st))) }
+        } else if word == "rect" || word == "box" {
+            blocks.push(false)
+        } else if word == "end" {
+            if blocks.len() > 0 {
+                if blocks[blocks.len() - 1] { step = .Some(.Divider("end")) }
+                blocks.truncate(blocks.len() - 1)
+            }
+        } else {
+            count += 1
+            step = .Some(read_message(st, if numbers { count } else { 0 }, mut s)?)
+        }
+        if step is .Some(x) {
+            if s.steps.len() >= EDGES_MAX { fail NotDrawn {} }
+            s.steps.push(x.clone())
+        }
+    }
+    if s.labels.len() == 0 { fail NotDrawn {} }
+    s
+}
+
+priv fn read_note(rest: str, mut s: Sequence) -> Step_ fails { NotDrawn } {
+    let low = std.text.ascii_lower_str(rest)
+    let skip: u64 = if low.starts_with("over ") { 5 } else if low.starts_with("left of ") { 8 } else if low.starts_with("right of ") { 9 } else { fail NotDrawn {} }
+    let .Some(p) = split_at(rest[skip..].clone(), ":") else { fail NotDrawn {} }
+    let ids: Vec<str> = []
+    for id in p.0.split(",") { if id.trim().len() > 0 { ids.push(id.trim()) } }
+    if ids.len() == 0 { fail NotDrawn {} }
+    let a = person(mut s, ids[0], "")?
+    let text = decode_entities(p.1.trim())
+    if skip == 8 { return .Note { at: .LeftOf(a), text } }
+    if skip == 9 { return .Note { at: .RightOf(a), text } }
+    let b = if ids.len() > 1 { person(mut s, ids[1], "")? } else { a }
+    .Note { at: .Over { from: std.num.min(a, b), to: std.num.max(a, b) }, text }
+}
+
+priv const SEQUENCE_OPS: [str; 8] = ["-->>", "->>", "--x", "-x", "--)", "-)", "-->", "->"]
+
+/// Reads `A->>B: text`. A `number` above 0 goes in front of the text.
+priv fn read_message(st: str, number: u64, mut s: Sequence) -> Step_ fails { NotDrawn } {
+    let at: u64 = 0
+    let op: str = ""
+    while at < st.len() {
+        for o in SEQUENCE_OPS { if op.len() == 0 && st[at..].starts_with(o) { op = o.clone() } }
+        if op.len() > 0 { break }
+        at += std.text.decode_char(st, at).len
+    }
+    if op.len() == 0 || st[0..at].trim().len() == 0 { fail NotDrawn {} }
+    let after = st[at + op.len()..].trim_start()
+    let rest = after[std.text.skip_bytes(after, 0, { b => b == '+' || b == '-' })..].clone()
+    let (to_id, about) = split_at(rest, ":") ?? (rest.clone(), "")
+    if to_id.trim().len() == 0 { fail NotDrawn {} }
+    let from = person(mut s, st[0..at].trim(), "")?
+    let to = person(mut s, to_id.trim(), "")?
+    let text = decode_entities(about.trim())
+    if number > 0 { text = if text.len() > 0 { "$number. $text" } else { "$number." } }
+    .Message { from, to, text, dashed: op.starts_with("--"), cross: op.ends_with("x") }
+}
+
+// ---------------------------------------------------------------- drawing
+
+priv fn half_up(n: u64) -> u64 { (n + 1) / 2 }
+
+/// The left edge and width of a note.
+priv fn note_box(xs: Vec<u64>, at: NoteAt, text: u64) -> (u64, u64) {
+    match at {
+        .Over { from, to } => {
+            let w = std.num.max(xs[to] - xs[from] + 5, text + 4)
+            (((xs[from] + xs[to]) / 2).saturating_sub(w / 2), w)
+        },
+        .LeftOf(i) => (xs[i].saturating_sub(text + 5), text + 4),
+        .RightOf(i) => (xs[i] + 2, text + 4),
+    }
+}
+
+@derive(Copy) priv struct Need { from: u64, to: u64, room: u64 }
+
+/// How far apart people must stand for the text between them.
+priv fn spread(s: Sequence, mut gaps: Vec<u64>) {
+    let n = s.labels.len()
+    let needs: Vec<Need> = []
+    for step in s.steps {
+        match step {
+            .Message { from, to, text, .. } => {
+                let w = cells(text)
+                if from != to {
+                    needs.push(Need { from: std.num.min(from, to), to: std.num.max(from, to), room: std.num.max(w + 2, 4) })
+                } else if from + 1 < n {
+                    needs.push(Need { from, to: from + 1, room: w + 7 })
+                }
+            },
+            .Note { at, text } => {
+                let w = cells(text)
+                match at {
+                    .Over { from, to } => {
+                        if from < to { needs.push(Need { from, to, room: w.saturating_sub(1) }) } else {
+                            let room = half_up(w + 4) + 2
+                            if from > 0 { needs.push(Need { from: from - 1, to: from, room }) }
+                            if from + 1 < n { needs.push(Need { from, to: from + 1, room }) }
+                        }
+                    },
+                    .LeftOf(i) => { if i > 0 { needs.push(Need { from: i - 1, to: i, room: w + 7 }) } },
+                    .RightOf(i) => { if i + 1 < n { needs.push(Need { from: i, to: i + 1, room: w + 7 }) } },
+                }
+            },
+            .Divider(_) => {},
+        }
+    }
+    needs.sort_by({ a, b => (a.to - a.from).cmp(b.to - b.from) })
+    for q in needs {
+        let now: u64 = 0
+        for i in q.from..q.to { now += gaps[i] }
+        if now < q.room { gaps[q.to - 1] += q.room - now }
+    }
+}
+
+priv fn draw_sequence(s: Sequence) -> Canvas fails { NotDrawn } {
+    let n = s.labels.len()
+    let labels = s.labels.map({ l => fit_label(l, WRAP_WIDTH) })
+    let boxes: Vec<u64> = labels.map({ l => std.num.max(cells(l), 1) + 4 })
+    let gaps: Vec<u64> = []
+    for i in 1..n { gaps.push(std.num.max(5, half_up(boxes[i - 1]) + half_up(boxes[i]) + 1)) }
+    spread(s, mut gaps)
+    let xs: Vec<u64> = [boxes[0] / 2]
+    for i in 1..n { xs.push(xs[i - 1] + gaps[i - 1]) }
+    let wide = xs[n - 1] + half_up(boxes[n - 1]) + 1
+    let rows: Vec<u64> = []
+    let y: u64 = 4
+    for step in s.steps {
+        rows.push(y)
+        match step {
+            .Message { from, to, text, .. } => {
+                if from == to { wide = std.num.max(wide, xs[from] + 6 + cells(text)) }
+                y += if from == to { 4 } else if text.len() > 0 { 3 } else { 2 }
+            },
+            .Note { at, text } => {
+                let (x, w) = note_box(xs, at, cells(text))
+                wide = std.num.max(wide, x + w + 1)
+                y += 4
+            },
+            .Divider(text) => {
+                wide = std.num.max(wide, cells(text) + 4)
+                y += 2
+            },
+        }
+    }
+    if wide > CANVAS_MAX || wide * (y + 3) > CANVAS_MAX { fail NotDrawn {} }
+    let c = canvas(wide, y + 3)
+    for i in 0..n {
+        for top in [0u64, y] { draw_box(mut c, Placed { x: xs[i].saturating_sub(boxes[i] / 2), y: top, w: boxes[i], h: 3 }, [labels[i].clone()], .Rect) }
+    }
+    for k in 0..s.steps.len() {
+        if s.steps[k] is .Note { at, text } {
+            let (x, w) = note_box(xs, at, cells(text))
+            draw_box(mut c, Placed { x, y: rows[k], w, h: 3 }, [text.clone()], .Rect)
+        }
+    }
+    for x in xs {
+        join_ways(mut c, x, 2, DOWN)
+        line_down(mut c, x, 3, y - 1)
+        join_ways(mut c, x, y, UP)
+    }
+    for k in 0..s.steps.len() {
+        match s.steps[k] {
+            .Message { from, to, text, dashed, cross } => draw_message(mut c, xs[from], xs[to], text, dashed, cross, rows[k]),
+            .Divider(text) => {
+                for x in 0..wide { put(mut c, x, rows[k], "─", .Edge) }
+                write_text(mut c, " ${fit_label(text, wide.saturating_sub(4))} ", 2, rows[k], .EdgeLabel, true)
+            },
+            .Note { .. } => {},
+        }
+    }
+    draw_ways(mut c)
+    c
+}
+
+priv fn draw_message(mut c: Canvas, x0: u64, x1: u64, text: str, dashed: bool, cross: bool, y: u64) {
+    let line: str = if dashed { "╌" } else { "─" }
+    if x0 == x1 {
+        join_ways(mut c, x0, y, RIGHT)
+        for p in [(1u64, 0u64, line.clone()), (2, 0, line.clone()), (3, 0, "╮"), (3, 1, "│"), (1, 2, if cross { "×" } else { "◄" }), (2, 2, line.clone()), (3, 2, "╯")] {
+            put(mut c, x0 + p.0, y + p.1, p.2, .Edge)
+        }
+        write_text(mut c, text, x0 + 5, y + 1, .Text, true)
+        return
+    }
+    let right = x1 > x0
+    let lo = std.num.min(x0, x1)
+    let hi = std.num.max(x0, x1)
+    let row = if text.len() > 0 { y + 1 } else { y }
+    join_ways(mut c, x0, row, if right { RIGHT } else { LEFT })
+    for x in lo + 1..hi { put(mut c, x, row, line, .Edge) }
+    put(mut c, if right { x1 - 1 } else { x1 + 1 }, row, if cross { "×" } else if right { "▶" } else { "◄" }, .Edge)
+    if text.len() > 0 {
+        let room = hi - lo - 1
+        let s = fit_label(text, std.num.max(room, 1))
+        write_text(mut c, s, lo + 1 + room.saturating_sub(cells(s)) / 2, y, .Text, true)
+    }
+}

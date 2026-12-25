@@ -1,0 +1,186 @@
+namespace cli
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn info() -> SessionInfo {
+    SessionInfo { id: "s1", root: "/w", provider: "codex", model: "gpt", effort: "high", efforts: ["low", "high", "max"], usage: .Some(ContextUse { percent: 10 }) }
+}
+
+priv fn started() -> Ui needs { Backend } {
+    let u = Ui.new(Setup { version: "9", home: "/h", tag: "t" })
+    u.on(.Opened { session: info(), messages: [], images: [], reason: .Started }, 0)
+    u
+}
+
+priv fn keys(mut u: Ui, names: str, now: u64) needs { Backend, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    for name in names.split(" ") {
+        if name == "space" { u.press(Press { name: " ", text: " " }, now) } else if name.len() == 1 { u.press(Press { name: name.clone(), text: name.clone() }, now) } else { u.press(Press { name: name.clone() }, now) }
+    }
+}
+
+priv fn write(mut u: Ui, text: str, key: str, now: u64) needs { Backend, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    u.press(Press { name: "paste", text: text.clone(), pasted: true }, now)
+    keys(mut u, key, now)
+}
+
+/// The output so far, and clears it.
+priv fn output(mut u: Ui) -> str {
+    let out: str = ""
+    for b in std.mem.replace(mut u.blocks, []) { out.push(b.plain_text()) }
+    out
+}
+
+priv fn screen(mut u: Ui, now: u64) -> str { std.text.join(u.frame(80, 24, 0, now).rows.map({ r => r.string().trim_end() }), "\n") }
+
+priv fn running(input: str, queue: Vec<QueueItem>) -> Event {
+    .View(View { state: .Running, input: input.clone(), prompt: "p", activity: "Thinking", queue: Queue { items: queue.clone(), revision: 1 } })
+}
+
+test "a turn runs, is steered, and late events of the old one are dropped" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = started()
+        write(mut u, "first", "enter", SECOND)
+        u.on(running("inp_t1", []), SECOND)
+        u.on(.Turn { input: "inp_t1", event: .ToolStarted { id: "c", name: "read", arguments: "{\"path\":\"a\"}" } }, SECOND)
+        assert output(mut u) == "Version 9\n---\nuser:\nfirst\n---\n\nread path=\"a\"\n"
+        write(mut u, "second", "enter", 3 * SECOND)
+        u.on(.Turn { input: "inp_t1", event: .Commentary("late") }, 3 * SECOND)
+        u.on(.Settled { input: "inp_t1", outcome: .Stopped, text: "" }, 3 * SECOND)
+        assert output(mut u) == "---\nuser:\nsecond\n---\nnote Model steered.\n"
+        u.on(running("inp_t2", []), 3 * SECOND)
+        u.on(.Settled { input: "inp_t2", outcome: .Completed, text: "ok" }, 70 * SECOND)
+        assert output(mut u) == "\nok\n\nWorked for 1m09s · 1 tool\n\x07"
+        let sent = Shared.with_mutex(fake, { mut f => f.take_requests() })
+        assert sent.len() == 3
+        assert sent[1] is .Submit { delivery: .Queue, .. } && sent[2] is .Submit { delivery: .Steer, .. }
+    }
+    Shared.release_mutex(move fake)
+}
+
+test "Tab queues, Esc Esc stops, and a queued prompt shows when it starts" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = started()
+        write(mut u, "one", "enter", SECOND)
+        u.on(running("inp_t1", []), SECOND)
+        write(mut u, "two", "tab", SECOND)
+        let _ = output(mut u)
+        u.on(running("inp_t1", [QueueItem { id: "inp_t2", text: "two" }]), SECOND)
+        assert screen(mut u, SECOND).contains(" queued 1: two\n ▰▱▱ Thinking · 1 queued · 0s · 90% left · codex:gpt · /w")
+        keys(mut u, "escape escape", 5 * SECOND)
+        assert output(mut u) == "note Stopped current turn. Send a correction to continue from here.\nWorked for 4s\n"
+        u.on(.Settled { input: "inp_t1", outcome: .Stopped, text: "" }, 5 * SECOND)
+        assert output(mut u) == ""
+        u.on(.View(View { state: .Running, input: "inp_t2", prompt: "two" }), 6 * SECOND)
+        u.on(.Settled { input: "inp_t2", outcome: .Completed, text: "done" }, 7 * SECOND)
+        assert output(mut u) == "---\nuser:\ntwo\n---\n\ndone\n\n"
+        let sent = Shared.with_mutex(fake, { mut f => f.take_requests() })
+        assert sent[3] == Request.Stop { input: "inp_t1" }
+    }
+    Shared.release_mutex(move fake)
+}
+
+test "slash commands report usage, ask for data, and refuse while busy" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = started()
+        let _ = output(mut u)
+        write(mut u, "/title", "enter", SECOND)
+        assert output(mut u) == "note Usage: /title <new-title>\n"
+        write(mut u, "/model", "enter", SECOND)
+        u.on(.Models([Model { provider: "a", id: "m1" }, Model { provider: "b", id: "m2" }]), SECOND)
+        assert u.mode == .Menu
+        keys(mut u, "down enter", SECOND)
+        assert u.mode == .Prompt
+        // Data nobody asked for opens nothing.
+        u.on(.Models([Model { provider: "a", id: "m1" }]), SECOND)
+        assert u.mode == .Prompt
+        let sent = Shared.with_mutex(fake, { mut f => f.take_requests() })
+        assert sent[2] == Request.SwitchModel { provider: "b", model: "m2" }
+        write(mut u, "go", "enter", SECOND)
+        let _ = output(mut u)
+        write(mut u, "/new", "enter", SECOND)
+        assert output(mut u) == "note Finish or stop the active turn before using /new or /fork.\n"
+    }
+    Shared.release_mutex(move fake)
+}
+
+test "the queue manager edits an item and saves it" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = started()
+        u.on(running("x", [QueueItem { id: "a", text: "A" }, QueueItem { id: "b", text: "B" }]), SECOND)
+        keys(mut u, "c-x q down e !", SECOND)
+        assert u.mode == .Line
+        keys(mut u, "enter space q", SECOND)
+        assert u.mode == .Prompt
+        let sent = Shared.with_mutex(fake, { mut f => f.take_requests() })
+        assert sent[1] == Request.SaveQueue { items: [QueueItem { id: "a", text: "A" }, QueueItem { id: "b", text: "B!", paused: true }], revision: 1 }
+    }
+    Shared.release_mutex(move fake)
+}
+
+test "a permission request waits until a menu closes, and q denies it" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = started()
+        u.on(running("x", []), SECOND)
+        keys(mut u, "c-x q", SECOND)
+        u.on(.Permission(PermissionRequest { id: "p", permission: "shell", message: "rm x" }), SECOND)
+        assert u.mode == .Queue
+        keys(mut u, "escape", SECOND)
+        assert u.mode == .Menu
+        keys(mut u, "q", SECOND)
+        let sent = Shared.with_mutex(fake, { mut f => f.take_requests() })
+        assert sent[1] == Request.ReplyPermission { id: "p", allow: false }
+    }
+    Shared.release_mutex(move fake)
+}
+
+test "history search finds, repeats and can be given up" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = started()
+        for s in ["make one", "other", "make two"] { write(mut u, s, "enter", SECOND) }
+        write(mut u, "draft", "c-r m a k", SECOND)
+        assert u.editor.text() == "make two"
+        keys(mut u, "c-r", SECOND)
+        assert u.editor.text() == "make one"
+        assert screen(mut u, SECOND).contains("I-search backward: mak")
+        keys(mut u, "c-c", SECOND)
+        assert u.editor.text() == "draft" && u.closing == .No
+        keys(mut u, "c-c", SECOND)
+        assert u.done(SECOND)
+        assert output(mut u).ends_with("note To resume this session run:\nyoke resume s1\n")
+    }
+    Shared.release_mutex(move fake)
+}
+
+test "the frame fits any size" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = started()
+        let many: Vec<QueueItem> = []
+        for i in 0..40 { many.push(QueueItem { id: "$i", text: "日本語 prompt number $i that is long enough to be cut" }) }
+        u.on(running("x", many), SECOND)
+        for i in 0..30 { u.editor.insert("line $i\n") }
+        u.press(Press { name: "/", text: "$$" }, SECOND)
+        for w in [1u64, 2, 5, 20, 80, 300] {
+            for h in [1u64, 2, 5, 24, 100] {
+                for m in [Mode.Panes, Mode.Queue, Mode.Tree, Mode.Menu] {
+                    u.mode = m
+                    let full = u.frame(w, h, h, SECOND)
+                    assert full.rows.len() <= h
+                    for r in full.rows { assert r.width() <= w }
+                }
+                u.mode = .Prompt
+                let f = u.frame(w, h, h, SECOND)
+                assert f.rows.len() <= h
+                for r in f.rows { assert r.width() <= w }
+                assert f.cursor is .Some(c) && c.0 < f.rows.len()
+            }
+        }
+    }
+    Shared.release_mutex(move fake)
+}

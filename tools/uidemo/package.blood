@@ -1,0 +1,10 @@
+/// Runs the terminal UI on a scripted backend, for looking at it and for tests/cli.
+Package {
+    name: "uidemo"
+    entry: "uidemo.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "cli", caps: [.Clock, .Env, .Fs, .Process, .Random], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+}

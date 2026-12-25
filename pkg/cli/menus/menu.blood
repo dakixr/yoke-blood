@@ -1,0 +1,117 @@
+/// A list or table to pick from: one row, or any number of them.
+namespace cli
+
+/// What the menu is for, so the UI knows what to do with the answer.
+@derive(Eq, Show) pub enum Purpose {
+    None,
+    SwitchModel,
+    PickTools,
+    ToolScope { on: Vec<str>, off: Vec<str> },
+    McpServer,
+    McpAction { server: str },
+    McpTool { server: str },
+    McpToolScope { server: str, tool: str },
+    BranchSummary { entry: str },
+    Permission { id: str },
+    Question { id: str, multiple: bool },
+}
+
+pub struct MenuRow {
+    text: str
+    /// Shown instead of `text` while the row is selected, when the two differ.
+    selected: str = ""
+    /// What the caller gets back.
+    key: str
+}
+
+pub struct Menu {
+    purpose: Purpose = .None
+    title: str = ""
+    subtitle: str = ""
+    /// The table header, or empty for a list.
+    header: str = ""
+    rows: Vec<MenuRow> = []
+    footer: str = ""
+    /// Drawn over the whole screen. Otherwise under the output, where it stays when it closes.
+    full: bool = true
+    /// Space marks rows, and Enter takes all marked ones.
+    many: bool = false
+    marked: Vec<bool> = []
+    cursor: ListCursor = ListCursor {}
+}
+
+pub enum MenuAnswer { Open, Closed, Picked(Vec<str>) }
+
+pub fn Menu.press(mut m: Menu, p: Press, height: u64) -> MenuAnswer {
+    if m.cursor.key(p.name, m.rows.len(), std.num.max(height.saturating_sub(6), 1)) { return .Open }
+    let k: view str = p.name[0..p.name.len()]
+    match k {
+        "c-c" | "escape" | "q" => return .Closed,
+        " " => {
+            if m.many && m.rows.len() > 0 { m.marked[m.cursor.index] = !m.marked[m.cursor.index] }
+        },
+        "a" | "d" => { if m.many { for x in mut m.marked { x = p.name == "a" } } },
+        "enter" => {
+            if m.many {
+                let keys: Vec<str> = []
+                for i in 0..m.rows.len() { if m.marked[i] { keys.push(m.rows[i].key.clone()) } }
+                return .Picked(keys)
+            }
+            if m.rows.len() > 0 { return .Picked([m.rows[m.cursor.index].key.clone()]) }
+        },
+        _ => {},
+    }
+    .Open
+}
+
+pub fn Menu.view(mut m: Menu, width: u64, height: u64) -> Vec<Text> {
+    let room = std.num.max(width, 20)
+    let above: Vec<str> = [fit_line(m.title, room)]
+    if m.subtitle.len() > 0 { for l in lines_of(m.subtitle) { above.push(fit_middle(l, room)) } }
+    if m.header.len() > 0 {
+        above.push(fit_middle(m.header, room))
+        above.push(fit_middle("-".repeat(cells(m.header)), room))
+    }
+    let out = above.map({ l => plain(l) })
+    out.push(Text {})
+    let body = std.num.max(std.num.max(height, 6).saturating_sub(above.len() + 3), 1)
+    let (from, to) = m.cursor.window(m.rows.len(), body)
+    for i in from..to {
+        let current = i == m.cursor.index
+        let text: str = if current && m.rows[i].selected.len() > 0 { m.rows[i].selected.clone() } else { m.rows[i].text.clone() }
+        if m.many { text = "${if m.marked[i] { "[x]" } else { "[ ]" }}$text" }
+        out.push(styled(fit_line(text, room), if current { Style { attrs: REVERSE } } else { PLAIN }))
+    }
+    out.push(Text {})
+    out.push(plain(fit_line("Showing ${from + 1}-$to of ${m.rows.len()}. ${m.footer}", room)))
+    out
+}
+
+priv fn fit_line(s: str, width: u64) -> str { if cells(s) <= width { s.clone() } else { fit_cell(s, width) } }
+
+/// Columns padded to the widest cell, two spaces apart.
+pub struct Columns { heads: Vec<str>, widths: Vec<u64>, right: u64 = 99 }
+
+/// `limits[i]` caps column `i`; 0 leaves it free. `right` is the column aligned to the right.
+pub fn Columns.of(heads: Vec<str>, rows: Vec<Vec<str>>, limits: Vec<u64>, right: u64 = 99) -> Columns {
+    let widths: Vec<u64> = []
+    for i in 0..heads.len() {
+        let w = cells(heads[i])
+        for r in rows { w = std.num.max(w, cells(r[i])) }
+        if limits[i] > 0 { w = std.num.min(w, std.num.max(limits[i], cells(heads[i]))) }
+        widths.push(w)
+    }
+    Columns { heads: heads.clone(), widths, right }
+}
+
+pub fn Columns.row(c: Columns, cells_of: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..c.widths.len() { parts.push(if i == c.right { pad_left(cells_of[i], c.widths[i]) } else { fit_cell(cells_of[i], c.widths[i]) }) }
+    std.text.join(parts, "  ")
+}
+
+pub fn Columns.header(c: Columns) -> str {
+    let parts: Vec<str> = []
+    for i in 0..c.widths.len() { parts.push(fit_cell(c.heads[i], c.widths[i])) }
+    std.text.join(parts, "  ")
+}

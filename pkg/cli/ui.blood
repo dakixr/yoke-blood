@@ -1,0 +1,356 @@
+/// The state of the terminal UI, and what each key does to it.
+///
+/// Nothing here draws or reads the terminal. `run` feeds keys and events in, and draws `Ui.frame`.
+/// Times are nanoseconds from a clock that never goes back.
+namespace cli
+
+pub struct Setup {
+    version: str
+    home: str = ""
+    parts: BarParts = BarParts {}
+    /// Draw Mermaid blocks as diagrams.
+    diagrams: bool = true
+    /// Sent as soon as the session is open.
+    prompt: str = ""
+    images: Vec<str> = []
+    /// Ask which saved session to open. The answer is sent as `OpenSession`.
+    choose: Option<SessionSearch> = .None
+    /// Makes the input IDs of this UI unlike those of any other.
+    tag: str = ""
+    /// Line mode, for when the output is not a terminal.
+    basic: bool = false
+}
+
+pub struct SessionSearch { text: str = "", all: bool = false }
+
+@derive(Copy, Eq) pub enum Mode { Prompt, Menu, Panes, Tree, Queue, Line }
+
+@derive(Copy, Eq) pub enum Closing { No, WhenIdle { until: u64 }, Now }
+
+/// Data the user is waiting for, and what it is for.
+@derive(Eq) pub enum Ask { None, Models, Tools, Mcp { open: str }, McpTools { server: str }, Tree { at: str }, Info, Calls, Processes, Agents, Sessions }
+
+@derive(Eq) pub enum LineUse { Label { entry: str }, Summary { entry: str }, QueueItem, Session, Answer { id: str } }
+
+/// A one-line question under the output, such as a tree label.
+pub struct LineInput { label: str = "", hint: str = "", purpose: LineUse = .Session, editor: Editor = Editor {} }
+
+/// The turn whose output is on screen.
+pub struct Turn {
+    input: str = ""
+    running: bool = false
+    /// Sent from this terminal. Other turns end without a summary.
+    local: bool = false
+    said_tools: bool = false
+    tools: u64 = 0
+    started: u64 = 0
+    number: u64 = 0
+}
+
+pub struct HistorySearch { query: str = "", at: u64 = 0, saved: str = "", older: Vec<str> = [] }
+
+pub enum Waiting { Permission(PermissionRequest), Question(QuestionRequest) }
+
+pub struct Ui {
+    setup: Setup
+    session: SessionInfo = SessionInfo { id: "" }
+    open: bool = false
+    view: View = View {}
+    view_at: u64 = 0
+    mode: Mode = .Prompt
+    editor: Editor = Editor {}
+    completion: Option<Completion> = .None
+    skills: Vec<Skill> = []
+    images: Vec<str> = []
+    search: Option<HistorySearch> = .None
+    chord: str = ""
+    chord_until: u64 = 0
+    menu: Menu = Menu {}
+    panes: Panes = Panes {}
+    tree: TreePicker = TreePicker {}
+    queue: QueueManager = QueueManager {}
+    line: LineInput = LineInput {}
+    ask: Ask = .None
+    waiting: Vec<Waiting> = []
+    servers: Vec<McpServer> = []
+    models: Vec<Model> = []
+    sessions: Vec<SessionInfo> = []
+    tools: Vec<Tool> = []
+    calls: Vec<ToolCall> = []
+    turn: Turn = Turn {}
+    /// Inputs sent from here, and inputs stopped from here whose late events are dropped.
+    local: Vec<str> = []
+    fenced: Vec<str> = []
+    sent: u64 = 0
+    after_skill: str = ""
+    tool_note: str = ""
+    blocks: Vec<Block> = []
+    /// Text to put on the system clipboard, taken by `run`.
+    copied: str = ""
+    height: u64 = 24
+    tick: u64 = 0
+    closing: Closing = .No
+    said_goodbye: bool = false
+}
+
+pub const CHORD_NS: u64 = 1_000_000_000
+priv const CLOSE_NS: u64 = 3_000_000_000
+
+pub fn Ui.new(setup: Setup) -> Ui { Ui { setup: setup.clone() } }
+
+pub fn Ui.busy(u: Ui) -> bool { u.view.busy() || u.turn.running }
+
+pub fn Ui.say(mut u: Ui, b: Block) { u.blocks.push(b.clone()) }
+/// Puts rows above output that is still waiting to be drawn.
+pub fn Ui.say_first(mut u: Ui, rows: Vec<Text>) {
+    let later = std.mem.replace(mut u.blocks, [])
+    u.blocks.push(.Rows(rows.clone()))
+    u.blocks.append_move(later)
+}
+
+pub fn Ui.note(mut u: Ui, s: str) { u.blocks.push(.Notice(s.clone())) }
+
+/// Whether the UI should end now.
+pub fn Ui.done(u: Ui, now: u64) -> bool {
+    match u.closing { .No => false, .Now => true, .WhenIdle { until } => !u.busy() || now >= until }
+}
+
+pub fn Ui.title(u: Ui) -> str {
+    let out: str = ""
+    for c in one_line(u.session.title).chars() { if c >= 32 && !(c >= 127 && c <= 159) { out.push_scalar(c) } }
+    if out.len() == 0 { "yoke" } else { out }
+}
+
+// ---------------------------------------------------------------- keys
+
+pub fn Ui.press(mut u: Ui, p: Press, now: u64) needs { Backend, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match u.mode {
+        .Prompt => prompt_key(mut u, p, now),
+        .Menu => {
+            match u.menu.press(p, u.height) {
+                .Open => {},
+                .Closed => close_menu(mut u, .None),
+                .Picked(keys) => close_menu(mut u, .Some(keys)),
+            }
+        },
+        .Panes => {
+            match u.panes.press(p, u.height) {
+                .Open => { if u.panes.searching || p.name == "enter" { fill_panes(mut u) } },
+                .Closed => { u.mode = .Prompt },
+                .Copy(s) => { u.copied = s },
+            }
+        },
+        .Tree => {
+            match u.tree.press(p, u.height) {
+                .Open => {},
+                .Closed => {
+                    u.mode = .Prompt
+                    u.note("Tree navigation cancelled.")
+                },
+                .Picked(id) => pick_entry(mut u, id),
+                .Label(id) => u.ask_line("Label (empty clears): ", "", .Label { entry: id }, ""),
+            }
+        },
+        .Queue => {
+            match u.queue.press(p.name) {
+                .Open => {},
+                .Cancelled => {
+                    u.mode = .Prompt
+                    u.note("Queue manager cancelled.")
+                },
+                .Save => {
+                    u.mode = .Prompt
+                    Backend.send(.SaveQueue { items: u.queue.items.clone(), revision: u.queue.revision })
+                },
+                .Edit => {
+                    let text = u.queue.items[u.queue.index].text.clone()
+                    u.ask_line("edit queued prompt › ", "Enter saves · Ctrl+J newline · Ctrl+C cancels", .QueueItem, text)
+                },
+            }
+        },
+        .Line => line_key(mut u, p),
+    }
+    next_request(mut u)
+}
+
+/// Called when `chord_until` passes: the first key of a sequence stood alone, and means nothing.
+pub fn Ui.expire(mut u: Ui, now: u64) { if u.chord.len() > 0 && now >= u.chord_until { u.chord = "" } }
+
+priv fn prompt_key(mut u: Ui, p: Press, now: u64) needs { Backend, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if u.search.is_some() && search_key(mut u, p) { return }
+    if p.pasted {
+        u.chord = ""
+        u.editor.insert(p.text)
+        complete(mut u)
+        return
+    }
+    let first = u.chord.clone()
+    u.chord = ""
+    if first.len() > 0 {
+        if run_sequence(mut u, "$first ${p.name}", now) { return }
+    }
+    if is_prefix(p.name) {
+        u.chord = p.name.clone()
+        u.chord_until = now + CHORD_NS
+        return
+    }
+    if run_sequence(mut u, p.name, now) { return }
+    if p.text.len() > 0 {
+        u.editor.insert_char(p.text)
+        complete(mut u)
+    }
+}
+
+/// Runs the action or edit bound to `keys`. False when nothing is.
+priv fn run_sequence(mut u: Ui, keys: str, now: u64) -> bool needs { Backend, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if find_action(keys) is .Some(a) {
+        if a == .Resume && u.view.held.len() == 0 { start_search(mut u) } else { act(mut u, a, now) }
+        return true
+    }
+    let .Some(e) = find_edit(keys) else { return false }
+    if u.completion is .Some(c) {
+        if e == .LineUp || e == .LineDown {
+            let next = c.clone()
+            next.step(e == .LineDown)
+            u.completion = .Some(next)
+            return true
+        }
+    }
+    u.completion = .None
+    match e {
+        .Go(m) => u.editor.move_to(m),
+        .Delete(what) => u.editor.erase(what),
+        .LineUp => u.editor.up(),
+        .LineDown => u.editor.down(),
+        .Older => u.editor.recall_older(),
+        .Newer => u.editor.recall_newer(),
+        .Undo => u.editor.undo(),
+        .Yank => u.editor.yank(),
+        .Swap => u.editor.transpose(),
+        .Clear => {},
+        .Quit => u.leave(now, .Now),
+        .Exit => { if u.editor.text().len() == 0 { u.leave(now, .Now) } else { u.editor.erase(.Forward) } },
+    }
+    true
+}
+
+priv fn act(mut u: Ui, a: Action, now: u64) needs { Backend, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match a {
+        .Submit | .QueuePrompt => {
+            if u.completion is .Some(c) {
+                let mention = c.apply(mut u.editor)
+                u.completion = .None
+                if mention || a == .QueuePrompt {
+                    if !mention { complete(mut u) }
+                    return
+                }
+            }
+            let text = u.editor.submit()
+            u.run_line(text, a == .QueuePrompt, now)
+        },
+        .Stop => { let _ = u.stop_turn(now) },
+        .Resume => Backend.send(.ResumeQueue),
+        .Effort => {
+            let next = next_effort(u.session.effort, u.session.efforts)
+            u.session.effort = next.clone()
+            Backend.send(.SetEffort { effort: next })
+        },
+        .Newline => {
+            u.editor.insert("\n")
+            u.completion = .None
+        },
+        .Paste => paste_clipboard(mut u),
+        .RemoveImage => {
+            if u.images.len() > 0 {
+                u.images.truncate(u.images.len() - 1)
+                Backend.send(.SetImages { images: u.images.clone() })
+            }
+        },
+        .ToolInspector => u.load(.Calls, .ToolCalls),
+        .ProcessInspector => u.load(.Processes, .Processes),
+        .QueueManager => u.open_queue(),
+        .ModelMenu => u.load(.Models, .Models),
+        .SessionTree => u.load(.Tree { at: "" }, .Tree),
+    }
+}
+
+/// Asks the backend for data and remembers why.
+pub fn Ui.load(mut u: Ui, why: Ask, what: Query) needs { Backend } {
+    u.ask = why.clone()
+    Backend.send(.Load(what.clone()))
+}
+
+pub fn Ui.open_queue(mut u: Ui) {
+    u.queue = QueueManager { items: u.view.queue.items.clone(), revision: u.view.queue.revision }
+    u.mode = .Queue
+}
+
+priv const EFFORTS: [str; 6] = ["none", "low", "medium", "high", "xhigh", "max"]
+
+/// The effort after `now`, going around. An unknown one counts as `high`.
+pub fn next_effort(now: str, levels: Vec<str>) -> str {
+    let all: Vec<str> = []
+    for l in levels { if l.trim().len() > 0 { all.push(l.trim().lower()) } }
+    if all.len() == 0 { for l in EFFORTS { all.push(l.clone()) } }
+    let at: Option<u64> = .None
+    let high: Option<u64> = .None
+    for i in 0..all.len() {
+        if all[i] == now.trim().lower() { at = .Some(i) }
+        if all[i] == "high" { high = .Some(i) }
+    }
+    if at.is_none() { at = high }
+    match at { .Some(i) => all[(i + 1) % all.len()].clone(), .None => all[0].clone() }
+}
+
+priv fn complete(mut u: Ui) needs { std.sys.Fs } { u.completion = complete_text(u.editor.before(), u.skills, u.session.root) }
+
+// ---------------------------------------------------------------- one-line questions
+
+pub fn Ui.ask_line(mut u: Ui, label: str, hint: str, purpose: LineUse, text: str) {
+    u.line = LineInput { label: label.clone(), hint: hint.clone(), purpose: purpose.clone() }
+    if text.len() > 0 { u.line.editor.insert(text) }
+    u.mode = .Line
+}
+
+priv fn line_key(mut u: Ui, p: Press) needs { Backend } {
+    let done: Option<Option<str>> = .None
+    if p.pasted {
+        u.line.editor.insert(p.text)
+    } else if p.name == "enter" {
+        done = .Some(.Some(u.line.editor.text().to_owned()))
+    } else if p.name == "c-c" || (p.name == "c-d" && u.line.editor.text().len() == 0) {
+        done = .Some(.None)
+    } else if p.name == "c-j" {
+        u.line.editor.insert("\n")
+    } else if find_edit(p.name) is .Some(e) {
+        match e {
+            .Go(m) => u.line.editor.move_to(m),
+            .Delete(what) => u.line.editor.erase(what),
+            .Undo => u.line.editor.undo(),
+            .Yank => u.line.editor.yank(),
+            .Swap => u.line.editor.transpose(),
+            .LineUp => u.line.editor.up(),
+            .LineDown => u.line.editor.down(),
+            _ => {},
+        }
+    } else if p.text.len() > 0 {
+        u.line.editor.insert_char(p.text)
+    }
+    if done is .Some(answer) {
+        // The question and its answer stay in the output, above what arrived meanwhile.
+        let left = plain("${u.line.label}${u.line.editor.text()}")
+        u.say_first(left.split_lines())
+        u.mode = .Prompt
+        answer_line(mut u, answer.clone())
+    }
+}
+
+// ---------------------------------------------------------------- leaving
+
+/// Stops the turn, says how to come back, and ends the UI.
+pub fn Ui.leave(mut u: Ui, now: u64, how: Closing) needs { Backend } {
+    let _ = u.stop_turn(now)
+    if !u.said_goodbye && u.open { u.note("To resume this session run:\nyoke resume ${u.session.id}") }
+    u.said_goodbye = true
+    u.closing = if how == .Now { .Now } else { .WhenIdle { until: now + CLOSE_NS } }
+}

@@ -1,0 +1,24 @@
+namespace cli
+
+test "tool lines look like Python's" {
+    assert tool_line("command_exec", "{\"command\":\"echo h\u{e9}  x\",\"n\":3,\"list\":[1,2]}") == "command_exec command=\"echo h\\u00e9 x\" n=3 list=[1,2]"
+    assert tool_line("read", "{}") == "read {}"
+    assert tool_line("read", "") == "read"
+    assert tool_line("read", "{bad") == "read {bad"
+}
+
+test "history shows calls, failures and a divider before the answer" {
+    let got = history_blocks([
+        Message { kind: .User, text: "go" },
+        Message { kind: .Assistant, calls: [ToolRequest { name: "read", arguments: "{\"path\":\"a\"}" }] },
+        Message { kind: .ToolResult, text: "{\"ok\":false,\"error\":\"no such file\"}" },
+        Message { kind: .Assistant, text: "Done" },
+    ])
+    let s: str = ""
+    for b in got { s.push(b.plain_text()) }
+    assert s == "---\nuser:\ngo\n---\n\nread path=\"a\"\nno such file\n---\n\nDone\n\n"
+}
+
+test "a rule centers its label" {
+    assert rule("error", RED, 20).string() == "────── error ───────"
+}

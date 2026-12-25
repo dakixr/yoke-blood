@@ -1,0 +1,391 @@
+/// Styled text: spans, wrapping by terminal cells, and the escape codes that draw a row.
+namespace cli
+
+@derive(Copy, Eq, Show) pub enum Ink { Default, Ansi(u8), Rgb(u32) }
+
+pub const BOLD: u8 = 1
+pub const DIM: u8 = 2
+pub const ITALIC: u8 = 4
+pub const UNDERLINE: u8 = 8
+pub const REVERSE: u8 = 16
+pub const STRIKE: u8 = 32
+
+@derive(Copy, Eq, Show) pub struct Style { fg: Ink = .Default, bg: Ink = .Default, attrs: u8 = 0 }
+
+pub const PLAIN: Style = Style {}
+pub const FAINT: Style = Style { attrs: DIM }
+pub const RED: Style = Style { fg: .Ansi(1) }
+pub const ACCENT: Ink = .Rgb(0x89bdb5)
+pub const AMBER: Ink = .Rgb(0xf0a030)
+pub const GREY: Ink = .Rgb(0x888888)
+
+pub fn ansi(n: u8, attrs: u8 = 0) -> Style { Style { fg: .Ansi(n), attrs } }
+
+/// `top` drawn over `base`: what `top` leaves out comes from `base`.
+pub fn Style.over(top: Style, base: Style) -> Style {
+    Style {
+        fg: if top.fg == .Default { base.fg } else { top.fg },
+        bg: if top.bg == .Default { base.bg } else { top.bg },
+        attrs: top.attrs | base.attrs,
+    }
+}
+
+@derive(Eq, Show) pub struct Piece { text: str, style: Style = PLAIN, link: str = "" }
+
+/// Text with styles. A row on screen is one of these without line breaks.
+@derive(Eq, Show) pub struct Text { pieces: Vec<Piece> = [] }
+
+pub fn styled(text: str, style: Style) -> Text { Text { pieces: [Piece { text: text.clone(), style }] } }
+pub fn plain(text: str) -> Text { styled(text, PLAIN) }
+
+pub fn Text.push(mut t: Text, text: str, style: Style = PLAIN) {
+    if text.len() == 0 { return }
+    let n = t.pieces.len()
+    if n > 0 && t.pieces[n - 1].style == style && t.pieces[n - 1].link.len() == 0 {
+        t.pieces[n - 1].text.push(text)
+    } else {
+        t.pieces.push(Piece { text: text.clone(), style })
+    }
+}
+
+pub fn Text.join(mut t: Text, more: Text) {
+    for p in more.pieces { t.pieces.push(p.clone()) }
+}
+
+pub fn Text.string(t: Text) -> str {
+    let out: str = ""
+    for p in t.pieces { out.push(p.text) }
+    out
+}
+
+pub fn Text.width(t: Text) -> u64 {
+    let n: u64 = 0
+    for p in t.pieces { n += cells(p.text) }
+    n
+}
+
+pub fn Text.is_empty(t: Text) -> bool { !t.pieces.any({ p => p.text.len() > 0 }) }
+
+/// Lays `style` under every piece.
+pub fn Text.under(move t: Text, style: Style) -> Text {
+    for p in mut t.pieces { p.style = p.style.over(style) }
+    t
+}
+
+/// The bytes `from..to`, which must be character boundaries.
+priv fn slice_text(t: Text, from: u64, to: u64) -> Text {
+    let out = Text {}
+    let at: u64 = 0
+    for p in t.pieces {
+        let end = at + p.text.len()
+        if end > from && at < to {
+            let a = if from > at { from - at } else { 0 }
+            let b = if to < end { to - at } else { p.text.len() }
+            if a < b { out.pieces.push(Piece { text: p.text[a..b].clone(), style: p.style, link: p.link.clone() }) }
+        }
+        at = end
+    }
+    out
+}
+
+pub fn cells(s: str) -> u64 { std.text.str_width(s) }
+
+/// Cuts `s` before the character that would pass `width` cells.
+pub fn cut(s: str, width: u64) -> str {
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < s.len() {
+        let next = std.text.next_grapheme(s, at)
+        let w = std.text.str_width_range(s, at, next)
+        if used + w > width { break }
+        used += w
+        at = next
+    }
+    s[0..at].clone()
+}
+
+pub fn spaces(n: u64) -> str { " ".repeat(n) }
+
+pub fn pad(s: str, width: u64) -> str {
+    let w = cells(s)
+    if w >= width { s.clone() } else { "$s${spaces(width - w)}" }
+}
+
+pub fn pad_left(s: str, width: u64) -> str {
+    let w = cells(s)
+    if w >= width { s.clone() } else { "${spaces(width - w)}$s" }
+}
+
+/// Collapses white space and cuts to `limit` characters, ending in `...` when cut.
+pub fn shorten(s: str, limit: u64) -> str {
+    let flat = one_line(s)
+    if char_len(flat) <= limit { return flat }
+    "${first_chars(flat, limit - 3).trim_end()}..."
+}
+
+pub fn one_line(s: str) -> str {
+    let out: str = ""
+    for w in words_of(s) {
+        if out.len() > 0 { out.push(" ") }
+        out.push(w)
+    }
+    out
+}
+
+/// Drops white space at both ends, Unicode's too. `str.trim` drops only ASCII white space, so what
+/// it leaves can still start with a character that `words_of` skips.
+pub fn trim_text(s: str) -> str {
+    let from = skip(s, 0, true)
+    let to = s.len()
+    while to > from {
+        let at = std.text.char_start_before(s, to)
+        if !std.text.is_whitespace(std.text.decode_char(s, at).c) { break }
+        to = at
+    }
+    s[from..to].clone()
+}
+
+/// The parts of `s` between white space.
+pub fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: Option<u64> = .None
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        if std.text.is_whitespace(c.c) {
+            if start is .Some(b) { out.push(s[b..at].clone()) }
+            start = .None
+        } else if start is .None {
+            start = .Some(at)
+        }
+        at += c.len
+    }
+    if start is .Some(b) { out.push(s[b..s.len()].clone()) }
+    out
+}
+
+pub fn char_len(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+pub fn first_chars(s: str, n: u64) -> str {
+    let at: u64 = 0
+    let left = n
+    while left > 0 && at < s.len() {
+        at += std.text.decode_char(s, at).len
+        left -= 1
+    }
+    s[0..at].clone()
+}
+
+/// Lines without their endings. A last line ending adds no empty line, as in Python.
+pub fn lines_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let b: [u8] = s
+    for i in 0..b.len {
+        if b[i] == '\n' {
+            let end = if i > start && b[i - 1] == '\r' { i - 1 } else { i }
+            out.push(s[start..end].clone())
+            start = i + 1
+        }
+    }
+    if start < s.len() { out.push(s[start..s.len()].clone()) }
+    out
+}
+
+priv fn expand_tabs(s: str) -> str {
+    if !s.contains("\t") { return s.clone() }
+    let out: str = ""
+    let col: u64 = 0
+    let first = true
+    for part in s.split("\t") {
+        if !first {
+            let gap = 8 - col % 8
+            out.push(spaces(gap))
+            col += gap
+        }
+        first = false
+        out.push(part)
+        col += cells(part)
+    }
+    out
+}
+
+/// Where Rich would break `s` to fit `width` cells: at words, and inside a word wider than a row.
+priv fn break_points(s: str, width: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let used: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let start = at
+        at = skip(s, at, true)
+        at = skip(s, at, false)
+        let solid = at
+        at = skip(s, at, true)
+        let word: view str = s[start..at]
+        let bare = cells(s[start..solid])
+        if used + bare <= width {
+            used += cells(word)
+            continue
+        }
+        if bare > width {
+            let from = start
+            while from < at {
+                if from > 0 { out.push(from) }
+                let line = cut(s[from..at], width)
+                // A character wider than the screen still has to go somewhere.
+                let step = if line.len() == 0 { std.text.next_grapheme(s, from) - from } else { line.len() }
+                used = cells(line)
+                from += step
+            }
+        } else if start > 0 {
+            out.push(start)
+            used = cells(word)
+        }
+    }
+    out
+}
+
+priv fn skip(s: str, from: u64, space: bool) -> u64 {
+    let at = from
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        if std.text.is_whitespace(c.c) != space { break }
+        at += c.len
+    }
+    at
+}
+
+/// Splits at line breaks and wraps each line to `width` cells the way Rich does.
+pub fn Text.wrap(t: Text, width: u64) -> Vec<Text> {
+    let out: Vec<Text> = []
+    let room = std.num.max(width, 1)
+    for line in t.split_lines() {
+        let s = line.string()
+        let from: u64 = 0
+        for at in break_points(s, room) {
+            out.push(trim_over(slice_text(line, from, at), room))
+            from = at
+        }
+        out.push(trim_over(slice_text(line, from, s.len()), room))
+    }
+    out
+}
+
+/// Drops the white space that hangs past the edge.
+priv fn trim_over(move t: Text, width: u64) -> Text {
+    if t.width() <= width { return t }
+    let s = t.string()
+    let keep = s.trim_end().len()
+    let end = keep
+    let used = cells(s[0..keep])
+    while end < s.len() && used < width {
+        used += 1
+        end += 1
+        if !s.is_char_boundary(end) { return slice_text(t, 0, keep) }
+    }
+    slice_text(t, 0, end)
+}
+
+pub fn Text.split_lines(t: Text) -> Vec<Text> {
+    let out: Vec<Text> = []
+    let line = Text {}
+    for p in t.pieces {
+        let first = true
+        for part in p.text.split("\n") {
+            if !first { out.push(std.mem.replace(mut line, Text {})) }
+            first = false
+            let clean = expand_tabs(part)
+            if clean.len() > 0 { line.pieces.push(Piece { text: clean, style: p.style, link: p.link.clone() }) }
+        }
+    }
+    out.push(line)
+    out
+}
+
+/// Cuts to `width` cells.
+pub fn Text.fit(t: Text, width: u64) -> Text {
+    let out = Text {}
+    let left = width
+    for p in t.pieces {
+        let w = cells(p.text)
+        if w <= left {
+            out.pieces.push(p.clone())
+            left -= w
+        } else {
+            let part = cut(p.text, left)
+            if part.len() > 0 { out.pieces.push(Piece { text: part, style: p.style, link: p.link.clone() }) }
+            break
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- drawing
+
+/// Adds the escape codes and text of one row. Leaves the terminal in its default style.
+pub fn Text.draw(t: Text, mut out: std.bytes.Bytes) {
+    let now = PLAIN
+    for p in t.pieces {
+        if p.text.len() == 0 { continue }
+        if p.style != now { push_style(mut out, p.style) }
+        now = p.style
+        if p.link.len() > 0 {
+            out.push_str("\x1b]8;;")
+            push_clean(mut out, p.link)
+            out.push_str("\x1b\\")
+        }
+        push_clean(mut out, p.text)
+        if p.link.len() > 0 { out.push_str("\x1b]8;;\x1b\\") }
+    }
+    if now != PLAIN { out.push_str("\x1b[0m") }
+}
+
+/// Text from a model or a file must not move the cursor or change modes.
+priv fn push_clean(mut out: std.bytes.Bytes, s: str) {
+    if !terminal.has_term_hazard(s) {
+        out.push_str(s)
+        return
+    }
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        if !terminal.is_term_hazard(std.text.scalar_at(s, at)) { out.push_str(s[at..at + c.len]) }
+        at += c.len
+    }
+}
+
+priv fn push_style(mut out: std.bytes.Bytes, s: Style) {
+    out.push_str("\x1b[0")
+    if s.attrs & BOLD != 0 { out.push_str(";1") }
+    if s.attrs & DIM != 0 { out.push_str(";2") }
+    if s.attrs & ITALIC != 0 { out.push_str(";3") }
+    if s.attrs & UNDERLINE != 0 { out.push_str(";4") }
+    if s.attrs & REVERSE != 0 { out.push_str(";7") }
+    if s.attrs & STRIKE != 0 { out.push_str(";9") }
+    push_ink(mut out, s.fg, 30)
+    push_ink(mut out, s.bg, 40)
+    out.push_str("m")
+}
+
+priv fn push_ink(mut out: std.bytes.Bytes, ink: Ink, base: u64) {
+    match ink {
+        .Default => {},
+        .Ansi(n) => {
+            out.push_str(";")
+            out.push_u64(if n < 8 { base + n.to_u64() } else { base + 60 + (n.to_u64() - 8) % 8 })
+        },
+        .Rgb(c) => {
+            out.push_str(";")
+            out.push_u64(base + 8)
+            out.push_str(";2")
+            for shift in [16u32, 8u32, 0u32] {
+                out.push_str(";")
+                out.push_u64(((c >> shift) & 0xff).to_u64())
+            }
+        },
+    }
+}

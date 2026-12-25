@@ -1,0 +1,51 @@
+namespace cli
+
+priv fn labels(before: str) -> Vec<str> needs { std.sys.Fs } {
+    let skills: Vec<Skill> = [Skill { name: "review", description: "R" }, Skill { name: "demo", description: "D" }]
+    match complete_text(before, skills, "/w") { .Some(c) => c.items.map({ i => i.label.clone() }), .None => [] }
+}
+
+test "commands, skills and image paths complete" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/pics")?
+        std.sys.write_text("/w/a.png", "")?
+        std.sys.write_text("/w/a.txt", "")?
+        assert labels("/t") == ["/title <new-title>", "/tree", "/tools"]
+        assert labels("/title") == []
+        assert labels("/title x") == []
+        assert labels("use $$") == ["$$demo", "$$review"]
+        assert labels("/skill re") == ["review"]
+        assert labels("/image ") == ["a.png", "pics/"]
+        assert labels("hello /t") == []
+    }
+}
+
+test "a mention replaces the whole word and adds a space" {
+    provide { std.sys.MemFs } {
+        let e = Editor {}
+        e.insert("a $$dem")
+        let .Some(c) = complete_text(e.before(), [Skill { name: "demo", description: "" }], "/") else { fail NotFound {} }
+        assert c.apply(mut e)
+        assert e.text() == "a $$demo "
+    }
+}
+
+test "text after a command that takes none is a prompt" {
+    assert find_slash("/help me").is_none()
+    assert find_slash("? why").is_none()
+    assert find_slash("?") is .Some(_)
+    assert find_slash(" /TITLE  a b ") is .Some(x) && x.1 == "a b"
+    assert find_slash("/pin now") is .Some(_)
+    assert find_slash("/nope").is_none()
+}
+
+test "the menu scrolls and keeps to the width" {
+    provide { std.sys.MemFs } {
+        let .Some(c) = complete_text("/", [], "/") else { fail NotFound {} }
+        c.step(false)
+        let rows = c.view(50, 6)
+        assert rows.len() == 6
+        assert rows[5].string().starts_with("/help")
+        for r in rows { assert r.width() <= 50 }
+    }
+}

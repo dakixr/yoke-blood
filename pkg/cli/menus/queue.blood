@@ -1,0 +1,135 @@
+/// The queue manager: reorder, edit, pause and delete prompts that wait.
+namespace cli
+
+pub struct QueueManager {
+    items: Vec<QueueItem> = []
+    index: u64 = 0
+    notice: str = ""
+    /// Revision of the queue the changes start from.
+    revision: u64 = 0
+}
+
+@derive(Copy, Eq) pub enum QueueAnswer { Open, Cancelled, Save, Edit }
+
+priv const PREVIEW_ROWS: u64 = 18
+
+priv fn swap(mut q: QueueManager, a: u64, b: u64) {
+    let x = q.items[a].clone()
+    q.items[a] = q.items[b].clone()
+    q.items[b] = x
+}
+
+/// Moves the item at `from` to `to`, shifting those between.
+priv fn move_item(mut q: QueueManager, from: u64, to: u64) {
+    let i = from
+    while i > to {
+        swap(mut q, i, i - 1)
+        i -= 1
+    }
+    while i < to {
+        swap(mut q, i, i + 1)
+        i += 1
+    }
+    q.index = to
+}
+
+pub fn QueueManager.press(mut q: QueueManager, name: str) -> QueueAnswer {
+    let k: view str = name[0..name.len()]
+    let n = q.items.len()
+    if n > 0 { q.index = std.num.min(q.index, n - 1) }
+    match k {
+        "down" | "j" => { if q.index + 1 < n { q.index += 1 } },
+        "up" | "k" => { q.index = q.index.saturating_sub(1) },
+        "e" | "enter" => {
+            if n > 0 { return .Edit }
+            q.notice = "Queue is empty."
+        },
+        "c-c" | "escape" => return .Cancelled,
+        "q" | "c-q" => return .Save,
+        _ if n == 0 => {},
+        "delete" | "d" => {
+            move_item(mut q, q.index, n - 1)
+            let at = q.index
+            q.items.truncate(n - 1)
+            q.index = std.num.min(at, n.saturating_sub(2))
+            q.notice = "Deleted queue item."
+        },
+        "p" => {
+            move_item(mut q, q.index, 0)
+            q.notice = "Promoted item to next."
+        },
+        "s" => {
+            let steering = !q.items[q.index].steering
+            q.items[q.index].steering = steering
+            if steering {
+                // It goes behind the other steering prompts.
+                let to: u64 = 0
+                for i in 0..n {
+                    if i == q.index { continue }
+                    if q.items[i].steering && !q.items[i].paused { to += 1 } else { break }
+                }
+                move_item(mut q, q.index, to)
+            }
+            q.notice = if steering { "Marked item as steering." } else { "Marked item as queued." }
+        },
+        " " => {
+            q.items[q.index].paused = !q.items[q.index].paused
+            q.notice = if q.items[q.index].paused { "Paused item." } else { "Resumed item." }
+        },
+        "escape up" | "c-k" => {
+            if q.index > 0 {
+                move_item(mut q, q.index, q.index - 1)
+                q.notice = "Moved item up."
+            }
+        },
+        "escape down" | "c-j" => {
+            if q.index + 1 < n {
+                move_item(mut q, q.index, q.index + 1)
+                q.notice = "Moved item down."
+            }
+        },
+        _ => {},
+    }
+    .Open
+}
+
+pub fn QueueManager.view(q: QueueManager, width: u64, height: u64) -> Vec<Text> {
+    let strong = Style { attrs: BOLD }
+    let out: Vec<Text> = [
+        styled("Prompt Queue", strong),
+        plain("↑/↓ select · Enter/e edit · d delete · p promote · s steering · Space pause · Alt+↑/↓ move · q save"),
+        Text {},
+    ]
+    if q.items.len() == 0 { out.push(plain("No queued prompts.")) }
+    // The list scrolls so that the preview keeps some rows.
+    let c = ListCursor { index: q.index }
+    let (from, to) = c.window(q.items.len(), std.num.max(height.saturating_sub(9), 3))
+    for i in from..to {
+        let item = q.items[i]
+        let state: str = if item.paused { "paused" } else if item.steering { "steering" } else { "queued" }
+        let line = "${if i == q.index { "▶" } else { " " }} ${i + 1}. [$state] ${preview(item.text, 88)}"
+        out.push(styled(line, if i == q.index { Style { attrs: REVERSE } } else { PLAIN }))
+    }
+    out.push(Text {})
+    out.push(styled("Preview", strong))
+    if q.index < q.items.len() {
+        let shown: u64 = 0
+        for line in plain(q.items[q.index].text).wrap(std.num.min(width, 100)) {
+            if shown == PREVIEW_ROWS { break }
+            out.push(plain(line.string().trim_end()))
+            shown += 1
+        }
+    } else {
+        out.push(plain("Nothing selected."))
+    }
+    if q.notice.len() > 0 {
+        out.push(Text {})
+        out.push(styled(q.notice, ansi(3)))
+    }
+    out.map({ r => r.fit(width) })
+}
+
+priv fn preview(s: str, limit: u64) -> str {
+    let flat = visible(one_line(s))
+    if char_len(flat) <= limit { flat } else { "${first_chars(flat, limit - 1).trim_end()}…" }
+}

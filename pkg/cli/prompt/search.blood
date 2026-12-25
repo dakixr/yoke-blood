@@ -1,0 +1,60 @@
+/// Ctrl+R: search through earlier prompts.
+namespace cli
+
+priv fn start_search(mut u: Ui) {
+    let older = u.editor.history()
+    older.push(u.editor.text().to_owned())
+    u.search = .Some(HistorySearch { at: older.len() - 1, saved: u.editor.text().to_owned(), older })
+    u.completion = .None
+}
+
+/// True when the search used the key. Any other key ends it and then does its own work.
+priv fn search_key(mut u: Ui, p: Press) -> bool {
+    let .Some(now) = u.search else { return false }
+    let s = now.clone()
+    let k: view str = p.name[0..p.name.len()]
+    match k {
+        "c-r" => {
+            if s.at > 0 {
+                s.at -= 1
+                find_older(mut s)
+            }
+        },
+        "c-c" | "c-g" => {
+            u.editor.set(s.saved)
+            u.search = .None
+            return true
+        },
+        "enter" | "escape" => {
+            u.search = .None
+            return true
+        },
+        "backspace" => {
+            if s.query.len() > 0 { s.query = s.query[0..std.text.prev_grapheme(s.query, s.query.len())].clone() }
+            s.at = s.older.len() - 1
+            find_older(mut s)
+        },
+        _ => {
+            if p.text.len() == 0 {
+                u.search = .None
+                return false
+            }
+            s.query.push(one_line(p.text))
+            find_older(mut s)
+        },
+    }
+    if s.query.len() > 0 && s.older[s.at].contains(s.query) { u.editor.set(s.older[s.at].clone()) }
+    u.search = .Some(s)
+    true
+}
+
+priv fn find_older(mut s: HistorySearch) {
+    let i = s.at + 1
+    while i > 0 {
+        i -= 1
+        if s.older[i].contains(s.query) {
+            s.at = i
+            return
+        }
+    }
+}

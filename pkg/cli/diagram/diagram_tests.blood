@@ -1,0 +1,21 @@
+namespace cli
+
+priv fn drawn(s: str) -> str { std.text.join(diagram_rows(s, 80).map({ r => r.string() }), "\n") }
+
+test "a flowchart with a branch and a way back" {
+    assert drawn("flowchart LR\na[Go] -->|yes| b(End)") == "┌────┐ yes  ╭─────╮\n│ Go ├─────▶│ End │\n└────┘      ╰─────╯"
+    assert drawn("flowchart TD\na --> b\nb --> c\nc --> a").contains("◄")
+}
+
+test "what cannot be drawn is shown in a frame" {
+    assert drawn("gantt\n title x").starts_with("╭ mermaid: gantt ──╮\n│ gantt")
+    assert drawn("flowchart TD\na[long label here] --> b").len() > 0
+    let narrow = diagram_rows("flowchart LR\naaaaaaaaaaaaaaaa --> bbbbbbbbbbbbbbbb", 20)
+    assert narrow[0].string().contains("mermaid:")
+    for r in narrow { assert r.width() <= 20 }
+}
+
+test "statements that start with odd white space are read" {
+    assert drawn("sequenceDiagram\n\u{2028}participant A\nA->>B: hi").contains("hi")
+    assert drawn("classDiagram\n\u{2028}class A").contains("A")
+}

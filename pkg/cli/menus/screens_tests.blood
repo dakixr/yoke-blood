@@ -1,0 +1,60 @@
+namespace cli
+
+priv fn typed_key(name: str) -> Press { Press { name: name.clone(), text: if name.len() == 1 { name.clone() } else { "" } } }
+priv fn joined(rows: Vec<Text>) -> str { std.text.join(rows.map({ r => r.string().trim_end() }), "\n") }
+
+priv fn tree() -> TreePicker {
+    TreePicker.new([
+        TreeEntry { id: "1", kind: "user", text: "first", active: true },
+        TreeEntry { id: "2", parent: "1", kind: "assistant", text: "old answer" },
+        TreeEntry { id: "3", parent: "2", kind: "user", text: "old question" },
+        TreeEntry { id: "4", parent: "1", kind: "assistant_tool_calls", active: true },
+        TreeEntry { id: "5", parent: "4", kind: "tool_result", text: "x", active: true },
+        TreeEntry { id: "6", parent: "5", kind: "assistant", text: "new answer", active: true, current: true, label: "here" },
+    ], "")
+}
+
+test "the tree folds other branches and starts at the current entry" {
+    let t = tree()
+    let s = joined(t.view(80, 24))
+    assert s.contains("user: first\n├─ + assistant: old answer\n● assistant [here]: new answer")
+    assert t.press(typed_key("enter"), 24) is .Picked(id) && id == "6"
+}
+
+test "tree search unfolds, filters show more" {
+    let t = tree()
+    for k in ["q", "u", "e", "s"] { let _ = t.press(typed_key(k), 24) }
+    assert joined(t.view(80, 24)).contains("old question")
+    for _k in 0..4 { let _ = t.press(typed_key("backspace"), 24) }
+    for _k in 0..4 { let _ = t.press(typed_key("f"), 24) }
+    assert joined(t.view(80, 24)).contains("tool_result: x")
+}
+
+test "the queue manager reorders, marks and deletes" {
+    let q = QueueManager { items: [QueueItem { id: "a", text: "A" }, QueueItem { id: "b", text: "B" }, QueueItem { id: "c", text: "C" }] }
+    for k in ["down", "down", "s"] { let _ = q.press(k) }
+    assert q.items[0].id == "c" && q.items[0].steering && q.index == 0
+    let _ = q.press("c-j")
+    assert q.items[1].id == "c"
+    let _ = q.press("d")
+    assert q.items.len() == 2 && q.items[0].id == "a" && q.items[1].id == "b"
+    let _ = q.press("d")
+    let _ = q.press("d")
+    assert q.items.len() == 0
+    let _ = q.press("d")
+    assert q.press("enter") is .Open
+}
+
+test "an inspector draws every width without passing it" {
+    let p = Panes { kind: .Tools }
+    p.refresh(call_items([ToolCall { id: "c1", name: "read", status: .Failed, duration_ms: .Some(1234), arguments: "{\"path\":\"a\\nb\",\"n\":true}", result: "{\"ok\":false,\"error\":\"bad\\u001b[2J\"}" }]))
+    for w in [60u64, 80, 200] {
+        let rows = p.view(w, 24)
+        assert rows.len() == 24
+        for r in rows { assert r.width() <= w }
+    }
+    let s = joined(p.view(120, 40))
+    assert s.contains("id: c1 · status: failed · duration: 1.2s")
+    assert s.contains("n │ True") && s.contains("[ERROR]") && s.contains("1  │ bad")
+    assert p.press(typed_key("y"), 24) is .Copy(_)
+}

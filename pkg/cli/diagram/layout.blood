@@ -1,0 +1,366 @@
+/// Places boxes and routes edges.
+namespace cli
+
+priv const NODE_GAP: u64 = 3
+priv const RANK_GAP: u64 = 2
+
+/// What a node looks like inside.
+priv enum Inside {
+    /// The lines of its label.
+    Label(Vec<str>),
+    /// Sections with rules between, for classes and entities.
+    Sections(Vec<Vec<str>>),
+    /// A subgraph's own drawing.
+    Frame(Canvas),
+}
+
+@derive(Copy) priv struct Placed { x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0, cx: u64 = 0, cy: u64 = 0, rank: u64 = 0 }
+
+priv struct Sizes { w: Vec<u64>, h: Vec<u64>, extra: Vec<u64>, self_label: Vec<u64> }
+
+/// Where the free tracks are for edges that leave a rank, and for those that go around.
+priv struct Routes { w: u64, h: u64, rank_end: Vec<u64>, bus: Vec<u64>, lane_base: u64, lane: Vec<u64> }
+
+priv fn away(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+priv fn widest(lines: Vec<str>) -> u64 {
+    let w: u64 = 1
+    for l in lines { w = std.num.max(w, cells(l)) }
+    w
+}
+
+priv fn measure(g: Graph, insides: Vec<Inside>) -> Sizes {
+    let n = g.nodes.len()
+    let s = Sizes { w: [], h: [], extra: Vec.filled(n, 0), self_label: Vec.filled(n, 0) }
+    for i in 0..n {
+        match insides[i] {
+            .Label(lines) => {
+                s.w.push(widest(lines) + 4)
+                s.h.push(lines.len() + 2)
+            },
+            .Sections(parts) => {
+                let w: u64 = 1
+                let h: u64 = 0
+                let filled: u64 = 0
+                for p in parts {
+                    w = std.num.max(w, widest(p))
+                    h += p.len()
+                    if p.len() > 0 { filled += 1 }
+                }
+                s.w.push(w + 4)
+                s.h.push(h + filled.saturating_sub(1) + 2)
+            },
+            .Frame(sub) => {
+                s.w.push(std.num.max(sub.w + 2, cells(fit_label(g.nodes[i].label, WRAP_WIDTH)) + 4))
+                s.h.push(sub.h + 2)
+            },
+        }
+    }
+    for e in g.edges {
+        if e.from != e.to { continue }
+        s.extra[e.from] = 2
+        s.self_label[e.from] = std.num.max(s.self_label[e.from], std.num.min(cells(e.label), LABEL_MAX))
+        s.w[e.from] = std.num.max(s.w[e.from], 7)
+    }
+    s
+}
+
+/// Draws the graph from the top down or from left to right. The caller mirrors it for the others.
+priv fn draw_graph(g: Graph, insides: Vec<Inside>) -> Canvas fails { NotDrawn } {
+    let n = g.nodes.len()
+    if n == 0 { fail NotDrawn {} }
+    let ranks = rank_nodes(n, g.edges)
+    let last: u64 = 0
+    for r in ranks { last = std.num.max(last, r) }
+    let rows = no_links(last + 1)
+    for i in 0..n { rows[ranks[i]].to.push(i) }
+    order_ranks(mut rows, g.edges, ranks)
+    let sizes = measure(g, insides)
+    let placed: Vec<Placed> = Vec.filled(n, Placed {})
+    let down = g.flow == .Down || g.flow == .Up
+    let plan = if down { place_down(g, ranks, rows, sizes, mut placed) } else { place_across(g, ranks, rows, sizes, mut placed) }
+    if plan.w > CANVAS_MAX || plan.h > CANVAS_MAX || plan.w * plan.h > CANVAS_MAX { fail NotDrawn {} }
+    let c = canvas(plan.w, plan.h)
+    for i in 0..n {
+        match insides[i] {
+            .Label(lines) => draw_box(mut c, placed[i], lines, g.nodes[i].shape),
+            .Sections(parts) => draw_sections(mut c, placed[i], parts),
+            .Frame(sub) => {
+                let p = placed[i]
+                draw_box(mut c, p, [], .Rect)
+                write_text(mut c, " ${fit_label(g.nodes[i].label, p.w.saturating_sub(4))} ", p.x + 1, p.y, .Text, true)
+                stamp(mut c, sub, p.x + 1 + (p.w - 2 - sub.w) / 2, p.y + 1 + (p.h - 2 - sub.h) / 2)
+            },
+        }
+    }
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        c.pen = e.line
+        let from = placed[e.from]
+        let to = placed[e.to]
+        let near = to.rank == from.rank + 1
+        let bus = plan.rank_end[from.rank] + plan.bus[i]
+        let lane = plan.lane_base + plan.lane[i]
+        if e.from == e.to {
+            route_self(mut c, from, e)
+        } else if down {
+            if near { route_down(mut c, from, to, e, bus) } else { route_around(mut c, from, to, e, lane) }
+        } else if near {
+            route_across(mut c, from, to, e, bus)
+        } else {
+            route_under(mut c, from, to, e, lane)
+        }
+    }
+    draw_ways(mut c)
+    c
+}
+
+/// Tracks for the edges between each rank and the next. The answer is how many each rank needs.
+priv fn plan_buses(g: Graph, ranks: Vec<u64>, centers: Vec<u64>, count: u64, slack: u64, mut bus: Vec<u64>) -> Vec<u64> {
+    let tracks: Vec<u64> = []
+    for r in 0..count {
+        let spans: Vec<Stretch> = []
+        for i in 0..g.edges.len() {
+            let e = g.edges[i]
+            if e.from == e.to || ranks[e.from] != r || ranks[e.to] != r + 1 || away(centers[e.from], centers[e.to]) <= slack { continue }
+            spans.push(Stretch { from: std.num.min(centers[e.from], centers[e.to]), to: std.num.max(centers[e.from], centers[e.to]), source: e.from, target: e.to, edge: i })
+        }
+        tracks.push(if spans.len() == 0 { 0 } else { assign_tracks(spans, mut bus) })
+    }
+    tracks
+}
+
+priv fn plan_lanes(g: Graph, ranks: Vec<u64>, placed: Vec<Placed>, down: bool, mut lane: Vec<u64>) -> u64 {
+    let spans: Vec<Stretch> = []
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.from == e.to || ranks[e.to] == ranks[e.from] + 1 { continue }
+        let a = if down { placed[e.from].cy } else { placed[e.from].cx }
+        let b = if down { placed[e.to].cy } else { placed[e.to].cx }
+        spans.push(Stretch { from: std.num.min(a, b), to: std.num.max(a, b), source: e.from, target: e.to, edge: i })
+    }
+    if spans.len() == 0 { 0 } else { assign_tracks(spans, mut lane) }
+}
+
+priv fn place_down(g: Graph, ranks: Vec<u64>, rows: Vec<Links>, s: Sizes, mut placed: Vec<Placed>) -> Routes {
+    let along: Vec<u64> = [s.w[i] + (if s.self_label[i] > 0 { 2 * (s.self_label[i] + 3) } else { 0 }) for i in 0..s.w.len()]
+    let centers = place_nodes(rows, along, NODE_GAP, g.edges, ranks)
+    let bus: Vec<u64> = Vec.filled(g.edges.len(), 0)
+    let tracks = plan_buses(g, ranks, centers, rows.len(), 1, mut bus)
+    let top: u64 = 0
+    let ends: Vec<u64> = []
+    let wide: u64 = 1
+    for r in 0..rows.len() {
+        if r > 0 { top = ends[r - 1] + std.num.max(RANK_GAP, tracks[r - 1] + 1) }
+        let tall: u64 = if rows[r].to.len() == 0 { 3 } else { 0 }
+        for i in rows[r].to { tall = std.num.max(tall, s.h[i] + s.extra[i]) }
+        ends.push(top + tall)
+        for i in rows[r].to {
+            let x = centers[i].saturating_sub(s.w[i] / 2)
+            let y = top + (tall - s.h[i] - s.extra[i]) / 2
+            placed[i] = Placed { x, y, w: s.w[i], h: s.h[i], cx: centers[i], cy: y + s.h[i] / 2, rank: r }
+            wide = std.num.max(wide, x + s.w[i] + if s.self_label[i] > 0 { 2 + s.self_label[i] } else { 0 })
+        }
+    }
+    let full = wide
+    for e in g.edges {
+        if e.from == e.to || e.label.len() == 0 { continue }
+        let w = std.num.min(cells(e.label), LABEL_MAX)
+        full = std.num.max(full, if ranks[e.to] == ranks[e.from] + 1 { placed[e.to].cx + 2 + w } else { wide + w + 1 })
+    }
+    let lane: Vec<u64> = Vec.filled(g.edges.len(), 0)
+    let lanes = plan_lanes(g, ranks, placed, true, mut lane)
+    Routes { w: if lanes > 0 { full + 1 + lanes } else { full }, h: ends[ends.len() - 1], rank_end: ends, bus, lane_base: full + 1, lane }
+}
+
+priv fn place_across(g: Graph, ranks: Vec<u64>, rows: Vec<Links>, s: Sizes, mut placed: Vec<Placed>) -> Routes {
+    let label: u64 = 0
+    for e in g.edges { if e.from == e.to || ranks[e.to] == ranks[e.from] + 1 { label = std.num.max(label, std.num.min(cells(e.label), LABEL_MAX)) } }
+    let gap = std.num.max(NODE_GAP + 1, label + 3)
+    let along: Vec<u64> = [s.h[i] + s.extra[i] for i in 0..s.h.len()]
+    let centers = place_nodes(rows, along, 1, g.edges, ranks)
+    let bus: Vec<u64> = Vec.filled(g.edges.len(), 0)
+    let tracks = plan_buses(g, ranks, centers, rows.len(), 0, mut bus)
+    let ends: Vec<u64> = []
+    let tall: u64 = 1
+    let tail: u64 = 0
+    for r in 0..rows.len() {
+        let x = if r > 0 { ends[r - 1] + std.num.max(gap, tracks[r - 1] + 1) } else { 0 }
+        let wide: u64 = 0
+        for i in rows[r].to {
+            wide = std.num.max(wide, s.w[i])
+            let y = centers[i].saturating_sub((s.h[i] + s.extra[i]) / 2)
+            placed[i] = Placed { x, y, w: s.w[i], h: s.h[i], cx: x + s.w[i] / 2, cy: y + s.h[i] / 2, rank: r }
+            tall = std.num.max(tall, y + s.h[i] + s.extra[i])
+            if r + 1 == rows.len() && s.self_label[i] > 0 { tail = std.num.max(tail, 2 + s.self_label[i]) }
+        }
+        ends.push(x + wide)
+    }
+    let lane: Vec<u64> = Vec.filled(g.edges.len(), 0)
+    let lanes = plan_lanes(g, ranks, placed, false, mut lane)
+    Routes { w: ends[ends.len() - 1] + tail, h: if lanes > 0 { tall + 1 + lanes } else { tall }, rank_end: ends, bus, lane_base: tall + 1, lane }
+}
+
+// ---------------------------------------------------------------- boxes
+
+priv fn draw_box(mut c: Canvas, p: Placed, lines: Vec<str>, shape: Shape) {
+    let right = p.x + p.w - 1
+    let bottom = p.y + p.h - 1
+    let round = shape != .Rect
+    put(mut c, p.x, p.y, if round { "╭" } else { "┌" }, .Border)
+    put(mut c, right, p.y, if round { "╮" } else { "┐" }, .Border)
+    put(mut c, p.x, bottom, if round { "╰" } else { "└" }, .Border)
+    put(mut c, right, bottom, if round { "╯" } else { "┘" }, .Border)
+    for x in p.x + 1..right {
+        add_ways(mut c, x, p.y, LEFT | RIGHT, .Border)
+        add_ways(mut c, x, bottom, LEFT | RIGHT, .Border)
+    }
+    for y in p.y + 1..bottom {
+        add_ways(mut c, p.x, y, UP | DOWN, .Border)
+        add_ways(mut c, right, y, UP | DOWN, .Border)
+    }
+    for y in p.y..std.num.min(bottom + 1, c.h) { for x in p.x..std.num.min(right + 1, c.w) { c.taken[y * c.w + x] = true } }
+    let room = std.num.max(p.w.saturating_sub(4), 1)
+    for i in 0..lines.len() {
+        let s = fit_label(lines[i], room)
+        write_text(mut c, s, p.x + 2 + room.saturating_sub(cells(s)) / 2, p.y + 1 + i, .Text, false)
+    }
+}
+
+/// A box with the title in the middle and the members to the left.
+priv fn draw_sections(mut c: Canvas, p: Placed, parts: Vec<Vec<str>>) {
+    draw_box(mut c, p, [], .Rect)
+    let room = std.num.max(p.w.saturating_sub(4), 1)
+    let y = p.y + 1
+    let first = true
+    for k in 0..parts.len() {
+        if parts[k].len() == 0 { continue }
+        if !first {
+            put(mut c, p.x, y, "├", .Border)
+            for x in p.x + 1..p.x + p.w - 1 { put(mut c, x, y, "─", .Border) }
+            put(mut c, p.x + p.w - 1, y, "┤", .Border)
+            y += 1
+        }
+        first = false
+        for line in parts[k] {
+            let s = fit_label(line, room)
+            write_text(mut c, s, p.x + 2 + if k == 0 { room.saturating_sub(cells(s)) / 2 } else { 0 }, y, .Text, true)
+            y += 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------- whole diagrams
+
+priv fn turned(move c: Canvas, flow: Flow) -> Canvas {
+    if flow == .Up { flip_rows(mut c) }
+    if flow == .Left { flip_columns(mut c) }
+    c
+}
+
+priv fn label_inside(n: GraphNode) -> Inside { .Label(wrap_label(n.label, WRAP_WIDTH, WRAP_LINES)) }
+
+priv fn draw_flow(g: Graph) -> Canvas fails { NotDrawn } {
+    if g.groups.len() > 0 { return turned(draw_grouped(g)?, g.flow) }
+    turned(draw_graph(g, g.nodes.map({ n => label_inside(n) }))?, g.flow)
+}
+
+priv fn draw_classes(g: Graph) -> Canvas fails { NotDrawn } {
+    let insides: Vec<Inside> = []
+    for i in 0..g.nodes.len() {
+        let title: Vec<str> = []
+        if g.infos[i].note.len() > 0 { title.push("«${g.infos[i].note}»") }
+        title.push(generics(g.nodes[i].label))
+        insides.push(.Sections([title, g.infos[i].fields.clone(), g.infos[i].methods.clone()]))
+    }
+    turned(draw_graph(g, insides)?, g.flow)
+}
+
+/// `List~T~` as `List<T>`.
+priv fn generics(s: str) -> str {
+    let out: str = ""
+    let open = false
+    for part in s.split("~") {
+        if out.len() > 0 || open { out.push(if open { "<" } else { ">" }) }
+        out.push(part)
+        open = !open
+    }
+    out
+}
+
+// ---------------------------------------------------------------- subgraphs
+
+/// A node, or the subgraph that stands for it, at some level.
+@derive(Copy, Eq) priv enum Item { Node(u64), Group(u64) }
+@derive(Copy) priv struct ScopeEdge { scope: Option<u64>, from: Item, to: Item, edge: u64 }
+
+/// The subgraphs around `group`, outermost first.
+priv fn chain(g: Graph, group: Option<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let now = group
+    while now is .Some(i) {
+        out.push(i)
+        now = g.groups[i].parent
+    }
+    out.reverse()
+    out
+}
+
+priv fn draw_grouped(g: Graph) -> Canvas fails { NotDrawn } {
+    // An edge to a subgraph's own name goes to the subgraph.
+    let stands: Vec<Option<u64>> = Vec.filled(g.nodes.len(), .None)
+    for i in 0..g.groups.len() { if g.names.lookup(g.groups[i].id) is .Some(n) { stands[n] = .Some(i) } }
+    let used: Vec<bool> = Vec.filled(g.groups.len(), false)
+    let edges: Vec<ScopeEdge> = []
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        let a = chain(g, match stands[e.from] { .Some(s) => g.groups[s].parent, .None => g.nodes[e.from].group })
+        let b = chain(g, match stands[e.to] { .Some(s) => g.groups[s].parent, .None => g.nodes[e.to].group })
+        let k: u64 = 0
+        while k < a.len() && k < b.len() && a[k] == b[k] { k += 1 }
+        let from: Item = if a.len() > k { .Group(a[k]) } else { match stands[e.from] { .Some(s) => .Group(s), .None => .Node(e.from) } }
+        let to: Item = if b.len() > k { .Group(b[k]) } else { match stands[e.to] { .Some(s) => .Group(s), .None => .Node(e.to) } }
+        if from is .Group(s) { used[s] = true }
+        if to is .Group(s) { used[s] = true }
+        edges.push(ScopeEdge { scope: if k == 0 { .None } else { .Some(a[k - 1]) }, from, to, edge: i })
+    }
+    // Empty subgraphs that no edge names are left out.
+    let i = g.groups.len()
+    while i > 0 {
+        i -= 1
+        for n in 0..g.nodes.len() { if g.nodes[n].group == .Some(i) && stands[n].is_none() { used[i] = true } }
+        for c in 0..g.groups.len() { if g.groups[c].parent == .Some(i) && used[c] { used[i] = true } }
+    }
+    draw_scope(g, .None, edges, stands, used)?
+}
+
+priv fn draw_scope(g: Graph, scope: Option<u64>, edges: Vec<ScopeEdge>, stands: Vec<Option<u64>>, used: Vec<bool>) -> Canvas fails { NotDrawn } {
+    let items: Vec<Item> = []
+    let insides: Vec<Inside> = []
+    let level = Graph { flow: g.flow }
+    for n in 0..g.nodes.len() {
+        if g.nodes[n].group != scope || stands[n].is_some() { continue }
+        items.push(.Node(n))
+        level.nodes.push(g.nodes[n].clone())
+        insides.push(label_inside(g.nodes[n]))
+    }
+    for i in 0..g.groups.len() {
+        if g.groups[i].parent != scope || !used[i] { continue }
+        items.push(.Group(i))
+        level.nodes.push(GraphNode { label: g.groups[i].label.clone() })
+        insides.push(.Frame(draw_scope(g, .Some(i), edges, stands, used)?))
+    }
+    if items.len() == 0 { return canvas(1, 1) }
+    for s in edges {
+        if s.scope != scope { continue }
+        let from: Option<u64> = .None
+        let to: Option<u64> = .None
+        for k in 0..items.len() {
+            if items[k] == s.from { from = .Some(k) }
+            if items[k] == s.to { to = .Some(k) }
+        }
+        let .Some(a) = from else { continue }
+        let .Some(b) = to else { continue }
+        level.edges.push(GraphEdge { from: a, to: b, ..g.edges[s.edge].clone() })
+    }
+    draw_graph(level, insides)?
+}

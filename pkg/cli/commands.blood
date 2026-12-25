@@ -1,0 +1,77 @@
+/// The slash commands: names, help and which text runs one.
+namespace cli
+
+@derive(Copy, Eq, Show) pub enum Slash {
+    Compact, Shortcuts, New, Pin, Info, Fork, Title, RegenerateTitle, Tree, Model, Tools, Mcp, Queue, Ps, Agents, Image, Skill, Help,
+}
+
+pub struct SlashCommand {
+    id: Slash
+    name: str
+    about: str
+    alias: str = ""
+    usage: str = ""
+    takes_args: bool = false
+    /// Text after a command that takes none makes the line a prompt ("/help me fix this").
+    /// These report their usage instead.
+    rejects_args: bool = false
+    /// Needs at least one word after the name.
+    needs_arg: bool = false
+    in_basic: bool = true
+    /// Refused while a turn runs.
+    changes_session: bool = false
+}
+
+pub fn slash_commands() -> Vec<SlashCommand> {
+    [
+        SlashCommand { id: .Compact, name: "/compact", about: "Summarize older conversation context into memory." },
+        SlashCommand { id: .Shortcuts, name: "/shortcuts", about: "Show interactive keyboard shortcuts.", alias: "?" },
+        SlashCommand { id: .New, name: "/new", about: "Start a fresh session in the current workspace.", changes_session: true },
+        SlashCommand { id: .Pin, name: "/pin", about: "Pin or unpin the active session.", rejects_args: true },
+        SlashCommand { id: .Info, name: "/info", about: "Show active session metadata.", rejects_args: true },
+        SlashCommand { id: .Fork, name: "/fork", about: "Copy this session and continue in the fork.", changes_session: true, rejects_args: true },
+        SlashCommand { id: .Title, name: "/title", about: "Rename the active session.", usage: "<new-title>", takes_args: true, needs_arg: true },
+        SlashCommand { id: .RegenerateTitle, name: "/regenerate-title", about: "Generate a new title from this conversation.", rejects_args: true },
+        SlashCommand { id: .Tree, name: "/tree", about: "Navigate the current session tree.", in_basic: false },
+        SlashCommand { id: .Model, name: "/model", about: "Open the model switcher.", takes_args: true },
+        SlashCommand { id: .Tools, name: "/tools", about: "Toggle available tools for this run only." },
+        SlashCommand { id: .Mcp, name: "/mcp", about: "Manage MCP servers and tools for this session, repo, or globally.", usage: "server", takes_args: true },
+        SlashCommand { id: .Queue, name: "/queue", about: "Open the interactive prompt queue manager.", in_basic: false, rejects_args: true },
+        SlashCommand { id: .Ps, name: "/ps", about: "Inspect command processes for this live runtime.", rejects_args: true },
+        SlashCommand { id: .Agents, name: "/agents", about: "Show the latest SDK agent runs for this live runtime.", rejects_args: true },
+        SlashCommand { id: .Image, name: "/image", about: "Attach an image file to the next prompt.", usage: "<path>", takes_args: true, needs_arg: true },
+        SlashCommand { id: .Skill, name: "/skill", about: "Activate a discovered skill for this session.", usage: "<name> [prompt]", takes_args: true, needs_arg: true },
+        SlashCommand { id: .Help, name: "/help", about: "Show available commands." },
+    ]
+}
+
+pub fn SlashCommand.with_usage(c: SlashCommand) -> str { if c.usage.len() > 0 { "${c.name} ${c.usage}" } else { c.name.clone() } }
+
+/// The command `line` runs, with the text after its name. None when it is a prompt.
+pub fn find_slash(line: str) -> Option<(SlashCommand, str)> {
+    let words = words_of(line)
+    if words.len() == 0 { return .None }
+    let name = words[0].lower()
+    let rest = trim_text(trim_text(line)[words[0].len()..].clone())
+    for c in slash_commands() {
+        if c.name != name && (c.alias.len() == 0 || c.alias != name) { continue }
+        if rest.len() == 0 || c.takes_args || c.rejects_args { return .Some((c.clone(), rest)) }
+    }
+    .None
+}
+
+pub fn command_help(basic: bool) -> str {
+    let out: str = "Commands:"
+    for c in slash_commands() {
+        if basic && !c.in_basic { continue }
+        out.push("\n${c.with_usage()}")
+        if c.alias.len() > 0 { out.push(" (${c.alias})") }
+        out.push("  ${c.about}")
+    }
+    out
+}
+
+pub fn is_exit(line: str) -> bool {
+    let s = line.trim().lower()
+    s == "exit" || s == "quit"
+}

@@ -1,0 +1,318 @@
+/// What the terminal UI needs from the program that runs the agent.
+///
+/// The UI sends requests and reads events. It never waits for one: the answer, or the
+/// failure, arrives later as an event. That keeps typing smooth while the daemon is busy.
+namespace cli
+
+pub service Backend {
+    /// Called once, before any other operation. Call `waker.wake()` from any thread after adding
+    /// an event, so the UI calls `poll`. The UI sleeps until then.
+    fn attach(waker: terminal.Waker)
+    /// Takes every event that arrived since the last call. Must not block.
+    fn poll() -> Vec<Event>
+    /// Hands over one request. Must not block.
+    fn send(request: Request)
+}
+
+// ---------------------------------------------------------------- requests
+
+@derive(Copy, Eq, Show) pub enum Delivery { Queue, Steer }
+
+/// Where a tool or MCP change is kept.
+@derive(Copy, Eq, Show) pub enum Scope { Session, Repo, Global }
+
+@derive(Eq, Show) pub enum Request {
+    /// Admits a prompt. The UI picks `id`; events about the prompt carry it as `input`.
+    /// `Steer` stops the running turn and runs this first; `Queue` waits its turn. Either one
+    /// resumes a held queue. `images` are paths, and are no longer drafts after this.
+    /// A queued `/skill name` activates the skill when its turn comes.
+    Submit { id: str, text: str, images: Vec<str>, delivery: Delivery },
+    /// Stops the input `input`, or does nothing when it has already ended.
+    Stop { input: str },
+    /// Lets a held queue run again.
+    ResumeQueue,
+    /// Replaces the queue, if `revision` is still the current one. Must not resume a held queue.
+    /// Answered by `Done`, or by `QueueConflict` when someone else changed it.
+    SaveQueue { items: Vec<QueueItem>, revision: u64 },
+    /// Keeps the images attached to the prompt being written, so they survive a restart.
+    SetImages { images: Vec<str> },
+    SetEffort { effort: str },
+    /// Answered by `ModelSwitched`.
+    SwitchModel { provider: str, model: str },
+    /// Answered by `Compacted`.
+    Compact,
+    /// These three are answered by `Opened`.
+    NewSession,
+    ForkSession,
+    OpenSession { id: str },
+    SetTitle { title: str },
+    RegenerateTitle,
+    SetPinned { pinned: bool },
+    /// Answered by `SkillActivated`.
+    ActivateSkill { name: str },
+    /// Answered by `Navigated`.
+    Navigate { entry: str, summarize: bool, instructions: str },
+    LabelEntry { entry: str, label: str },
+    SelectTools { scope: Scope, enabled: Vec<str>, disabled: Vec<str> },
+    SetMcpServer { server: str, scope: Scope, enabled: bool },
+    SetMcpTool { server: str, tool: str, scope: Scope, enabled: bool },
+    ReplyPermission { id: str, allow: bool },
+    ReplyQuestion { id: str, answers: Vec<str> },
+    /// Declines a question.
+    RejectQuestion { id: str },
+    /// Asks for data. Answered by the event of the same name, or `Failed`.
+    Load(Query),
+    /// The UI is closing. Work that still runs goes on without it.
+    Detach,
+}
+
+@derive(Eq, Show) pub enum Query {
+    Models,
+    Skills,
+    Tools,
+    /// With `tools`, also what each server offers, which may have to start it.
+    Mcp { tools: bool },
+    Tree,
+    Info,
+    ToolCalls,
+    Processes,
+    AgentRuns,
+    Sessions { search: str, all: bool },
+}
+
+// ---------------------------------------------------------------- events
+
+/// An event about a turn names its input, so the UI can drop what a stopped turn still sends.
+@derive(Eq, Show) pub enum Event {
+    /// Runtime state, queue and hold reason after any of them changed.
+    View(View),
+    /// The session on screen changed its title, model, effort, pin or context use.
+    Session(SessionInfo),
+    /// Another session is now on screen. `reason` says why.
+    /// The first one starts the UI. `images` are the drafts `SetImages` kept.
+    Opened { session: SessionInfo, messages: Vec<Message>, images: Vec<str>, reason: Opening },
+    Turn { input: str, event: TurnEvent },
+    /// The input ended. `text` is the final answer or the error.
+    Settled { input: str, outcome: Outcome, text: str },
+    Compacted(Compaction),
+    /// The request finished and no other event answers it. Send what it changed first.
+    Done(Request),
+    QueueConflict,
+    /// The branch the session is on after `Navigate`. `editor` goes back into the prompt.
+    Navigated { messages: Vec<Message>, editor: Option<str>, summarized: bool },
+    ModelSwitched { model: Model, effort: str, warning: str },
+    SkillActivated { name: str },
+    Permission(PermissionRequest),
+    Question(QuestionRequest),
+    /// Somebody answered it, or its turn ended.
+    RequestClosed { id: str },
+    Models(Vec<Model>),
+    Skills(Vec<Skill>),
+    Tools(Vec<Tool>),
+    Mcp(Vec<McpServer>),
+    Tree(Vec<TreeEntry>),
+    Info(Vec<InfoLine>),
+    ToolCalls(Vec<ToolCall>),
+    Processes(Vec<Process>),
+    AgentRuns(Vec<AgentRun>),
+    Sessions(Vec<SessionInfo>),
+    /// `request` could not be done. `text` is for the user.
+    Failed { request: Request, text: str },
+    /// Something to tell the user that no request asked for.
+    Notice(str),
+    Warning(str),
+    /// The connection to the daemon dropped or came back.
+    Connected(bool),
+}
+
+/// Progress of one turn. Python Yoke's `cli/render/status.py` lists the same ones.
+@derive(Eq, Show) pub enum TurnEvent {
+    ModelStarted,
+    ModelEnded,
+    /// The assistant said something before or between tool calls.
+    Commentary(str),
+    ToolStarted { id: str, name: str, arguments: str },
+    ToolOutput { id: str, stream: str, text: str },
+    /// `result` is the JSON result.
+    ToolEnded { id: str, ok: bool, result: str },
+    ContextUsed(ContextUse),
+    ProviderRetry { text: str, limited: bool },
+    ProviderRecovered { text: str },
+    CompactionStarted { tokens: u64 },
+    CompactionEnded { ok: bool, seconds: str, chars: u64, error: str },
+    ContextCompacted(Compaction),
+}
+
+@derive(Copy, Eq, Show) pub enum Outcome { Completed, Failed, Stopped }
+
+@derive(Copy, Eq, Show) pub enum Opening { Started, Resumed, New, Forked }
+
+@derive(Copy, Eq, Show) pub struct ContextUse {
+    percent: u64 = 0
+    input: u64 = 0
+    output: u64 = 0
+    reasoning: u64 = 0
+    limit: u64 = 0
+}
+
+/// Why context was compacted, and its size before and after.
+@derive(Eq, Show) pub struct Compaction {
+    /// `threshold`, `overflow_retry`, `manual`, or `none` when there was nothing to compact.
+    reason: str
+    before: u64 = 0
+    after: u64 = 0
+}
+
+@derive(Copy, Eq, Show) pub enum RuntimeState { Idle, Running, Stopping, WaitingInput, Error }
+
+/// The daemon's view of the session. It alone says whether the session is busy.
+@derive(Eq, Show) pub struct View {
+    state: RuntimeState = .Idle
+    /// The input being worked on, and its prompt.
+    input: str = ""
+    prompt: str = ""
+    /// `Thinking`, `Streaming`, `Running tool` and so on.
+    activity: str = ""
+    /// How long the input had been running when this was sent.
+    elapsed_ms: u64 = 0
+    queue: Queue = Queue {}
+    /// Why the queue waits, or empty.
+    held: str = ""
+}
+
+pub fn View.busy(v: View) -> bool { v.state != .Idle && v.state != .Error }
+
+@derive(Eq, Show) pub struct Queue { items: Vec<QueueItem> = [], revision: u64 = 0 }
+
+@derive(Eq, Show) pub struct QueueItem {
+    id: str
+    text: str
+    steering: bool = false
+    paused: bool = false
+    pause_cause: str = ""
+}
+
+@derive(Eq, Show) pub struct SessionInfo {
+    id: str
+    title: str = ""
+    root: str = ""
+    pinned: bool = false
+    provider: str = ""
+    model: str = ""
+    effort: str = ""
+    /// Efforts the model takes, in the order Shift+Tab goes through them.
+    efforts: Vec<str> = []
+    usage: Option<ContextUse> = .None
+    /// Where a search found its text, with `<mark>` around each match.
+    snippet: str = ""
+}
+
+@derive(Eq, Show) pub struct Message {
+    kind: MessageKind
+    /// Text of a message, or the JSON result of a tool.
+    text: str = ""
+    calls: Vec<ToolRequest> = []
+}
+
+@derive(Copy, Eq, Show) pub enum MessageKind { User, Assistant, Commentary, ToolResult, Interrupted }
+
+@derive(Eq, Show) pub struct ToolRequest { name: str, arguments: str }
+
+@derive(Eq, Show) pub struct Model {
+    provider: str
+    id: str
+    context: u64 = 0
+    efforts: Vec<str> = []
+}
+
+@derive(Eq, Show) pub struct Skill { name: str, description: str }
+
+@derive(Eq, Show) pub struct Tool {
+    name: str
+    source: str = "default"
+    /// Tools with the same capability turn on and off together.
+    capability: str = ""
+    path: str = ""
+    enabled: bool = true
+}
+
+@derive(Eq, Show) pub struct McpServer {
+    name: str
+    transport: str = "stdio"
+    enabled: bool = true
+    /// `session`, `repo`, `global` or the path of the file that declares it.
+    source: str = "session"
+    error: str = ""
+    tools: Vec<McpTool> = []
+}
+
+@derive(Eq, Show) pub struct McpTool { name: str, description: str = "", enabled: bool = true }
+
+@derive(Eq, Show) pub struct TreeEntry {
+    id: str
+    /// Empty for a root. A parent comes before its children.
+    parent: str = ""
+    kind: str
+    text: str = ""
+    label: str = ""
+    /// On the branch the session is on.
+    active: bool = false
+    /// The entry the session is at.
+    current: bool = false
+}
+
+@derive(Eq, Show) pub struct InfoLine { name: str, value: str }
+
+@derive(Copy, Eq, Show) pub enum CallStatus { Pending, Running, Ok, Failed, Cancelled }
+
+@derive(Eq, Show) pub struct ToolCall {
+    id: str
+    name: str
+    status: CallStatus = .Running
+    iteration: Option<u64> = .None
+    duration_ms: Option<u64> = .None
+    arguments: str = ""
+    /// What ran, as JSON, when it differs from `arguments`.
+    executed: str = ""
+    /// The JSON result, or empty while it runs.
+    result: str = ""
+    output: Vec<OutputChunk> = []
+    /// What was said before the call and after it.
+    before: Vec<Said> = []
+    after: Vec<Said> = []
+}
+
+@derive(Eq, Show) pub struct OutputChunk { stream: str, text: str }
+@derive(Eq, Show) pub struct Said { by_user: bool, text: str }
+
+@derive(Eq, Show) pub struct Process {
+    session: u64
+    pid: u64
+    command: str
+    cwd: str = ""
+    tty: bool = false
+    status: ProcessStatus = .Running
+    started: str = ""
+    elapsed_ms: u64 = 0
+    exit_code: Option<i64> = .None
+    tail: str = ""
+    total_bytes: u64 = 0
+    kept_bytes: u64 = 0
+}
+
+@derive(Copy, Eq, Show) pub enum ProcessStatus { Running, Exited, Failed }
+
+@derive(Eq, Show) pub struct AgentRun {
+    agent: str
+    name: str = ""
+    model: str = ""
+    status: str = ""
+    observation: str = ""
+    last_tool: str = ""
+    tools: Option<u64> = .None
+    started: str = ""
+}
+
+@derive(Eq, Show) pub struct PermissionRequest { id: str, permission: str, message: str, tool: str = "" }
+
+@derive(Eq, Show) pub struct QuestionRequest { id: str, question: str, options: Vec<str> = [], multiple: bool = false }

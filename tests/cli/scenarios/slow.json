@@ -1,0 +1,1 @@
+[{"calls":[["command_exec",{"command":"echo hi; sleep 9"}]]},{"calls":[["command_exec",{"command":"echo two; sleep 9"}]]},{"calls":[["read",{"path":"notes.txt"}]]},{"text":"All *done*."}]

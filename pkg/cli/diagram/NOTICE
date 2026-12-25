@@ -1,0 +1,4 @@
+pkg/cli/diagram is a port to Blood of grok-mermaid v0.2.2
+(https://github.com/xl0/grok-mermaid), Copyright Alexey Zaytsev, licensed under
+the Apache License, Version 2.0. See LICENSE. The files were translated from
+TypeScript and changed to draw into this terminal UI.

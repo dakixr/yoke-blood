@@ -1,0 +1,107 @@
+/// Draws edges, their heads and their labels.
+namespace cli
+
+priv fn head_char(h: Head, arrow: str) -> str {
+    match h {
+        .Circle => "o",
+        .Cross => "×",
+        .DiamondFill => "◆",
+        .DiamondOpen => "◇",
+        .Triangle => swap_char(arrow, "▼▽▲△◄◁▶▷", false),
+        _ => arrow.clone(),
+    }
+}
+
+/// Draws the head of an edge, or the end of its line when it has none.
+priv fn draw_head(mut c: Canvas, x: u64, y: u64, h: Head, arrow: str, ways: u8) {
+    if h == .None { add_ways(mut c, x, y, ways, .Edge) } else { put(mut c, x, y, head_char(h, arrow), .Edge) }
+}
+
+priv fn draw_tail(mut c: Canvas, x: u64, y: u64, h: Head, arrow: str) { if h != .None { put(mut c, x, y, head_char(h, arrow), .Edge) } }
+
+priv fn route_down(mut c: Canvas, from: Placed, to: Placed, e: GraphEdge, bus: u64) {
+    let tx = to.cx
+    let bx = if away(from.cx, tx) <= 1 { tx } else { from.cx }
+    let by = from.y + from.h - 1
+    let head = to.y - 1
+    join_ways(mut c, bx, by, DOWN)
+    line_down(mut c, bx, by, bus)
+    if bx != tx { line_across(mut c, bus, bx, tx) }
+    line_down(mut c, tx, bus, head)
+    draw_head(mut c, tx, head, e.head_to, "▼", UP)
+    draw_tail(mut c, bx, by, e.head_from, "▲")
+    place_label(mut c, e.label, head, tx + 1)
+}
+
+priv fn route_self(mut c: Canvas, p: Placed, e: GraphEdge) {
+    let bottom = p.y + p.h - 1
+    let out = p.cx + 1
+    let back = p.x + p.w - 2
+    if back <= out || bottom + 2 >= c.h { return }
+    let look: [str; 4] = if e.line == DOTTED { ["╎", "╌", "╰", "╯"] } else if e.line == THICK { ["┃", "━", "┗", "┛"] } else { ["│", "─", "╰", "╯"] }
+    join_ways(mut c, out, bottom, DOWN)
+    put(mut c, out, bottom + 1, look[0], .Edge)
+    put(mut c, out, bottom + 2, look[2], .Edge)
+    for x in out + 1..back { put(mut c, x, bottom + 2, look[1], .Edge) }
+    put(mut c, back, bottom + 2, look[3], .Edge)
+    put(mut c, back, bottom + 1, head_char(e.head_to, "▲"), .Edge)
+    place_label(mut c, e.label, bottom + 1, p.x + p.w + 1)
+}
+
+priv fn route_around(mut c: Canvas, from: Placed, to: Placed, e: GraphEdge, lane: u64) {
+    let sx = from.x + from.w - 1
+    let tx = to.x + to.w - 1
+    join_ways(mut c, sx, from.cy, RIGHT)
+    line_across(mut c, from.cy, sx, lane)
+    line_down(mut c, lane, from.cy, to.cy)
+    line_across(mut c, to.cy, tx + 1, lane)
+    draw_head(mut c, tx + 1, to.cy, e.head_to, "◄", RIGHT)
+    draw_tail(mut c, sx, from.cy, e.head_from, "◄")
+    place_label(mut c, e.label, to.cy.saturating_sub(1), lane.saturating_sub(cells(e.label) + 1))
+}
+
+priv fn route_across(mut c: Canvas, from: Placed, to: Placed, e: GraphEdge, bus: u64) {
+    let rx = from.x + from.w - 1
+    let head = to.x - 1
+    join_ways(mut c, rx, from.cy, RIGHT)
+    line_across(mut c, from.cy, rx, bus)
+    if from.cy != to.cy { line_down(mut c, bus, from.cy, to.cy) }
+    line_across(mut c, to.cy, bus, head)
+    draw_head(mut c, head, to.cy, e.head_to, "▶", RIGHT)
+    draw_tail(mut c, rx, from.cy, e.head_from, "◄")
+    place_label(mut c, e.label, to.cy.saturating_sub(1), bus + 1)
+}
+
+priv fn route_under(mut c: Canvas, from: Placed, to: Placed, e: GraphEdge, lane: u64) {
+    let sy = from.y + from.h - 1
+    let ty = to.y + to.h - 1
+    join_ways(mut c, from.cx, sy, DOWN)
+    line_down(mut c, from.cx, sy, lane)
+    line_across(mut c, lane, from.cx, to.cx)
+    line_down(mut c, to.cx, lane, ty + 1)
+    draw_head(mut c, to.cx, ty + 1, e.head_to, "▲", DOWN)
+    draw_tail(mut c, from.cx, sy, e.head_from, "▲")
+    place_label(mut c, e.label, lane.saturating_sub(1), (from.cx + to.cx) / 2)
+}
+
+/// Writes an edge label until something is in the way.
+priv fn place_label(mut c: Canvas, label: str, y: u64, from: u64) {
+    if y >= c.h || label.len() == 0 { return }
+    let s = fit_label(label, LABEL_MAX)
+    let x = from
+    let at: u64 = 0
+    while at < s.len() {
+        let next = std.text.next_grapheme(s, at)
+        let w = std.text.str_width_range(s, at, next)
+        if x + w > c.w { break }
+        let free = true
+        for k in 0..w {
+            let i = y * c.w + x + k
+            if c.ch[i] != " " || c.mask[i] != 0 || c.taken[i] { free = false }
+        }
+        if !free { break }
+        for k in 0..w { put(mut c, x + k, y, if k == 0 { s[at..next].clone() } else { "" }, .EdgeLabel) }
+        x += w
+        at = next
+    }
+}

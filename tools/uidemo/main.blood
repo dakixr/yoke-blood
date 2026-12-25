@@ -1,0 +1,90 @@
+/// `uidemo [--resume] [--choose] SCENARIO.json [PROMPT]` runs the UI on a pretend daemon.
+/// `uidemo --render WIDTH FILE.md` prints Markdown the way the UI draws it.
+namespace uidemo
+
+/// Requests go to the simulation's thread. Events come back through the shared state.
+priv layer Bridge(requests: view std.sync.Channel<cli.Request>, move state: std.sync.Shared<std.sync.Mutex<cli.FakeState>>): cli.Backend {
+    fn attach(waker: terminal.Waker) { Shared.with_mutex(state, { mut s => s.waker = .Some(waker) }) }
+    fn poll() -> Vec<cli.Event> { Shared.with_mutex(state, { mut s => std.mem.replace(mut s.events, []) }) }
+    fn send(request: cli.Request) { let _ = requests.try_send(request.clone()) }
+}
+
+/// How to start: a new session, a saved one, or a choice.
+@derive(Copy, Eq) priv enum Start { New, Saved, Choose }
+
+priv fn simulate(scenario: str, root: str, start: Start, requests: std.sync.Channel<cli.Request>, state: std.sync.Shared<std.sync.Mutex<cli.FakeState>>) needs { terminal.TermWakeSys } {
+    let sim = Sim.new(read_replies(scenario), root)
+    if start != .Choose { sim.open(start == .Saved, std.perf.now_ns()) }
+    while true {
+        let now = std.perf.now_ns()
+        sim.advance(now)
+        let events = sim.take()
+        if events.len() > 0 {
+            let waker = Shared.with_mutex(state, { mut s =>
+                for e in events { s.events.push(e.clone()) }
+                s.waker
+            })
+            if waker is .Some(w) { let _ = w.wake() }
+        }
+        let next = sim.next()
+        let wait: u64 = if next == 0 { 3_600_000_000_000 } else { std.num.max(next.saturating_sub(std.perf.now_ns()), 1) }
+        match requests.recv_timeout(wait) {
+            .Ok(r) => {
+                sim.handle(r, std.perf.now_ns())
+                if r == .Detach { return }
+            },
+            .Err(.Timeout) => {},
+            .Err(_) => return,
+        }
+    }
+}
+
+priv fn render(width: str, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text(path) ?? return 1
+    let out = std.bytes.Bytes.new()
+    for r in cli.markdown_rows(text, std.num.parse_u64(width) ?? 80, true) {
+        r.draw(mut out)
+        out.push_str("\n")
+    }
+    std.sys.Stdio.write_out(out.view_of()) ?? return 1
+    0
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks,
+    } {
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == "--render" { return render(args[1], args[2]) }
+        let files: Vec<str> = []
+        let resume = false
+        let choose = false
+        for a in args {
+            if a == "--resume" { resume = true } else if a == "--choose" { choose = true } else { files.push(a.clone()) }
+        }
+        if files.len() == 0 {
+            std.sys.Stdio.eprintln("Usage: uidemo [--resume] [--choose] SCENARIO.json [PROMPT]")
+            return 2
+        }
+        let root = std.sys.Env.var("PWD") ?? "/"
+        let scenario = std.sys.Fs.read_text(files[0]) ?? "[]"
+        let start: Start = if choose { .Choose } else if resume { .Saved } else { .New }
+        let off = std.sys.Env.var("YOKE_MERMAID") ?? "1"
+        let setup = cli.Setup {
+            version: "5.0.1", home: std.sys.Env.var("HOME") ?? "", parts: cli.BarParts.from_env(), diagrams: off != "0",
+            prompt: if files.len() > 1 { files[1].clone() } else { "" }, tag: "demo", choose: if choose { .Some(cli.SessionSearch { text: "note" }) } else { .None },
+        }
+        let requests = std.sync.Channel.new<cli.Request>(0)
+        let state = Shared.new_mutex(cli.FakeState {})
+        let status: u8 = 0
+        scope {
+            let worker = fork { simulate(scenario, root, start, requests, state) }
+            provide { Bridge(requests, state.share()) } { status = cli.run_ui(setup) }
+            std.sync.Channel.close(requests)
+            worker.join_ok()
+        }
+        std.sync.Channel.release(move requests)
+        Shared.release_mutex(move state)
+        status
+    }
+}

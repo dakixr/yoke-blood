@@ -1,0 +1,79 @@
+namespace cli
+
+priv fn typed(s: str) -> Editor {
+    let e = Editor {}
+    e.insert(s)
+    e
+}
+
+test "typing, moving and deleting" {
+    let e = typed("hello world")
+    e.erase(.SpaceWordBack)
+    assert e.text() == "hello "
+    e.yank()
+    e.move_to(.WordLeft)
+    e.insert_char("X")
+    assert e.text() == "hello Xworld"
+    e.move_to(.LineStart)
+    e.erase(.ToLineEnd)
+    assert e.text() == ""
+    e.undo()
+    assert e.text() == "hello Xworld"
+}
+
+test "deleting takes a whole combined character" {
+    let e = typed("ae\u{301}👨‍👩‍👧")
+    e.erase(.Back)
+    assert e.text() == "ae\u{301}"
+    e.erase(.Back)
+    assert e.text() == "a"
+}
+
+test "up and down move by line, then through history" {
+    let e = typed("first")
+    let _ = e.submit()
+    e.insert("one\nlonger line")
+    e.up()
+    assert e.cursor() == 3
+    e.up()
+    assert e.text() == "first"
+    e.down()
+    assert e.text() == "one\nlonger line" && e.cursor() == 3
+    e.down()
+    assert e.cursor() == 7
+}
+
+test "rows wrap by cells and the cursor stands after a full row" {
+    let e = typed("abcdef")
+    let v = e.view(3, 10)
+    assert v.rows == ["abc", "def", ""] && v.cursor_row == 2 && v.cursor_col == 0
+    e.set("日本語")
+    let w = e.view(5, 10)
+    assert w.rows == ["日本", "語"] && w.cursor_col == 2
+    e.set("a\tb")
+    assert e.view(10, 10).rows == ["a^Ib"]
+}
+
+test "a long text scrolls to the cursor" {
+    let e = typed("1\n2\n3\n4\n5")
+    let v = e.view(10, 2)
+    assert v.rows == ["4", "5"] && v.cursor_row == 1
+    e.move_to(.Start)
+    assert e.view(10, 2).rows == ["1", "2"]
+}
+
+test "transpose swaps the last two characters" {
+    let e = typed("ab")
+    e.transpose()
+    assert e.text() == "ba"
+}
+
+test "moving over a short line keeps the column" {
+    let e = typed("abcdef\n\nabcdef")
+    e.up()
+    e.up()
+    assert e.cursor() == 6
+    e.down()
+    e.down()
+    assert e.cursor() == 14
+}

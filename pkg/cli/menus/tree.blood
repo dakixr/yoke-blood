@@ -1,0 +1,229 @@
+/// The `/tree` selector: the session's branches, with folding, filters and search.
+namespace cli
+
+@derive(Copy, Eq) pub enum TreeFilter { Default, NoTools, UserOnly, LabeledOnly, All }
+
+priv fn filter_name(f: TreeFilter) -> str {
+    match f { .Default => "default", .NoTools => "no-tools", .UserOnly => "user-only", .LabeledOnly => "labeled-only", .All => "all" }
+}
+
+priv struct Branch { kids: Vec<u64> = [], parent: Option<u64> = .None }
+priv struct TreeRow { entry: u64, prefix: str }
+
+pub struct TreePicker {
+    priv entries: Vec<TreeEntry> = []
+    priv links: Vec<Branch> = []
+    priv folded: Vec<bool> = []
+    priv rows: Vec<TreeRow> = []
+    priv filter: TreeFilter = .Default
+    priv search: str = ""
+    priv cursor: ListCursor = ListCursor {}
+}
+
+pub enum TreeAnswer { Open, Closed, Picked(str), Label(str) }
+
+/// Entries come parent first and oldest first. `at` is the entry to start on, if not the current one.
+pub fn TreePicker.new(entries: Vec<TreeEntry>, at: str) -> TreePicker {
+    let t = TreePicker { entries: entries.clone() }
+    let index: Map<str, u64> = Map.new()
+    for i in 0..t.entries.len() {
+        let link = Branch {}
+        if t.entries[i].parent.len() > 0 { link.parent = index.lookup(t.entries[i].parent) }
+        if link.parent is .Some(p) { t.links[p].kids.push(i) }
+        t.links.push(link)
+        t.folded.push(false)
+        index.insert(t.entries[i].id.clone(), i)
+    }
+    fold_inactive(mut t)
+    rebuild(mut t)
+    for i in 0..t.rows.len() {
+        let e = t.entries[t.rows[i].entry]
+        if e.id == at || (at.len() == 0 && e.current) { t.cursor.index = i }
+    }
+    t
+}
+
+/// Folds each branch the session is not on at the first entry it shows.
+priv fn fold_inactive(mut t: TreePicker) {
+    let stack = roots(t)
+    while (try stack.pop()).ok() is .Some(i) {
+        if !t.entries[i].active && passes(t.entries[i], .Default) {
+            t.folded[i] = t.links[i].kids.len() > 0
+            continue
+        }
+        for k in t.links[i].kids { stack.push(k) }
+    }
+}
+
+priv fn roots(t: TreePicker) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..t.entries.len() { if t.links[i].parent.is_none() { out.push(i) } }
+    out
+}
+
+priv fn passes(e: TreeEntry, f: TreeFilter) -> bool {
+    if e.kind == "instruction" { return false }
+    match f {
+        .All => true,
+        .LabeledOnly => e.label.len() > 0,
+        .UserOnly => e.kind == "user",
+        .Default => e.kind == "user" || e.kind == "assistant",
+        .NoTools => {
+            if e.kind == "assistant_tool_calls" { e.text.trim().len() > 0 } else { !(e.kind == "memory_snapshot" || e.kind == "skill_event" || e.kind == "tool_result") }
+        },
+    }
+}
+
+/// Which entries match, and which have a match below them.
+priv fn mark(t: TreePicker) -> (Vec<bool>, Vec<bool>) {
+    let words = words_of(t.search.lower())
+    let own: Vec<bool> = []
+    for e in t.entries {
+        let ok = passes(e, t.filter)
+        if ok && words.len() > 0 {
+            let hay = "${e.kind} ${e.label} ${e.text}".lower()
+            for w in words { ok = ok && hay.contains(w) }
+        }
+        own.push(ok)
+    }
+    let below = own.clone()
+    let i = t.entries.len()
+    while i > 0 {
+        i -= 1
+        if below[i] { if t.links[i].parent is .Some(p) { below[p] = true } }
+    }
+    (own, below)
+}
+
+priv struct Step { entry: u64, prefix: str, lane: str }
+
+priv fn rebuild(mut t: TreePicker) {
+    let (own, below) = mark(t)
+    let rows: Vec<TreeRow> = []
+    let stack: Vec<Step> = []
+    push_steps(t, below, roots(t), "", true, mut stack)
+    while (try stack.pop()).ok() is .Some(s) {
+        if own[s.entry] || t.entries[s.entry].current { rows.push(TreeRow { entry: s.entry, prefix: s.prefix.clone() }) }
+        if t.folded[s.entry] && t.search.len() == 0 { continue }
+        push_steps(t, below, t.links[s.entry].kids, s.lane, false, mut stack)
+    }
+    t.rows = rows
+    t.cursor.select(t.cursor.index, t.rows.len())
+}
+
+/// Adds the entries of one level, last first. The active branch goes at the end and in the first column.
+priv fn push_steps(t: TreePicker, below: Vec<bool>, level: Vec<u64>, lane: str, top: bool, mut stack: Vec<Step>) {
+    let shown: Vec<u64> = []
+    for i in level { if below[i] && !t.entries[i].active { shown.push(i) } }
+    for i in level { if t.entries[i].active { shown.push(i) } }
+    let k = shown.len()
+    while k > 0 {
+        k -= 1
+        let last = k + 1 == shown.len()
+        if t.entries[shown[k]].active || (top && shown.len() == 1) {
+            stack.push(Step { entry: shown[k], prefix: "", lane: "" })
+        } else if shown.len() == 1 {
+            stack.push(Step { entry: shown[k], prefix: lane.clone(), lane: lane.clone() })
+        } else {
+            stack.push(Step { entry: shown[k], prefix: "$lane${if last { "└─ " } else { "├─ " }}", lane: "$lane${if last { "   " } else { "│  " }}" })
+        }
+    }
+}
+
+pub fn TreePicker.press(mut t: TreePicker, p: Press, height: u64) -> TreeAnswer {
+    if t.cursor.key(p.name, t.rows.len(), std.num.max(height.saturating_sub(6), 1)) { return .Open }
+    let k: view str = p.name[0..p.name.len()]
+    match k {
+        "enter" => { if t.rows.len() > 0 { return .Picked(selected_id(t)) } },
+        "l" => { if t.rows.len() > 0 { return .Label(selected_id(t)) } },
+        " " => {
+            if t.rows.len() > 0 {
+                let i = t.rows[t.cursor.index].entry
+                t.folded[i] = !t.folded[i]
+                rebuild(mut t)
+            }
+        },
+        "f" => {
+            t.filter = match t.filter { .Default => .NoTools, .NoTools => .UserOnly, .UserOnly => .LabeledOnly, .LabeledOnly => .All, .All => .Default }
+            restart(mut t)
+        },
+        "backspace" => {
+            if t.search.len() > 0 { t.search = t.search[0..std.text.prev_grapheme(t.search, t.search.len())].clone() }
+            restart(mut t)
+        },
+        "escape" | "c-c" => return .Closed,
+        _ => {
+            if p.text.len() > 0 && !p.pasted {
+                t.search.push(p.text)
+                restart(mut t)
+            }
+        },
+    }
+    .Open
+}
+
+/// After a new filter or search the selection goes back to the current entry, or the top.
+priv fn restart(mut t: TreePicker) {
+    t.cursor.index = 0
+    rebuild(mut t)
+    for i in 0..t.rows.len() { if t.entries[t.rows[i].entry].current { t.cursor.index = i } }
+}
+
+priv fn selected_id(t: TreePicker) -> str { t.entries[t.rows[t.cursor.index].entry].id.clone() }
+
+/// The entry the session is at, or empty.
+pub fn TreePicker.current_id(t: TreePicker) -> str {
+    for e in t.entries { if e.current { return e.id.clone() } }
+    ""
+}
+
+priv fn kind_style(kind: str) -> Style {
+    let k: view str = kind[0..kind.len()]
+    let ink: u8 = match k {
+        "user" => 2,
+        "assistant" => 4,
+        "assistant_tool_calls" => 5,
+        "tool_result" => 6,
+        "control" => 3,
+        "memory_snapshot" => 13,
+        "skill_event" => 14,
+        "compaction_summary" => 11,
+        "branch_summary" => 12,
+        "instruction" | "tool_context" => 8,
+        _ => return Style { attrs: BOLD },
+    }
+    ansi(ink, BOLD)
+}
+
+pub fn TreePicker.view(mut t: TreePicker, width: u64, height: u64) -> Vec<Text> {
+    let search: str = if t.search.len() > 0 { t.search.clone() } else { "∅" }
+    let out: Vec<Text> = [
+        plain("Session Tree"),
+        plain("filter=${filter_name(t.filter)} search=$search  enter select · f filter · l label · space fold · esc cancel").fit(width),
+        Text {},
+    ]
+    let room = std.num.max(width, 21) - 1
+    let (from, to) = t.cursor.window(t.rows.len(), std.num.max(height.saturating_sub(5), 4))
+    for i in from..to {
+        let e = t.entries[t.rows[i].entry]
+        let row = plain(t.rows[i].prefix)
+        if e.current { row.push("● ", ansi(3)) }
+        if t.folded[t.rows[i].entry] { row.push("+ ") }
+        row.push(e.kind, kind_style(e.kind))
+        if e.label.len() > 0 { row.push(" [${visible(e.label)}]", ansi(8)) }
+        row.push(": ${one_line(e.text)}")
+        if row.width() > room {
+            row = row.fit(room - 3)
+            row.push("...")
+        }
+        if i == t.cursor.index {
+            row.push(spaces(room - std.num.min(row.width(), room)))
+            row = row.under(Style { attrs: REVERSE })
+        }
+        out.push(row)
+    }
+    if t.rows.len() == 0 { out.push(plain("No matching entries")) }
+    out.push(Text {})
+    out.push(plain("$to/${t.rows.len()} entries"))
+    out
+}

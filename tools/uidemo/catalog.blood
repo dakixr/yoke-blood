@@ -1,0 +1,26 @@
+/// What the pretend daemon offers. The same models as Python Yoke, so the menus compare.
+namespace uidemo
+
+priv fn models() -> Vec<cli.Model> {
+    let out: Vec<cli.Model> = []
+    for m in [
+        ("codex", "gpt-6-luna", "none low medium high xhigh max"), ("codex", "gpt-6.1-sol", "low medium high xhigh max"),
+        ("codex", "gpt-6.1-terra", "none low medium high xhigh max"), ("codex", "gpt-6.2-sol", "low medium high xhigh max"),
+        ("opencode-go", "deepseek-v4.1-flash", "low high max"), ("opencode-go", "muse-spark-1.3-contributor", "minimal low medium high xhigh"),
+        ("zai", "glm-5.3-flash", "low high max"), ("zai", "glm-5.4", "low high max"),
+    ] { out.push(cli.Model { provider: m.0.clone(), id: m.1.clone(), context: 400_000, efforts: m.2.split(" ") }) }
+    out
+}
+
+priv fn info(s: Sim) -> Vec<cli.InfoLine> {
+    let home = s.root.replace("/project", "")
+    let out: Vec<cli.InfoLine> = []
+    for l in [
+        ("Session id", s.session.id.clone()), ("Title", if s.session.title.len() > 0 { s.session.title.clone() } else { "Untitled session" }),
+        ("Pinned", if s.session.pinned { "yes" } else { "no" }), ("Root", s.root.clone()), ("Database", "$home/.yoke/yoke.db"),
+        ("Provider", s.session.provider.clone()), ("Model", s.session.model.clone()), ("Messages", "${s.messages.len()}"),
+        ("Conversation entries", "${s.tree.len()}"), ("Created", "2026-01-01T00:00:00.000000+00:00"), ("Updated", "2026-01-01T00:00:00.000000+00:00"),
+        ("Reasoning effort", s.session.effort.clone()), ("Context window", "400000 tokens"),
+    ] { out.push(cli.InfoLine { name: l.0.clone(), value: l.1.clone() }) }
+    out
+}

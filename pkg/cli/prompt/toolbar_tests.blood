@@ -1,0 +1,30 @@
+namespace cli
+
+priv fn last(b: Bar, width: u64) -> str {
+    let rows = b.view(width)
+    rows[rows.len() - 1].string()
+}
+
+test "the status line matches Python Yoke" {
+    let b = Bar {
+        active: true, status: "Running tool", elapsed_ms: .Some(1200), tools: 2, frame: 2,
+        usage: .Some(ContextUse { percent: 3 }), model: "codex:gpt", root: "~/p", title: "Fix it all",
+    }
+    assert last(b, 100).trim_end() == " ▱▱▰ Running tool · 1s · 2 tools · 97% left · codex:gpt · ~/p                            Fix it all"
+    assert last(b, 40).len() > 0 && cells(last(b, 40)) == 40
+    b.stopping = true
+    assert last(b, 60).starts_with(" Cancelling model request... · 97% left")
+}
+
+test "queue and images have their own rows" {
+    let b = Bar {
+        queue: [QueueItem { id: "1", text: "a\nb" }, QueueItem { id: "2", text: "s", steering: true }, QueueItem { id: "3", text: "p", paused: true, pause_cause: "workspace" }],
+        images: ["/x/y.png"], root: "/r",
+    }
+    assert b.view(80).map({ r => r.string() }) == [" queued 1: a b ", " steering 2: s ", " paused (workspace) 3: p ", " image 1: y.png ", "1 steering · 2 queued · /r"]
+}
+
+test "numbers and durations round as in Python" {
+    assert count_text(999) == "999" && count_text(1500) == "1.5k" && count_text(12_500) == "12k" && count_text(2000) == "2k"
+    assert duration_text(59_400) == "59s" && duration_text(62_000) == "1m02s" && duration_text(3_720_000) == "1h02m"
+}

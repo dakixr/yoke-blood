@@ -1,0 +1,317 @@
+/// Reads flowcharts and state diagrams.
+namespace cli
+
+/// The statements of a diagram: one a line, or several with `;` between. `%%` starts a comment.
+priv fn statements(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines_of(source) {
+        let b: [u8] = line
+        let from: u64 = 0
+        let quoted = false
+        let end = b.len
+        for i in 0..b.len {
+            if b[i] == '"' { quoted = !quoted }
+            if quoted { continue }
+            if b[i] == '%' && i + 1 < b.len && b[i + 1] == '%' {
+                end = i
+                break
+            }
+            if b[i] == ';' {
+                push_statement(mut out, line[from..i])
+                from = i + 1
+            }
+        }
+        push_statement(mut out, line[from..end])
+    }
+    out
+}
+
+priv fn push_statement(mut out: Vec<str>, s: str) {
+    let t = trim_text(s)
+    if t.len() > 0 { out.push(t) }
+}
+
+priv fn first_word(s: str) -> str {
+    let w = words_of(s)
+    if w.len() > 0 { std.text.ascii_lower_str(w[0]) } else { "" }
+}
+
+priv fn second_word(s: str) -> str {
+    let w = words_of(s)
+    if w.len() > 1 { w[1].clone() } else { "" }
+}
+
+/// The text before and after the first `sep`.
+priv fn split_at(s: str, sep: str) -> Option<(str, str)> {
+    match try s.find(sep) { .Ok(i) => .Some((s[0..i].clone(), s[i + sep.len()..].clone())), .Err(_) => .None }
+}
+
+priv fn starts_name(s: str, at: u64) -> bool {
+    if at >= s.len() { return false }
+    let c = std.text.decode_char(s, at).c
+    c == '_' || std.text.is_alphanumeric(c)
+}
+
+/// The parts that are not empty, with spaces between.
+priv fn join_filled(parts: Vec<str>) -> str { std.text.join(parts.filter({ s => s.len() > 0 }), " ") }
+
+priv fn trim_end_of(s: str, c: u8) -> str { s[0..std.text.rskip_bytes(s, s.len(), { b => b == c })].clone() }
+
+// ---------------------------------------------------------------- flowcharts
+
+priv fn parse_flowchart(source: str) -> Graph fails { NotDrawn } {
+    let all = statements(source)
+    let g = Graph { flow: flow_of(second_word(all[0])) }
+    let open: Vec<u64> = []
+    for k in 1..all.len() {
+        let st = all[k].clone()
+        let word = first_word(st)
+        if word == "subgraph" {
+            if g.groups.len() >= GROUPS_MAX || open.len() >= GROUP_DEPTH { fail NotDrawn {} }
+            let (id, label) = subgraph_name(st[8..].trim())
+            g.groups.push(Group { id, label, parent: g.group })
+            open.push(g.groups.len() - 1)
+        } else if word == "end" {
+            if open.len() > 0 { open.truncate(open.len() - 1) }
+        } else if one_of(["classdef", "class", "style", "linkstyle", "click", "direction"], word) {
+            continue
+        } else {
+            flow_statement(st, mut g)?
+        }
+        g.group = if open.len() > 0 { .Some(open[open.len() - 1]) } else { .None }
+    }
+    if g.nodes.len() == 0 { fail NotDrawn {} }
+    g
+}
+
+priv fn subgraph_name(rest: str) -> (str, str) {
+    if rest.starts_with("\"") {
+        if split_at(rest[1..].clone(), "\"") is .Some(p) { return (p.0.clone(), decode_entities(p.0)) }
+    }
+    if split_at(rest, "[") is .Some(p) {
+        let label = clean_label(trim_end_of(p.1, ']').trim())
+        if p.0.trim().len() > 0 && label.len() > 0 { return (p.0.trim(), label) }
+    }
+    (rest.clone(), rest.clone())
+}
+
+priv fn blanks(s: str, at: u64) -> u64 { std.text.skip_bytes(s, at, { b => b == ' ' || b == '\t' }) }
+
+priv struct NodeList { ids: Vec<u64>, next: u64 }
+
+priv fn flow_statement(st: str, mut g: Graph) fails { NotDrawn } {
+    let .Some(head) = node_list(st, 0, mut g)? else {
+        g.warnings.push("dropped, does not start with a node: \"$st\"")
+        return
+    }
+    let before = head.ids.clone()
+    let at = blanks(st, head.next)
+    while at < st.len() {
+        let .Some(link) = read_link(st, at) else {
+            g.warnings.push("dropped, expected a link: \"${st[at..]}\"")
+            return
+        }
+        let .Some(target) = node_list(st, blanks(st, link.next), mut g)? else {
+            g.warnings.push("dropped, link has no target: \"$st\"")
+            return
+        }
+        let back = link.left == .Arrow && link.right != .Arrow
+        for a in before {
+            for b in target.ids {
+                edge(mut g, GraphEdge {
+                    from: if back { b } else { a }, to: if back { a } else { b }, label: link.label.clone(), line: link.line,
+                    head_to: if back { .Arrow } else { link.right }, head_from: if back { link.right } else { link.left },
+                })?
+            }
+        }
+        before = target.ids.clone()
+        at = blanks(st, target.next)
+    }
+}
+
+/// `A & B & C`.
+priv fn node_list(s: str, from: u64, mut g: Graph) -> Option<NodeList> fails { NotDrawn } {
+    let ids: Vec<u64> = []
+    let at = from
+    while true {
+        let .Some(n) = read_node(s, at, mut g)? else { return .None }
+        ids.push(n.0)
+        at = blanks(s, n.1)
+        if at >= s.len() || s.byte(at) != '&' { return .Some(NodeList { ids, next: n.1 }) }
+        at += 1
+    }
+    .None
+}
+
+priv fn read_node(s: str, from: u64, mut g: Graph) -> Option<(u64, u64)> fails { NotDrawn } {
+    let start = blanks(s, from)
+    let at = start
+    while starts_name(s, at) { at += std.text.decode_char(s, at).len }
+    if at == start { return .None }
+    let id = s[start..at].clone()
+    for k in [("[[", "]]", Shape.Rect), ("[(", ")]", Shape.Round), ("[", "]", Shape.Rect), ("((", "))", Shape.Round), ("([", "])", Shape.Round), ("(", ")", Shape.Round), ("{{", "}}", Shape.Diamond), ("{", "}", Shape.Diamond), (">", "]", Shape.Rect)] {
+        if !s[at..].starts_with(k.0) { continue }
+        let (label, next, closed) = read_label(s, at + k.0.len(), k.1)
+        if !closed { g.warnings.push("node \"$id\": label is missing its closing `${k.1}`") }
+        return .Some((node(mut g, id, .Some(label), k.2)?, next))
+    }
+    .Some((node(mut g, id, .None, .Rect)?, at))
+}
+
+/// The label up to `closer`, where it ends, and whether `closer` was there.
+priv fn read_label(s: str, from: u64, closer: str) -> (str, u64, bool) {
+    let first = blanks(s, from)
+    let quotes = first < s.len() && s.byte(first) == '"'
+    let inside = false
+    let at = from
+    while at < s.len() {
+        if quotes && s.byte(at) == '"' {
+            inside = !inside
+            at += 1
+            continue
+        }
+        if !inside && s[at..].starts_with(closer) { return (clean_label(s[from..at]), at + closer.len(), true) }
+        at += std.text.decode_char(s, at).len
+    }
+    (clean_label(s[from..]), s.len(), false)
+}
+
+priv struct Link { left: Head, right: Head, line: u8, label: str = "", next: u64 }
+
+priv fn is_link_byte(b: u8) -> bool { b == '-' || b == '.' || b == '=' || b == '<' || b == '>' }
+priv fn line_of(op: str) -> u8 { if op.contains("=") { THICK } else if op.contains(".") { DOTTED } else { SOLID } }
+
+/// `o` or `x` right after a line is its head, unless a name goes on.
+priv fn end_head(s: str, at: u64) -> Option<Head> {
+    if at >= s.len() || (s.byte(at) != 'o' && s.byte(at) != 'x') { return .None }
+    if at + 1 < s.len() && !" \t|&;".contains(first_chars(s[at + 1..], 1)) { return .None }
+    .Some(if s.byte(at) == 'o' { .Circle } else { .Cross })
+}
+
+priv fn read_link(s: str, from: u64) -> Option<Link> {
+    let at = blanks(s, from)
+    let left: Head = .None
+    if at + 1 < s.len() && (s.byte(at) == 'o' || s.byte(at) == 'x') && (s.byte(at + 1) == '-' || s.byte(at + 1) == '.' || s.byte(at + 1) == '=') {
+        left = if s.byte(at) == 'o' { .Circle } else { .Cross }
+        at += 1
+    }
+    let end = std.text.skip_bytes(s, at, { b => is_link_byte(b) })
+    if end == at { return .None }
+    let op = s[at..end].clone()
+    if left == .None && op.starts_with("<") { left = .Arrow }
+    let link = Link { left, right: if op.contains(">") { .Arrow } else { .None }, line: line_of(op), next: end }
+    if link.right == .None {
+        if end_head(s, end) is .Some(h) {
+            link.right = h
+            link.next = end + 1
+        }
+    }
+    if link.next < s.len() && s.byte(link.next) == '|' {
+        match split_at(s[link.next + 1..].clone(), "|") {
+            .Some(p) => {
+                link.label = clean_label(p.0)
+                link.next += p.0.len() + 2
+            },
+            .None => {
+                link.label = clean_label(s[link.next + 1..])
+                link.next = s.len()
+            },
+        }
+        return .Some(link)
+    }
+    if link.right != .None { return .Some(link) }
+    // `-- text -->` has its label between two halves of the line.
+    let start = blanks(s, link.next)
+    let stop = std.text.skip_bytes(s, start, { b => !is_link_byte(b) })
+    if stop >= s.len() || stop == start || s.byte(stop) == '<' { return .Some(link) }
+    let rest = std.text.skip_bytes(s, stop, { b => is_link_byte(b) })
+    let second = s[stop..rest].clone()
+    link.label = clean_label(s[start..stop])
+    link.next = rest
+    if second.contains(">") {
+        link.right = .Arrow
+    } else if end_head(s, rest) is .Some(h) {
+        link.right = h
+        link.next = rest + 1
+    }
+    if link.line == SOLID { link.line = line_of(second) }
+    .Some(link)
+}
+
+// ---------------------------------------------------------------- states
+
+priv fn parse_states(source: str) -> Graph fails { NotDrawn } {
+    let all = statements(source)
+    let g = Graph {}
+    let in_note = false
+    for k in 1..all.len() {
+        let st = all[k].clone()
+        let word = first_word(st)
+        if in_note {
+            in_note = std.text.ascii_lower_str(st) != "end note"
+        } else if word == "direction" {
+            g.flow = flow_of(second_word(st))
+        } else if word == "note" {
+            in_note = !st.contains(":")
+        } else if word == "state" {
+            state_named(st[5..].trim(), mut g)?
+        } else if one_of(["classdef", "class", "hide", "scale", "}", "--"], word) {
+            continue
+        } else if st.contains("-->") {
+            transitions(st, mut g)?
+        } else if split_at(st, ":") is .Some(p) {
+            let id = p.0.trim()
+            if words_of(id).len() != 1 || p.1.trim().len() == 0 { fail NotDrawn {} }
+            let _ = name_node(mut g, id, decode_entities(p.1.trim()))?
+        } else {
+            if words_of(st).len() != 1 { fail NotDrawn {} }
+            let _ = node(mut g, st, .None, .Round)?
+        }
+    }
+    if g.nodes.len() == 0 { fail NotDrawn {} }
+    g
+}
+
+priv fn state_named(text: str, mut g: Graph) fails { NotDrawn } {
+    let rest = if text.ends_with("{") { text[0..text.len() - 1].trim() } else { text.clone() }
+    if rest.len() == 0 { return }
+    if rest.starts_with("\"") {
+        let .Some(p) = split_at(rest[1..].clone(), "\"") else { fail NotDrawn {} }
+        let after = p.1.trim()
+        let id = if after.starts_with("as") { after[2..].trim() } else { p.0.clone() }
+        let _ = name_node(mut g, id, decode_entities(p.0))?
+        return
+    }
+    let id = rest.clone()
+    let label: Option<str> = .None
+    let shape: Shape = .Round
+    if split_at(rest, "<<") is .Some(p) {
+        id = p.0.trim()
+        if trim_end_of(p.1, '>').trim() == "choice" { shape = .Diamond }
+        label = .Some(id.clone())
+    }
+    if words_of(id).len() != 1 { fail NotDrawn {} }
+    let _ = node(mut g, id, label, shape)?
+}
+
+priv fn state_end(id: str, first: bool, mut g: Graph) -> u64 fails { NotDrawn } {
+    if id == "[*]" { return node(mut g, if first { "[*]start" } else { "[*]end" }, .Some("●"), .Round)? }
+    node(mut g, id, .None, .Round)?
+}
+
+/// `A --> B --> C : label`.
+priv fn transitions(st: str, mut g: Graph) fails { NotDrawn } {
+    let parts = st.split("-->")
+    let id = trim_end_of(parts[0].trim_end(), '-').trim()
+    if id.len() == 0 { fail NotDrawn {} }
+    let from = state_end(id, true, mut g)?
+    for k in 1..parts.len() {
+        let (name, label) = split_at(parts[k], ":") ?? (parts[k].clone(), "")
+        let start = name.trim_start()
+        let to_id = trim_end_of(start[std.text.skip_bytes(start, 0, { b => b == '>' })..].trim_end(), '-').trim()
+        if to_id.len() == 0 { fail NotDrawn {} }
+        let to = state_end(to_id, false, mut g)?
+        edge(mut g, GraphEdge { from, to, label: decode_entities(label.trim()) })?
+        from = to
+    }
+}

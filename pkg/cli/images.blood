@@ -1,0 +1,86 @@
+/// Attaching images: by name, or from the clipboard.
+namespace cli
+
+priv const IMAGE_ENDINGS: str = ".bmp, .gif, .jpeg, .jpg, .png, .webp"
+
+/// The full path of an image the user named, or why it cannot be attached.
+pub fn find_image(raw: str, root: str) -> Result<str, str> needs { std.sys.Fs } {
+    let name = raw.trim()
+    while name.len() > 1 && (name.starts_with("\"") || name.starts_with("'")) { name = name[1..].clone() }
+    while name.len() > 1 && (name.ends_with("\"") || name.ends_with("'")) { name = name[0..name.len() - 1].clone() }
+    if name.starts_with("file://") { name = unquote(name[7..].clone()) }
+    let path = std.path.normalize(if name.starts_with("/") { name } else { std.path.join(root, name) })
+    let is_file = match try std.sys.Fs.stat(path) { .Ok(s) => s.kind is .File, .Err(_) => false }
+    if !is_file { return .Err("Image file not found: $path") }
+    if !is_image_name(path) { return .Err("Unsupported image format. Supported extensions: $IMAGE_ENDINGS") }
+    .Ok(path)
+}
+
+/// Decodes `%20` and the like.
+priv fn unquote(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == '%' && i + 2 < b.len {
+            if hex_pair(b[i + 1], b[i + 2]) is .Some(v) {
+                out.push_byte(v)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hex_pair(a: u8, b: u8) -> Option<u8> {
+    let .Some(x) = hex(a) else { return .None }
+    let .Some(y) = hex(b) else { return .None }
+    .Some(x * 16 + y)
+}
+
+priv fn hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None }
+}
+
+priv fn attach_named(mut u: Ui, raw: str) needs { Backend, std.sys.Fs } {
+    match find_image(raw, u.session.root) {
+        .Ok(path) => {
+            attach(mut u, path)
+            u.note("Attached image: ${file_name(path)}")
+        },
+        .Err(why) => u.note(why),
+    }
+}
+
+priv fn attach(mut u: Ui, path: str) needs { Backend } {
+    u.images.push(path.clone())
+    Backend.send(.SetImages { images: u.images.clone() })
+}
+
+/// Ctrl+V: attaches the image on the clipboard, or puts back the text last cut in the editor.
+priv fn paste_clipboard(mut u: Ui) needs { Backend, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path: str = match clipboard_image() {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => {
+            let text = u.editor.killed_text()
+            let .Ok(p) = find_image(text, u.session.root) else {
+                if text.len() > 0 { u.editor.insert(text) }
+                return
+            }
+            p
+        },
+        .Err(why) => {
+            u.note("Could not read clipboard: $why")
+            return
+        },
+    }
+    attach(mut u, path)
+    let before = u.editor.before()
+    let after = u.editor.after()
+    let left: str = if before.len() == 0 || before.trim_end().len() < before.len() { "" } else { " " }
+    let right: str = if after.len() == 0 || after.trim_start().len() < after.len() { "" } else { " " }
+    u.editor.insert("$left[${file_name(path)}]$right")
+}

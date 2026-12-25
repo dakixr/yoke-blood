@@ -1,0 +1,133 @@
+/// Key names and the binding table. The table also makes the shortcut help, so the two agree.
+namespace cli
+
+@derive(Copy, Eq, Show) pub enum Action {
+    Stop, Submit, QueuePrompt, Resume, Effort, Newline, Paste, RemoveImage,
+    ToolInspector, ProcessInspector, QueueManager, ModelMenu, SessionTree,
+}
+
+pub struct Binding {
+    action: Action
+    /// Key sequences, each a list of key names with spaces between. Any one works.
+    keys: Vec<str>
+    help: str
+}
+
+priv fn binding(action: Action, keys: Vec<str>, help: str) -> Binding { Binding { action, keys: keys.clone(), help: help.clone() } }
+
+pub fn bindings() -> Vec<Binding> {
+    [
+        binding(.Stop, ["escape escape"], "Press `Esc` twice to stop the current turn."),
+        binding(.Submit, ["enter"], "Press `Enter` to send, or to steer during a turn."),
+        binding(.QueuePrompt, ["tab"], "Press `Tab` to queue behind the current turn."),
+        binding(.Resume, ["c-r"], "Press `Ctrl+R` to resume a held queue. Otherwise it searches history."),
+        binding(.Effort, ["s-tab", "escape tab"], "Press `Shift+Tab` to cycle thinking effort."),
+        binding(.Newline, ["c-j", "escape enter"], "Press `Ctrl+J` or `Esc` then `Enter` to insert a newline."),
+        binding(.Paste, ["c-v", "escape v"], "Press `Ctrl+V` or `Alt+V` to paste text or attach an image."),
+        binding(.RemoveImage, ["c-u"], "Press `Ctrl+U` to remove the last pending image."),
+        binding(.ToolInspector, ["c-x o"], "Press `Ctrl+X` then `O` to open the tool inspector."),
+        binding(.ProcessInspector, ["c-x c-p"], "Press `Ctrl+X` then `Ctrl+P` to open the process inspector."),
+        binding(.QueueManager, ["c-x q"], "Press `Ctrl+X` then `Q` to open the queue manager."),
+        binding(.ModelMenu, ["c-x m"], "Press `Ctrl+X` then `M` to switch model."),
+        binding(.SessionTree, ["c-x t"], "Press `Ctrl+X` then `T` to open the session tree."),
+    ]
+}
+
+pub fn shortcut_help(basic: bool) -> str {
+    let lines: Vec<str> = if basic {
+        [
+            "Basic mode shortcuts:",
+            "Press `Enter` to send a line. Inputs sent during a turn are queued.",
+            "Press `Ctrl+C` to stop and exit, or type `exit` or `quit` to leave.",
+            "Use `/image path` to attach an image and `/skill name` to activate a skill.",
+        ]
+    } else {
+        ["Keyboard shortcuts:", "Type `exit` or `quit` to leave."]
+    }
+    if !basic {
+        for b in bindings() { lines.push(b.help.clone()) }
+        lines.push("Use `Left` or `Right` to move across prompt text and newlines.")
+        lines.push("Type `$$skill-name` in a prompt to activate one or more skills.")
+    }
+    lines.push("Use `/shortcuts` or `?` to show this list again.")
+    std.text.join(lines, "\n")
+}
+
+pub fn find_action(sequence: str) -> Option<Action> {
+    for b in bindings() {
+        if b.keys.contains(sequence) { return .Some(b.action) }
+    }
+    .None
+}
+
+/// Keys that edit the prompt, as Emacs and Readline have them.
+@derive(Copy, Eq) pub enum Edit {
+    Go(Move), Delete(Erase), Older, Newer, LineUp, LineDown, Undo, Yank, Swap, Clear, Quit, Exit,
+}
+
+pub fn find_edit(sequence: str) -> Option<Edit> {
+    let s: view str = sequence[0..sequence.len()]
+    .Some(match s {
+        "left" | "c-b" => .Go(.Left),
+        "right" | "c-f" => .Go(.Right),
+        "home" | "c-a" => .Go(.LineStart),
+        "end" | "c-e" => .Go(.LineEnd),
+        "c-left" | "escape b" | "escape left" => .Go(.WordLeft),
+        "c-right" | "escape f" | "escape right" => .Go(.WordRight),
+        "c-home" | "escape <" => .Go(.Start),
+        "c-end" | "escape >" => .Go(.End),
+        "backspace" | "c-h" => .Delete(.Back),
+        "delete" => .Delete(.Forward),
+        "c-w" => .Delete(.SpaceWordBack),
+        "escape backspace" | "c-backspace" => .Delete(.WordBack),
+        "escape d" | "c-delete" => .Delete(.WordForward),
+        "c-k" => .Delete(.ToLineEnd),
+        "up" => .LineUp,
+        "down" => .LineDown,
+        "c-p" | "pageup" => .Older,
+        "c-n" | "pagedown" => .Newer,
+        "c-_" | "c-x c-u" => .Undo,
+        "c-y" => .Yank,
+        "c-t" => .Swap,
+        "c-l" => .Clear,
+        "c-c" => .Quit,
+        "c-d" => .Exit,
+        _ => return .None,
+    })
+}
+
+/// The first key of a two-key sequence.
+pub fn is_prefix(name: str) -> bool { name == "escape" || name == "c-x" }
+
+/// One key or paste, as the rest of the UI sees it. `text` is what the key types, or empty.
+pub struct Press { name: str, text: str = "", pasted: bool = false }
+
+/// Names a key: `a`, `c-a`, `s-tab`, `up`. Alt+A is `escape a`, the same as Esc then A.
+pub fn press_of(code: u32, mods: u8) -> Press {
+    let ctrl = mods & terminal.MOD_CTRL != 0
+    let alt = mods & terminal.MOD_ALT != 0
+    let shift = mods & terminal.MOD_SHIFT != 0
+    let special: str = match code {
+        _ if code == terminal.KEY_TAB => "tab",
+        _ if code == terminal.KEY_ENTER => "enter",
+        _ if code == terminal.KEY_ESCAPE => "escape",
+        _ if code == terminal.KEY_BACKSPACE => "backspace",
+        _ if code == terminal.KEY_INSERT => "insert",
+        _ if code == terminal.KEY_DELETE => "delete",
+        _ if code == terminal.KEY_LEFT => "left",
+        _ if code == terminal.KEY_RIGHT => "right",
+        _ if code == terminal.KEY_UP => "up",
+        _ if code == terminal.KEY_DOWN => "down",
+        _ if code == terminal.KEY_PAGE_UP => "pageup",
+        _ if code == terminal.KEY_PAGE_DOWN => "pagedown",
+        _ if code == terminal.KEY_HOME => "home",
+        _ if code == terminal.KEY_END => "end",
+        _ => "",
+    }
+    let named = special.len() > 0
+    let base: str = if named { special } else { std.text.from_scalar(code) }
+    if ctrl { base = "c-${base.lower()}" } else if shift && named { base = "s-$base" }
+    if alt { base = "escape $base" }
+    let types = !named && !ctrl && !alt && code >= 32 && (code < 57344 || code > 63743)
+    Press { name: base, text: if types { std.text.from_scalar(code) } else { "" } }
+}

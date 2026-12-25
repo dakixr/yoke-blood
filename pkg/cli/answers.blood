@@ -1,0 +1,200 @@
+/// Replies to what the user asked the backend for.
+namespace cli
+
+priv fn fill_panes(mut u: Ui) { u.panes.refresh(call_items(u.calls)) }
+
+/// Keeps the output of running calls when the backend's list, which has none, replaces ours.
+priv fn merge_calls(old: Vec<ToolCall>, fresh: Vec<ToolCall>) -> Vec<ToolCall> {
+    let out = fresh.clone()
+    for c in mut out {
+        if c.status != .Running || c.output.len() > 0 { continue }
+        for o in old { if o.id == c.id { c.output = o.output.clone() } }
+    }
+    for o in old { if !out.any({ c => c.id == o.id }) { out.push(o.clone()) } }
+    out
+}
+
+/// True once for the data the user asked for. Anything later is not theirs to be shown.
+priv fn asked(mut u: Ui, what: Ask) -> bool {
+    if u.ask != what { return false }
+    u.ask = .None
+    true
+}
+
+priv fn on_answer(mut u: Ui, e: Event, now: u64) needs { Backend } {
+    match e {
+        .Models(list) => {
+            if !asked(mut u, .Models) { return }
+            u.models = list.clone()
+            if list.len() == 0 { u.note("No models advertised by providers.") } else { u.open_menu(model_menu(list, u.session)) }
+        },
+        .ModelSwitched { model, effort, warning } => {
+            if warning.len() > 0 { u.note("Model switched, but session metadata was not saved: $warning") }
+            let context: str = if model.context > 0 { ", ctx=${model.context}" } else { "" }
+            let thinking: str = if effort.len() > 0 { ", thinking=$effort" } else { "" }
+            u.note("model switched to ${model.provider}:${model.id}$context$thinking")
+        },
+        .Tools(list) => {
+            if !asked(mut u, .Tools) { return }
+            u.tools = list.clone()
+            if list.len() == 0 { u.note("No tools are available.") } else { u.open_menu(tool_menu(list)) }
+        },
+        .Mcp(list) => on_servers(mut u, list),
+        .Tree(entries) => {
+            let at: str = match u.ask { .Tree { at } => at.clone(), _ => return }
+            u.ask = .None
+            if entries.len() == 0 {
+                u.note("No session entries yet.")
+            } else {
+                u.tree = TreePicker.new(entries, at)
+                u.mode = .Tree
+            }
+        },
+        .Navigated { messages, editor, summarized } => {
+            u.note(if summarized { "Navigated to selected point with branch summary." } else { "Navigated to selected point." })
+            u.blocks.append_move(history_blocks(messages))
+            if editor is .Some(s) { u.editor.set(s) }
+        },
+        .Info(lines) => {
+            if !asked(mut u, .Info) { return }
+            let out: str = "Session info:"
+            for l in lines { out.push("\n${l.name}: ${l.value}") }
+            u.note(out)
+        },
+        .ToolCalls(list) => {
+            u.calls = merge_calls(u.calls, list)
+            if asked(mut u, .Calls) {
+                u.panes = Panes { kind: .Tools }
+                u.mode = .Panes
+            }
+            if u.mode == .Panes && u.panes.kind == .Tools { fill_panes(mut u) }
+        },
+        .Processes(list) => {
+            if asked(mut u, .Processes) {
+                if u.setup.basic {
+                    if list.len() == 0 { u.note("No command processes yet.") } else { u.say(.Rows(process_table(list))) }
+                    return
+                }
+                u.panes = Panes { kind: .Processes }
+                u.mode = .Panes
+            }
+            if u.mode == .Panes && u.panes.kind == .Processes { u.panes.refresh(process_items(list)) }
+        },
+        .AgentRuns(runs) => {
+            if !asked(mut u, .Agents) { return }
+            if runs.len() == 0 { u.note("No SDK agent runs yet.") } else { u.say(.Rows(agent_table(runs))) }
+        },
+        .SkillActivated { name } => {
+            u.note("Activated skill: $name")
+            let rest = std.mem.replace(mut u.after_skill, "")
+            if rest.len() > 0 { u.submit(rest, false, now) }
+        },
+        .Sessions(list) => {
+            if !asked(mut u, .Sessions) { return }
+            u.sessions = list.clone()
+            choose_session(mut u)
+        },
+        .QueueConflict => u.note("Queue changed while the manager was open. Reloaded the latest queue; your manager changes were not saved."),
+        .Done(r) => on_done(mut u, r),
+        .Failed { request, text } => on_failed(mut u, request, text, now),
+        _ => {},
+    }
+}
+
+priv fn on_servers(mut u: Ui, list: Vec<McpServer>) {
+    let why = u.ask.clone()
+    if !(why is .Mcp { .. } || why is .McpTools { .. }) { return }
+    u.ask = .None
+    u.servers = list.clone()
+    if list.len() == 0 {
+        u.note("No MCP servers configured. Add one to .yoke/mcp.json or ~/.yoke/mcp.json.")
+        return
+    }
+    if why is .McpTools { server } {
+        let .Some(s) = find_server(list, server) else { return }
+        if s.error.len() > 0 {
+            u.note("MCP error while listing $server: ${s.error}")
+        } else if s.tools.len() == 0 {
+            u.note("MCP server $server exposes no tools.")
+        } else {
+            u.open_menu(mcp_tool_menu(s))
+            return
+        }
+        u.open_menu(mcp_menu(list))
+    } else if why is .Mcp { open } {
+        if open.len() == 0 {
+            u.open_menu(mcp_menu(list))
+        } else if find_server(list, open) is .Some(s) {
+            u.open_menu(mcp_action_menu(s))
+        } else {
+            u.note("Unknown MCP server: $open")
+        }
+    }
+}
+
+/// Prints the saved sessions and asks for a number.
+priv fn choose_session(mut u: Ui) {
+    if u.sessions.len() == 0 {
+        let all = match u.setup.choose { .Some(c) => c.all, .None => true }
+        u.say(.Rows([error_line(if all { "No sessions found." } else { "No sessions found for this workspace." })]))
+        u.closing = .Now
+        return
+    }
+    let rows: Vec<Text> = [plain("Sessions:")]
+    for i in 0..u.sessions.len() {
+        let s = u.sessions[i]
+        rows.push(plain("${i + 1}. ${if s.title.len() > 0 { one_line(s.title) } else { "Untitled session" }} (${s.id})"))
+        if s.snippet.len() > 0 {
+            let row = styled("   ", FAINT)
+            let strong = false
+            for part in one_line(s.snippet).replace("</mark>", "<mark>").split("<mark>") {
+                row.push(part, if strong { Style { attrs: BOLD } } else { FAINT })
+                strong = !strong
+            }
+            rows.push(row)
+        }
+    }
+    u.say(.Rows(rows))
+    u.ask_line("Resume session: ", "", .Session, "")
+}
+
+priv fn on_done(mut u: Ui, r: Request) needs { Backend } {
+    match r {
+        .SetTitle { .. } | .RegenerateTitle => u.note("Updated session title: ${u.session.title}"),
+        .SetPinned { pinned } => u.note("Session ${if pinned { "pinned" } else { "unpinned" }}: ${u.session.id}"),
+        .LabelEntry { .. } => u.note("Updated tree label."),
+        .SelectTools { .. } => u.note(u.tool_note.clone()),
+        .SaveQueue { items, .. } => u.note("Queue updated: ${items.len()} pending."),
+        .SetMcpServer { server, scope, enabled } => {
+            u.note("MCP server $server ${if enabled { "enabled" } else { "disabled" }} for ${scope_name(scope)}.")
+            u.load(.Mcp { open: "" }, .Mcp { tools: false })
+        },
+        .SetMcpTool { server, tool, scope, .. } => {
+            u.note("MCP tool $server/$tool toggled for ${scope_name(scope)}.")
+            u.load(.McpTools { server: server.clone() }, .Mcp { tools: true })
+        },
+        _ => {},
+    }
+}
+
+priv fn on_failed(mut u: Ui, r: Request, text: str, now: u64) {
+    match r {
+        .Submit { id, delivery, .. } => {
+            if u.local.contains(id) { on_settled(mut u, id, .Failed, text, now) } else { u.say(.Error(text.clone())) }
+            let _ = delivery
+        },
+        .ActivateSkill { .. } | .SwitchModel { .. } => u.note(text),
+        .RegenerateTitle => u.note("Could not regenerate session title."),
+        .Compact => u.say(.Error("Compaction failed: $text")),
+        .OpenSession { .. } => {
+            u.say(.Rows([error_line(text)]))
+            u.closing = .Now
+        },
+        .Load(_) => {
+            u.ask = .None
+            u.say(.Error(text.clone()))
+        },
+        .Stop { .. } | .Detach => {},
+        _ => u.say(.Error(text.clone())),
+    }
+}

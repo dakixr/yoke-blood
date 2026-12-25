@@ -1,0 +1,409 @@
+/// A pretend daemon: it answers prompts from a list of replies, with the queue rules of the real one.
+///
+/// The replies are the scenario files of tests/parity: `{"text", "chunks", "delay"}` or
+/// `{"calls": [[name, arguments], ...]}`. A command that sleeps takes that long.
+namespace uidemo
+
+priv const MS: u64 = 1_000_000
+
+pub struct Reply { text: str = "", calls: Vec<cli.ToolRequest> = [], wait_ms: u64 = 0 }
+
+pub fn read_replies(json: str) -> Vec<Reply> {
+    let out: Vec<Reply> = []
+    let v = std.json.Value.parse(json) ?? return out
+    for i in 0..v.len() {
+        let .Some(r) = v.at_view(i) else { continue }
+        let reply = Reply { text: field(r, "text") }
+        let chunks = match r.get_view("chunks") { .Some(x) => x.as_u64() ?? 1, .None => 1 }
+        let delay = match r.get_view("delay") { .Some(x) => std.num.parse_f64(x.encode()) ?? 0.0, .None => 0.0 }
+        reply.wait_ms = (delay * 1000.0).to_u64() * chunks
+        if r.get_view("calls") is .Some(calls) {
+            for k in 0..calls.len() {
+                let .Some(c) = calls.at_view(k) else { continue }
+                let name: str = match c.at_view(0) { .Some(x) => x.as_str() ?? "", .None => "" }
+                let args: str = match c.at_view(1) { .Some(x) => x.encode(), .None => "{}" }
+                reply.calls.push(cli.ToolRequest { name, arguments: args })
+            }
+        }
+        out.push(reply)
+    }
+    out
+}
+
+priv fn field(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" } }
+
+priv struct Due { at: u64, event: cli.Event }
+
+pub struct Sim {
+    replies: Vec<Reply>
+    /// A real root, so path completion and `/image` have something to find.
+    root: str
+    priv served: u64 = 0
+    priv session: cli.SessionInfo = cli.SessionInfo { id: "demo-1" }
+    priv view: cli.View = cli.View {}
+    priv started: u64 = 0
+    priv due: Vec<Due> = []
+    priv calls: Vec<cli.ToolCall> = []
+    priv tree: Vec<cli.TreeEntry> = []
+    priv messages: Vec<cli.Message> = []
+    priv tools: Vec<cli.Tool> = []
+    priv servers: Vec<cli.McpServer> = []
+    priv out: Vec<cli.Event> = []
+    priv sessions: u64 = 1
+}
+
+pub fn Sim.new(replies: Vec<Reply>, root: str) -> Sim {
+    let s = Sim { replies: replies.clone(), root: root.clone() }
+    s.session = cli.SessionInfo {
+        id: "demo-1", root: root.clone(), provider: "opencode-go", model: "deepseek-v4.1-flash", effort: "high", efforts: ["low", "high", "max"],
+    }
+    for t in [("read", "file.read"), ("extract_file_context", "file.read"), ("attach_image", "image.attach"), ("webresearch", "web.research"), ("websearch", "web.search"), ("rg", "file.search"), ("fd", "file.search"), ("edit", "file.write"), ("write", "file.write"), ("command_exec", "shell"), ("webfetch", "web.fetch")] {
+        s.tools.push(cli.Tool { name: t.0.clone(), capability: t.1.clone() })
+    }
+    s
+}
+
+priv fn saved_servers() -> Vec<cli.McpServer> {
+    [
+        cli.McpServer { name: "docs", source: "repo", tools: [cli.McpTool { name: "search", description: "Search the documentation" }, cli.McpTool { name: "open", description: "Open one page", enabled: false }] },
+        cli.McpServer { name: "old", transport: "http", enabled: false, source: "global" },
+    ]
+}
+
+/// Opens the session, new or with a saved conversation.
+pub fn Sim.open(mut s: Sim, resumed: bool, now: u64) {
+    if resumed {
+        s.servers = saved_servers()
+        s.session.title = "Saved session"
+        s.messages = [
+            cli.Message { kind: .User, text: "What is in notes.txt?" },
+            cli.Message { kind: .Assistant, calls: [cli.ToolRequest { name: "read", arguments: "{\"path\":\"notes.txt\"}" }] },
+            cli.Message { kind: .ToolResult, text: "{\"ok\":true}" },
+            cli.Message { kind: .Assistant, text: "Three **Greek** letters." },
+        ]
+        for m in s.messages { if m.text.len() > 0 && m.kind != .ToolResult { grow(mut s, if m.kind == .User { "user" } else { "assistant" }, m.text) } }
+    }
+    s.out.push(.Opened { session: s.session.clone(), messages: s.messages.clone(), images: [], reason: if resumed { .Resumed } else { .Started } })
+    send_view(mut s, now)
+}
+
+pub fn Sim.take(mut s: Sim) -> Vec<cli.Event> { std.mem.replace(mut s.out, []) }
+
+/// When the next thing happens, or 0.
+pub fn Sim.next(s: Sim) -> u64 { if s.due.len() > 0 { s.due[0].at } else { 0 } }
+
+priv fn grow(mut s: Sim, kind: str, text: str) {
+    let parent: str = ""
+    for e in mut s.tree {
+        if e.current { parent = e.id.clone() }
+        e.current = false
+    }
+    s.tree.push(cli.TreeEntry { id: "e${s.tree.len() + 1}", parent, kind: kind.clone(), text: text.clone(), active: true, current: true })
+}
+
+priv fn send_view(mut s: Sim, now: u64) {
+    s.view.elapsed_ms = if s.view.busy() { now.saturating_sub(s.started) / MS } else { 0 }
+    s.out.push(.View(s.view.clone()))
+}
+
+priv fn turn(mut s: Sim, at: u64, input: str, event: cli.TurnEvent) { s.due.push(Due { at, event: .Turn { input: input.clone(), event: event.clone() } }) }
+
+/// Plans a whole turn: model, tools, answer.
+priv fn begin(mut s: Sim, id: str, text: str, now: u64) {
+    s.view.state = .Running
+    s.view.input = id.clone()
+    s.view.prompt = text.clone()
+    s.view.activity = "Thinking"
+    s.view.held = ""
+    s.started = now
+    grow(mut s, "user", text)
+    s.messages.push(cli.Message { kind: .User, text: text.clone() })
+    let at = now + 150 * MS
+    if s.session.title.len() == 0 {
+        s.session.title = "Fix the notes"
+        s.due.push(Due { at, event: .Session(s.session.clone()) })
+    }
+    let answer = "Done."
+    let nth = s.served
+    while s.replies.len() > 0 {
+        let r = s.replies[std.num.min(nth, s.replies.len() - 1)].clone()
+        nth += 1
+        turn(mut s, at, id, .ModelStarted)
+        at += r.wait_ms * MS + 50 * MS
+        turn(mut s, at, id, .ContextUsed(cli.ContextUse { percent: 0, input: 1000, output: 20, limit: 400_000 }))
+        turn(mut s, at, id, .ModelEnded)
+        if r.calls.len() == 0 {
+            answer = r.text.clone()
+            break
+        }
+        if r.text.len() > 0 { turn(mut s, at, id, .Commentary(r.text.clone())) }
+        let end = at
+        let n: u64 = 0
+        for c in r.calls {
+            let call = "call_${nth}_$n"
+            n += 1
+            turn(mut s, at, id, .ToolStarted { id: call.clone(), name: c.name.clone(), arguments: c.arguments.clone() })
+            let missing = c.arguments.contains("missing")
+            let done = at + sleep_ms(c.arguments) * MS + 20 * MS
+            if c.name == "command_exec" { turn(mut s, at + 10 * MS, id, .ToolOutput { id: call.clone(), stream: "stdout", text: "hi\n" }) }
+            let result: str = if missing { "{\"ok\":false,\"error\":\"missing.txt\"}" } else { "{\"ok\":true,\"output\":\"hi\\n\",\"exit_code\":0}" }
+            turn(mut s, done, id, .ToolEnded { id: call, ok: !missing, result })
+            end = std.num.max(end, done)
+        }
+        at = end + 50 * MS
+    }
+    s.due.push(Due { at, event: .Settled { input: id.clone(), outcome: .Completed, text: answer } })
+    s.due.sort_by({ a, b => a.at.cmp(b.at) })
+}
+
+priv fn sleep_ms(arguments: str) -> u64 {
+    let at = arguments.find("sleep ") ?? return 0
+    let digits: str = ""
+    for c in arguments[at + 6..].chars() { if c >= '0' && c <= '9' { digits.push_scalar(c) } else { break } }
+    (std.num.parse_u64(digits) ?? 0) * 1000
+}
+
+/// Lets time pass.
+pub fn Sim.advance(mut s: Sim, now: u64) {
+    while s.due.len() > 0 && s.due[0].at <= now {
+        let e = s.due[0].event.clone()
+        s.due = s.due.slice(1, s.due.len())
+        follow(mut s, e, now)
+        s.out.push(e.clone())
+        if e is .Settled { text, .. } {
+            grow(mut s, "assistant", text)
+            s.messages.push(cli.Message { kind: .Assistant, text: text.clone() })
+            idle(mut s)
+            run_next(mut s, now)
+            send_view(mut s, now)
+        }
+    }
+}
+
+/// Keeps the activity and the list of calls in step with what a turn reports.
+priv fn follow(mut s: Sim, e: cli.Event, now: u64) {
+    let .Turn { event, .. } = e else { return }
+    let was = s.view.activity.clone()
+    match event {
+        .ModelEnded => { s.view.activity = "Streaming" },
+        .ModelStarted => {
+            s.served += 1
+            s.view.activity = "Thinking"
+        },
+        .ToolStarted { id, name, arguments } => {
+            s.view.activity = "Running tool"
+            grow(mut s, "assistant_tool_calls", "")
+            s.calls.push(cli.ToolCall { id: id.clone(), name: name.clone(), arguments: arguments.clone(), iteration: .Some(1), before: [] })
+        },
+        .ToolEnded { id, ok, result } => {
+            s.view.activity = if ok { "Thinking" } else { "Recovering" }
+            grow(mut s, "tool_result", result)
+            for c in mut s.calls {
+                if c.id != id { continue }
+                c.status = if ok { .Ok } else { .Failed }
+                c.result = result.clone()
+                c.duration_ms = .Some(sleep_ms(c.arguments) + 20)
+            }
+        },
+        .ContextUsed(u) => { s.session.usage = .Some(u) },
+        _ => {},
+    }
+    if was != s.view.activity { send_view(mut s, now) }
+}
+
+priv fn idle(mut s: Sim) {
+    s.view.state = .Idle
+    s.view.input = ""
+    s.view.prompt = ""
+    s.view.activity = ""
+}
+
+priv fn stop(mut s: Sim) {
+    if s.view.input.len() == 0 { return }
+    s.due = []
+    for c in mut s.calls {
+        if c.status != .Running { continue }
+        c.status = .Cancelled
+        c.duration_ms = .Some(1200)
+        c.result = "{\"ok\":false,\"error\":\"Tool execution cancelled with its turn.\",\"cancelled\":true}"
+        c.output = []
+    }
+    grow(mut s, "control", "The previous response was interrupted by the user.")
+    s.out.push(.Settled { input: s.view.input.clone(), outcome: .Stopped, text: "" })
+    idle(mut s)
+}
+
+/// Starts the first prompt that is not paused.
+priv fn run_next(mut s: Sim, now: u64) {
+    if s.view.busy() || s.view.held.len() > 0 { return }
+    for i in 0..s.view.queue.items.len() {
+        let q = s.view.queue.items[i].clone()
+        if q.paused { continue }
+        s.view.queue.items.retain({ x => x.id != q.id })
+        s.view.queue.revision += 1
+        begin(mut s, q.id, q.text, now)
+        return
+    }
+}
+
+pub fn Sim.handle(mut s: Sim, r: cli.Request, now: u64) {
+    match r {
+        .Submit { id, text, delivery, .. } => {
+            // The CLI's own sessions never ask, so these stand in for one opened by another client.
+            if text == "ask permission" { s.out.push(.Permission(cli.PermissionRequest { id: "p1", permission: "command_exec", message: "Run a command?", tool: "rm -r build" })) }
+            if text == "ask question" { s.out.push(.Question(cli.QuestionRequest { id: "q1", question: "Which color?", options: ["Red", "Green"] })) }
+            // For checking that a crash leaves the terminal usable.
+            if text == "crash" { let _ = s.replies[1_000_000].text.len() }
+            if delivery == .Steer { stop(mut s) }
+            s.view.held = ""
+            if s.view.busy() {
+                s.view.queue.items.push(cli.QueueItem { id: id.clone(), text: text.clone() })
+                s.view.queue.revision += 1
+            } else {
+                begin(mut s, id, text, now)
+            }
+        },
+        .Stop { input } => {
+            if s.view.input == input {
+                stop(mut s)
+                if s.view.queue.items.len() > 0 { s.view.held = "stopped" }
+            }
+        },
+        .ResumeQueue => {
+            s.view.held = ""
+            run_next(mut s, now)
+        },
+        .SaveQueue { items, revision } => {
+            if revision != s.view.queue.revision {
+                s.out.push(.QueueConflict)
+                return
+            }
+            s.view.queue = cli.Queue { items: items.clone(), revision: revision + 1 }
+            for q in mut s.view.queue.items { if q.paused { q.pause_cause = "user" } }
+            s.out.push(.Done(r.clone()))
+        },
+        .SetEffort { effort } => { s.session.effort = effort.clone() },
+        .SetTitle { title } => {
+            s.session.title = title.clone()
+            changed(mut s, r)
+        },
+        .RegenerateTitle => {
+            s.session.title = "A better title"
+            changed(mut s, r)
+        },
+        .SetPinned { pinned } => {
+            s.session.pinned = pinned
+            changed(mut s, r)
+        },
+        .SwitchModel { provider, model } => {
+            s.session.provider = provider.clone()
+            s.session.model = model.clone()
+            s.session.effort = "high"
+            s.out.push(.Session(s.session.clone()))
+            for m in models() { if m.id == model && m.provider == provider { s.out.push(.ModelSwitched { model: m.clone(), effort: "high", warning: "" }) } }
+        },
+        .Compact => s.out.push(.Compacted(cli.Compaction { reason: "manual", before: 42_000, after: 3100 })),
+        .NewSession | .ForkSession => {
+            s.sessions += 1
+            s.session.id = "demo-${s.sessions}"
+            let fresh = r == .NewSession
+            if fresh {
+                s.session.title = ""
+                s.tree = []
+                s.messages = []
+            }
+            s.out.push(.Opened { session: s.session.clone(), messages: s.messages.clone(), images: [], reason: if fresh { .New } else { .Forked } })
+        },
+        .OpenSession { .. } => s.open(true, now),
+        .ActivateSkill { name } => {
+            if name == "demo" || name == "review" { s.out.push(.SkillActivated { name: name.clone() }) } else { s.out.push(.Failed { request: r.clone(), text: "Unknown skill: $name" }) }
+        },
+        .Navigate { entry, summarize, .. } => navigate(mut s, entry, summarize),
+        .LabelEntry { entry, label } => {
+            for e in mut s.tree { if e.id == entry { e.label = label.clone() } }
+            s.out.push(.Done(r.clone()))
+        },
+        .SelectTools { enabled, disabled, .. } => {
+            for t in mut s.tools { t.enabled = (t.enabled || enabled.contains(t.name)) && !disabled.contains(t.name) }
+            s.out.push(.Done(r.clone()))
+        },
+        .SetMcpServer { server, enabled, .. } => {
+            for m in mut s.servers { if m.name == server { m.enabled = enabled } }
+            s.out.push(.Done(r.clone()))
+        },
+        .SetMcpTool { server, tool, enabled, .. } => {
+            for m in mut s.servers { if m.name == server { for t in mut m.tools { if t.name == tool { t.enabled = enabled } } } }
+            s.out.push(.Done(r.clone()))
+        },
+        .Load(q) => load(mut s, q, now),
+        .SetImages { .. } | .ReplyPermission { .. } | .ReplyQuestion { .. } | .RejectQuestion { .. } | .Detach => return,
+    }
+    if !(r is .Load(_)) { send_view(mut s, now) }
+}
+
+priv fn changed(mut s: Sim, r: cli.Request) {
+    s.out.push(.Session(s.session.clone()))
+    s.out.push(.Done(r.clone()))
+}
+
+priv fn navigate(mut s: Sim, entry: str, summarized: bool) {
+    let editor: Option<str> = .None
+    let at = entry.clone()
+    for e in s.tree {
+        if e.id == entry && e.kind == "user" {
+            editor = .Some(e.text.clone())
+            at = e.parent.clone()
+        }
+    }
+    let path: Vec<str> = []
+    let want = at.clone()
+    let i = s.tree.len()
+    while i > 0 {
+        i -= 1
+        if s.tree[i].id == want {
+            path.push(want.clone())
+            want = s.tree[i].parent.clone()
+        }
+    }
+    let shown: Vec<cli.Message> = []
+    for e in mut s.tree {
+        e.active = path.contains(e.id)
+        e.current = e.id == at
+        if e.active && e.kind == "user" { shown.push(cli.Message { kind: .User, text: e.text.clone() }) }
+        if e.active && e.kind == "assistant" { shown.push(cli.Message { kind: .Assistant, text: e.text.clone() }) }
+    }
+    s.messages = shown.clone()
+    s.out.push(.Navigated { messages: shown, editor, summarized })
+}
+
+priv fn load(mut s: Sim, q: cli.Query, now: u64) {
+    let e: cli.Event = match q {
+        .Models => .Models(models()),
+        .Skills => .Skills([cli.Skill { name: "demo", description: "demo skill" }, cli.Skill { name: "review", description: "review skill" }]),
+        .Tools => .Tools(s.tools.clone()),
+        .Mcp { .. } => .Mcp(s.servers.clone()),
+        .Tree => .Tree(s.tree.clone()),
+        .Info => .Info(info(s)),
+        .ToolCalls => .ToolCalls(s.calls.clone()),
+        .Processes => .Processes(processes(s, now)),
+        .AgentRuns => .AgentRuns(if s.calls.len() == 0 { [] } else { [cli.AgentRun { agent: "agent-1", name: "helper", model: "codex/gpt-6.1-sol", status: "completed", observation: "live", last_tool: "read", tools: .Some(4), started: "2026-01-01" }] }),
+        .Sessions { search, .. } => .Sessions([
+            cli.SessionInfo { id: "demo-1", title: "Fix the notes", snippet: if search.len() > 0 { "the <mark>$search</mark> was here" } else { "" } },
+            cli.SessionInfo { id: "demo-0" },
+        ]),
+    }
+    s.out.push(e)
+}
+
+priv fn processes(s: Sim, now: u64) -> Vec<cli.Process> {
+    let out: Vec<cli.Process> = []
+    for c in s.calls {
+        if c.name != "command_exec" { continue }
+        out.push(cli.Process {
+            session: out.len() + 1, pid: 4000 + out.len(), command: "echo hi; sleep 9", cwd: s.root.clone(), started: "2026-01-01T00:00:00+00:00",
+            status: if c.status == .Running { .Running } else { .Exited }, elapsed_ms: if c.status == .Running { now.saturating_sub(s.started) / MS } else { c.duration_ms ?? 0 },
+            exit_code: if c.status == .Running { .None } else { .Some(0) }, tail: "hi\n", total_bytes: 3, kept_bytes: 3,
+        })
+    }
+    out
+}

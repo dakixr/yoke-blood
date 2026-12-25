@@ -1,0 +1,40 @@
+namespace cli
+
+priv fn rows(s: str, width: u64) -> Vec<str> { plain(s).wrap(width).map({ r => r.string() }) }
+
+test "wrapping breaks at words and inside long words" {
+    assert rows("one two three", 8) == ["one two ", "three"]
+    assert rows("ab abcdefghij z", 4) == ["ab ", "abcd", "efgh", "ij z"]
+    assert rows("a\n\nb", 4) == ["a", "", "b"]
+    assert rows("", 4) == [""]
+}
+
+test "wrapping counts cells, not characters" {
+    assert rows("日本語テキスト", 5) == ["日本", "語テ", "キス", "ト"]
+    assert rows("e\u{301}e\u{301}e\u{301}", 2) == ["e\u{301}e\u{301}", "e\u{301}"]
+    assert rows("日", 1) == ["日"]
+}
+
+test "styles survive a wrap" {
+    let t = plain("red ")
+    t.push("green blue", RED)
+    let got = t.wrap(9)
+    assert got[0].pieces.len() == 2 && got[1].pieces[0].style == RED
+}
+
+test "drawn text cannot carry escape codes" {
+    let out = std.bytes.Bytes.new()
+    styled("a\x1b[2Jb", RED).draw(mut out)
+    assert (out.to_str() ?? "") == "\x1b[0;31ma[2Jb\x1b[0m"
+}
+
+test "shorten collapses white space" {
+    assert shorten("a  b\nc", 10) == "a b c"
+    assert shorten("abcdefghij", 8) == "abcde..."
+}
+
+test "trimming agrees with words about white space" {
+    assert trim_text("\u{2028} a b\u{a0}\n") == "a b" && words_of("\u{2028} a b\u{a0}\n") == ["a", "b"]
+    assert trim_text(" \u{3000}") == ""
+    assert find_slash("\u{3000}/title x") is .Some(f) && f.1 == "x"
+}

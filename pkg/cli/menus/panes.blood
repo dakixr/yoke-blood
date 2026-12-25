@@ -1,0 +1,256 @@
+/// The two-pane inspectors: a list on the left, the selected item on the right.
+namespace cli
+
+@derive(Copy, Eq) pub enum PaneKind { Tools, Processes }
+
+pub struct Panes {
+    kind: PaneKind = .Tools
+    cursor: ListCursor = ListCursor {}
+    detail_scroll: u64 = 0
+    search: str = ""
+    searching: bool = false
+    raw: bool = false
+    wrap: bool = true
+    notice: str = ""
+    in_detail: bool = false
+    items: Vec<PaneItem> = []
+}
+
+/// One entry of the list. `detail` and `raw` are made when the entry is first shown.
+pub struct PaneItem { key: str, row: str, ink: Ink, detail: str, raw: str = "", find: str = "" }
+
+pub enum PaneAnswer { Open, Closed, Copy(str) }
+
+priv const DIM_INK: Ink = .Rgb(0x777777)
+priv const TOOL_TITLE: str = "Tool Inspector - Ctrl+O  ←/→ panes  ↑/↓ move  g/G top/bottom  PgUp/PgDn page  / search  r raw  w wrap  y copy  q close"
+priv const PROCESS_TITLE: str = "Process Inspector - /ps  ←/→ panes  ↑/↓ move  g/G top/bottom  PgUp/PgDn page  w wrap  y copy  q close"
+
+/// Shows new data. The selected entry stays selected, except at the end, where new ones are followed.
+pub fn Panes.refresh(mut p: Panes, items: Vec<PaneItem>) {
+    let first = p.items.len() == 0
+    let at_end = p.cursor.index + 1 >= p.items.len()
+    let key: str = if p.cursor.index < p.items.len() { p.items[p.cursor.index].key.clone() } else { "" }
+    let want = p.search.lower()
+    p.items = []
+    for i in items { if want.len() == 0 || i.find.contains(want) { p.items.push(i.clone()) } }
+    if first || (at_end && want.len() == 0) {
+        p.cursor.select(p.items.len(), p.items.len())
+        return
+    }
+    for i in 0..p.items.len() {
+        if p.items[i].key == key {
+            p.cursor.index = i
+            return
+        }
+    }
+    p.cursor.select(p.cursor.index, p.items.len())
+}
+
+priv fn step(mut p: Panes, down: bool, by: u64) {
+    if p.in_detail {
+        p.detail_scroll = if down { p.detail_scroll.saturating_add(by) } else { p.detail_scroll.saturating_sub(by) }
+    } else if p.items.len() > 0 {
+        if down { p.cursor.down(by, p.items.len()) } else { p.cursor.up(by, p.items.len()) }
+        p.detail_scroll = 0
+    }
+}
+
+pub fn Panes.press(mut p: Panes, k: Press, height: u64) -> PaneAnswer {
+    let name: view str = k.name[0..k.name.len()]
+    if p.searching {
+        match name {
+            "enter" | "escape" => {
+                p.searching = false
+                p.notice = ""
+            },
+            "backspace" => { p.search = p.search[0..if p.search.len() == 0 { 0 } else { std.text.prev_grapheme(p.search, p.search.len()) }].clone() },
+            "c-c" => return .Closed,
+            _ => p.search.push(k.text),
+        }
+        p.cursor.index = 0
+        p.detail_scroll = 0
+        return .Open
+    }
+    p.notice = ""
+    let page = std.num.max(height.saturating_sub(8), 1)
+    match name {
+        "down" | "j" => step(mut p, true, 1),
+        "up" | "k" => step(mut p, false, 1),
+        "pagedown" => { p.detail_scroll = p.detail_scroll.saturating_add(page) },
+        "pageup" => { p.detail_scroll = p.detail_scroll.saturating_sub(page) },
+        "h" | "l" => { p.in_detail = !p.in_detail },
+        "left" => { p.in_detail = false },
+        "right" => { p.in_detail = true },
+        "home" | "g" => {
+            if !p.in_detail { p.cursor.index = 0 }
+            p.detail_scroll = 0
+        },
+        "end" | "G" => {
+            if p.in_detail {
+                p.detail_scroll = 1_000_000_000
+            } else {
+                p.cursor.select(p.items.len(), p.items.len())
+                p.detail_scroll = 0
+            }
+        },
+        "w" => {
+            p.wrap = !p.wrap
+            p.detail_scroll = 0
+        },
+        "r" if p.kind == .Tools => {
+            p.raw = !p.raw
+            p.detail_scroll = 0
+        },
+        "/" if p.kind == .Tools => { p.searching = true },
+        "y" => {
+            if p.cursor.index < p.items.len() {
+                p.notice = if p.kind == .Tools { "Copied selected tool details to clipboard." } else { "Copied selected process details to clipboard." }
+                let i = p.items[p.cursor.index]
+                return .Copy(if p.raw { i.raw.clone() } else { i.detail.clone() })
+            }
+        },
+        "escape" | "c-c" | "q" => return .Closed,
+        "c-o" if p.kind == .Tools => return .Closed,
+        _ => {},
+    }
+    .Open
+}
+
+/// The screen while the right button or wheel is not involved: title, both panes and a footer.
+pub fn Panes.view(mut p: Panes, width: u64, height: u64) -> Vec<Text> {
+    let columns = std.num.max(width, 60)
+    let body = std.num.max(height.saturating_sub(5), 4)
+    let least: u64 = if p.kind == .Tools { 28 } else { 32 }
+    let most: u64 = if p.kind == .Tools { 46 } else { 48 }
+    let list = std.num.min(std.num.max(least, columns / 3), most)
+    let detail = std.num.max(columns.saturating_sub(list + 3), 20)
+    let tools = p.kind == .Tools
+    let title: str = if tools { TOOL_TITLE } else { PROCESS_TITLE }
+    let out: Vec<Text> = [plain(fit_dots(title, columns))]
+
+    let head = pane_label(if tools { " TOOLS " } else { " PROCESSES " }, list, !p.in_detail)
+    head.push(" │ ")
+    head.join(pane_label(" DETAIL ", detail, p.in_detail))
+    out.push(head)
+    out.push(plain("─".repeat(columns)))
+
+    let (from, to) = p.cursor.window(p.items.len(), body)
+    let lines: Vec<str> = if p.items.len() == 0 {
+        [if tools { "No tool calls match the current search." } else { "No command processes have been started in this live runtime." }]
+    } else {
+        let i = p.items[p.cursor.index]
+        wrap_plain(if p.raw { i.raw } else { i.detail }, detail, p.wrap)
+    }
+    p.detail_scroll = std.num.min(p.detail_scroll, lines.len().saturating_sub(body))
+    for y in 0..body {
+        let row = Text {}
+        if from + y < to {
+            let i = p.items[from + y]
+            let mark: str = if from + y == p.cursor.index { "> " } else { "  " }
+            row.push(fit_dots("$mark${i.row}", list), Style { fg: if p.in_detail { .Ansi(8) } else { i.ink } })
+        } else {
+            let empty: str = if y > 0 || p.items.len() > 0 { "" } else if tools { "No tool calls yet." } else { "No command processes yet." }
+            row.push(fit_dots(empty, list))
+        }
+        row.push(" │ ")
+        let at = p.detail_scroll + y
+        if at < lines.len() { row.join(detail_line(fit_dots(lines[at], detail))) }
+        out.push(row.fit(columns))
+    }
+    out.push(plain("─".repeat(columns)))
+    out.push(plain(fit_dots(footer(p, lines.len(), body), columns)))
+    out
+}
+
+priv fn footer(p: Panes, lines: u64, body: u64) -> str {
+    if p.searching { return "Search: ${p.search}_" }
+    if p.notice.len() > 0 { return p.notice.clone() }
+    if p.search.len() > 0 { return "Search: ${p.search}" }
+    let from = std.num.min(lines, p.detail_scroll + 1)
+    let to = std.num.min(lines, p.detail_scroll + body)
+    let count: u64 = 0
+    match p.kind {
+        .Tools => {
+            for i in p.items { if !i.key.starts_with("said ") { count += 1 } }
+            if p.in_detail { "DETAIL focused · ↑/↓ scroll · ← tools · detail $from-$to/$lines" } else { "TOOLS focused · ↑/↓ move · → details · $count calls" }
+        },
+        .Processes => {
+            for i in p.items { if i.row.starts_with("…") { count += 1 } }
+            if p.in_detail { "DETAIL focused · ↑/↓ scroll · ← processes · $from-$to/$lines" } else { "PROCESSES focused · ↑/↓ move · → details · $count running · ${p.items.len()} retained" }
+        },
+    }
+}
+
+priv fn pane_label(label: str, width: u64, active: bool) -> Text {
+    styled(fit_dots(label, width), if active { ansi(6, REVERSE) } else { ansi(8) })
+}
+
+/// `s` in exactly `width` cells, ending in `…` when it is longer. Control characters show as symbols.
+pub fn fit_dots(s: str, width: u64) -> str {
+    let clean = visible(s)
+    if cells(clean) <= width { return pad(clean, width) }
+    if width <= 1 { return cut(clean, width) }
+    pad("${cut(clean, width - 1)}…", width)
+}
+
+/// Shows control characters as the symbols that stand for them.
+pub fn visible(s: str) -> str {
+    if !terminal.has_term_hazard(s) { return s.clone() }
+    let out: str = ""
+    for c in s.chars() {
+        if c < 32 { out.push_scalar(0x2400 + c) } else if c == 127 { out.push("␡") } else if terminal.is_term_hazard(c) { out.push("\u{fffd}") } else { out.push_scalar(c) }
+    }
+    out
+}
+
+pub fn wrap_plain(s: str, width: u64, wrap: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines_of(s) {
+        if !wrap || cells(line) <= width {
+            out.push(line.clone())
+            continue
+        }
+        for r in plain(line).wrap(width) { out.push(r.string()) }
+    }
+    if out.len() == 0 { out.push("") }
+    out
+}
+
+/// Colors a line of detail text by what it looks like.
+priv fn detail_line(s: str) -> Text {
+    let faint = Style { fg: DIM_INK }
+    if s.starts_with("╭─") { return styled(s, ansi(6)) }
+    if s.starts_with("[STDERR]") || s.starts_with("[ERROR]") { return styled(s, ansi(1, BOLD)) }
+    if s.starts_with("[STDOUT]") || s.starts_with("[CONTENT]") { return styled(s, ansi(2, BOLD)) }
+    if s.starts_with("[META]") { return styled(s, Style { fg: DIM_INK, attrs: BOLD }) }
+    if (try s.find("│")).ok() is .Some(at) {
+        let before = s[0..at].clone()
+        let after = s[at + 3..].clone()
+        let digits = before.trim()
+        if digits.len() > 0 && std.text.skip_bytes(digits, 0, { b => std.text.is_ascii_digit(b) }) == digits.len() {
+            // Python Yoke has two spaces here.
+            let row = styled("$before │", faint)
+            row.push(" ")
+            row.join(marks(if after.starts_with(" ") { after[1..].clone() } else { after }))
+            return row
+        }
+        if before.ends_with(" ") {
+            let row = styled(before.trim_end(), ansi(6))
+            row.push(" │", faint)
+            row.push(after)
+            return row
+        }
+    }
+    let first = first_chars(s, 1)
+    if first.len() > 0 && "\"{}[]".contains(first) { return styled(s, faint) }
+    marks(s)
+}
+
+priv fn marks(s: str) -> Text {
+    let t = Text {}
+    for c in s.chars() {
+        let g = std.text.from_scalar(c)
+        t.push(g, if g == "✓" { ansi(2) } else if g == "✗" { ansi(1) } else if g == "…" { ansi(3) } else { PLAIN })
+    }
+    t
+}

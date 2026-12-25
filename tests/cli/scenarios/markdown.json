@@ -1,0 +1,2 @@
+[{"calls":[["command_exec",{"command":"echo hi; sleep 2"}],["read",{"path":"missing.txt"}]]},
+ {"text":"# Title\n\nHello **bold** and *it* `code`, [link](https://x.y).\n\n## Second\n\n### Third\n\n- one\n- two\n  - nested item\n1. first\n2. second\n\n> quote here\n\n```python\ndef f(x):\n    return x + 1  # hi\n```\n\n| a | b |\n|---|---:|\n| 1 | 22 |\n\n---\n\n```mermaid\nflowchart TD\nA[Start] --> B{ok?}\nB -->|yes| C[Done]\nB -->|no| A\n```\n\nEnd.","chunks":10,"delay":0.1}]

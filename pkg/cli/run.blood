@@ -1,0 +1,213 @@
+/// The loop that joins the terminal, the UI and the backend.
+namespace cli
+
+priv const TICK_NS: u64 = 200_000_000
+/// How long output may wait so that a burst of it is drawn once.
+priv const GATHER_NS: u64 = 25_000_000
+priv const PROCESS_NS: u64 = 500_000_000
+priv const READ_MAX: u64 = 65_536
+/// Slot of the terminal's exit cleanup that `terminal.Host` uses for inline screens.
+priv const EXIT_SLOT: i32 = 4
+/// Written if the program dies: leave the other screen and go below everything, so the reason
+/// for the crash stays readable.
+priv const CRASH_CODES: str = "\x1b[?1049l\x1b[0m\x1b[999;1H\r\n\x1b]2;\x07"
+
+/// Runs the UI until the user leaves. The answer is the exit status.
+pub fn run_ui(setup: Setup) -> u8 needs {
+    Backend, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process,
+} {
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    if !wake.is_open() {
+        std.sys.Stdio.eprintln("Error: Could not start the terminal UI.")
+        return 1
+    }
+    Backend.attach(wake.waker())
+    let ui = Ui.new(setup)
+    if setup.choose is .Some(c) { ui.load(.Sessions, .Sessions { search: c.text.clone(), all: c.all }) }
+    let status = if std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(0) { run_screen(mut ui, wake) } else { run_lines(mut ui, wake) }
+    Backend.send(.Detach)
+    status
+}
+
+priv fn earlier(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }
+
+priv fn take_events(mut u: Ui, now: u64) -> bool needs { Backend } {
+    let events = Backend.poll()
+    for e in events { u.on(e, now) }
+    events.len() > 0
+}
+
+priv fn run_screen(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
+    Backend, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
+} {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false, inline: 1 })
+    defer terminal.Host.close(move host)
+    if !host.is_tty() {
+        std.sys.Stdio.eprintln("Error: Could not take over the terminal.")
+        return 1
+    }
+    let _ = std.os.term_exit_set_prop_for(1, EXIT_SLOT, 1, "", CRASH_CODES)
+    let size = host.size()
+    let p = Painter { cols: size.ws_col.to_u64(), rows: size.ws_row.to_u64() }
+    let keys = Keyboard {}
+    let out = std.bytes.Bytes.new()
+    let input: Vec<u8> = Vec.filled(READ_MAX, 0)
+    let dirty = true
+    // Output waits until `draw_at`. Keys are answered at once.
+    let draw_at: u64 = 0
+    let tick_at: u64 = 0
+    let list_at: u64 = 0
+    let lost = false
+    while !lost {
+        let now = std.perf.now_ns()
+        if take_events(mut u, now) {
+            dirty = true
+            if draw_at == 0 { draw_at = now + GATHER_NS }
+        }
+        if u.done(now) { break }
+        if u.busy() {
+            if tick_at == 0 { tick_at = now + TICK_NS }
+            if now >= tick_at {
+                u.tick += 1
+                tick_at = now + TICK_NS
+                dirty = true
+                draw_at = now
+            }
+        } else {
+            tick_at = 0
+        }
+        let watching = u.mode == .Panes && u.panes.kind == .Processes
+        if watching && now >= list_at {
+            Backend.send(.Load(.Processes))
+            list_at = now + PROCESS_NS
+        }
+        if dirty && now >= draw_at {
+            out.clear()
+            if p.paint(mut u, now, mut out) { keys.expect_cursor() }
+            if u.copied.len() > 0 { out.push_str(terminal.clip_seq(std.mem.replace(mut u.copied, ""))) }
+            if !host.write(out.view_of()) { break }
+            dirty = false
+            draw_at = 0
+        }
+        let until = earlier(keys.deadline(), if dirty { draw_at } else { 0 })
+        until = earlier(until, tick_at)
+        if u.chord.len() > 0 { until = earlier(until, u.chord_until) }
+        if watching { until = earlier(until, list_at) }
+        if u.closing is .WhenIdle { until: end } { until = earlier(until, end) }
+        let ready = wake.wait_host(mut host, -1, wait_ns(until))
+        let then = std.perf.now_ns()
+        if ready < 0 {
+            lost = ready != -std.os.EINTR
+            continue
+        }
+        if ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED) != 0 {
+            let s = host.size()
+            out.clear()
+            // After Ctrl+Z the shell wrote below the UI, so nothing above the cursor is ours.
+            if ready & terminal.WAIT_RESUMED != 0 { p.forget() }
+            p.reset(s.ws_col.to_u64(), s.ws_row.to_u64(), mut out)
+            let _ = host.write(out.view_of())
+            dirty = true
+            draw_at = 0
+        }
+        let signals: Vec<Signal> = []
+        if ready & terminal.WAIT_INPUT != 0 {
+            let n = host.read(std.num.max(then, 1), mut input.items.slice_mut(0, READ_MAX))
+            if n < 0 { lost = true }
+            if n > 0 { signals = keys.feed(input.view_of()[0..n.to_u64()], host.last_read_was_report(), then) }
+        } else if keys.deadline() != 0 && then >= keys.deadline() {
+            signals = keys.feed("", false, then)
+        }
+        u.expire(then)
+        for s in signals {
+            match s {
+                .Pressed(k) => {
+                    u.press(k, then)
+                    dirty = true
+                    draw_at = 0
+                },
+                .Resized { cols, rows } => {
+                    if cols != p.cols || rows != p.rows {
+                        out.clear()
+                        p.reset(cols, rows, mut out)
+                        let _ = host.write(out.view_of())
+                        dirty = true
+                        draw_at = 0
+                    }
+                },
+                .CursorAt { row } => {
+                    if p.cursor_at(row) {
+                        dirty = true
+                        draw_at = 0
+                    }
+                },
+            }
+        }
+    }
+    if lost { u.leave(std.perf.now_ns(), .Now) }
+    out.clear()
+    p.finish(mut u, mut out)
+    out.push_str("\x1b]2;\x07")
+    let _ = host.write(out.view_of())
+    let _ = std.os.term_exit_set_prop_for(1, EXIT_SLOT, 1, "", "\x1b[0m")
+    0
+}
+
+priv fn wait_ns(until: u64) -> i64 {
+    if until == 0 { return -1 }
+    let now = std.perf.now_ns()
+    if until <= now { 0 } else { (until - now).to_i64() }
+}
+
+/// Line mode, for when input or output is not a terminal.
+priv fn run_lines(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
+    Backend, terminal.TermWakeCtlSys, std.os.Libc, std.sys.Stdio, std.sys.Fs,
+} {
+    u.setup.basic = true
+    let pending = std.bytes.Bytes.new()
+    let open = true
+    while true {
+        let now = std.perf.now_ns()
+        let _ = take_events(mut u, now)
+        // Each line is sent when the session is open. A line that waits for data goes before the next.
+        while u.open && u.ask == .None && u.closing == .No {
+            let at = std.bytes.find_byte(pending.view_of(), 0, pending.len(), 10)
+            if at == pending.len() && (open || pending.len() == 0) { break }
+            let line = std.text.from_utf8_lossy(pending.view_of()[0..at]).trim_end()
+            pending.consume(std.num.min(at + 1, pending.len()))
+            u.run_line(line, true, now)
+        }
+        if !open && pending.len() == 0 && u.open && u.ask == .None && u.closing == .No { u.closing = .WhenIdle { until: std.u64.MAX } }
+        answer_menus(mut u)
+        for b in std.mem.replace(mut u.blocks, []) {
+            if (try std.sys.Stdio.write_out(b.plain_text())).is_err() { return 1 }
+        }
+        if u.done(now) { return 0 }
+        let ready = wake.wait(if open { 0 } else { -1 }, -1, if u.closing is .WhenIdle { until } { if until == std.u64.MAX { -1 } else { wait_ns(until) } } else { -1 })
+        if ready < 0 && ready != -std.os.EINTR { return 1 }
+        if ready > 0 && ready & terminal.WAIT_INPUT != 0 {
+            let more = std.bytes.Bytes.new()
+            let n = std.sys.Stdio.read_in(mut more) ?? 0
+            if n == 0 { open = false } else { pending.push_bytes(more.view_of()) }
+        }
+    }
+    0
+}
+
+/// Menus need a terminal. Without one, the UI says so and moves on.
+priv fn answer_menus(mut u: Ui) needs { Backend } {
+    while u.mode != .Prompt {
+        match u.mode {
+            .Menu => {
+                u.menu.full = true
+                let keys: Option<Vec<str>> = .None
+                close_menu(mut u, keys)
+            },
+            _ => { u.mode = .Prompt },
+        }
+        u.note("This needs a terminal.")
+        next_request(mut u)
+    }
+}

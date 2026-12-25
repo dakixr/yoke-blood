@@ -1,0 +1,193 @@
+/// Ranks nodes, orders them to cross fewer edges, and gives each a place along its rank.
+namespace cli
+
+priv struct Links { to: Vec<u64> = [] }
+priv fn no_links(n: u64) -> Vec<Links> { [Links {} for _i in 0..n] }
+
+/// How far each node is from a root, with the edges that close a cycle left out.
+priv fn rank_nodes(n: u64, edges: Vec<GraphEdge>) -> Vec<u64> {
+    let kids = no_links(n)
+    let entered: Vec<bool> = Vec.filled(n, false)
+    for e in edges {
+        if e.from == e.to { continue }
+        kids[e.from].to.push(e.to)
+        entered[e.to] = true
+    }
+    let starts: Vec<u64> = []
+    for i in 0..n { if !entered[i] { starts.push(i) } }
+    for i in 0..n { starts.push(i) }
+    // 0 is new, 1 is open, 2 is done.
+    let seen: Vec<u8> = Vec.filled(n, 0)
+    let forward = no_links(n)
+    let order: Vec<u64> = []
+    for start in starts {
+        if seen[start] != 0 { continue }
+        seen[start] = 1
+        let stack: Vec<(u64, u64)> = [(start, 0)]
+        while stack.len() > 0 {
+            let top = stack.len() - 1
+            let (u, i) = stack[top]
+            if i == kids[u].to.len() {
+                seen[u] = 2
+                order.push(u)
+                stack.truncate(top)
+                continue
+            }
+            stack[top] = (u, i + 1)
+            let v = kids[u].to[i]
+            if seen[v] == 1 { continue }
+            forward[u].to.push(v)
+            if seen[v] == 0 {
+                seen[v] = 1
+                stack.push((v, 0))
+            }
+        }
+    }
+    let rank: Vec<u64> = Vec.filled(n, 0)
+    order.reverse()
+    for u in order { for v in forward[u].to { rank[v] = std.num.max(rank[v], rank[u] + 1) } }
+    rank
+}
+
+/// For each node, the nodes above it and below it, over any distance.
+priv fn neighbours(n: u64, edges: Vec<GraphEdge>, ranks: Vec<u64>) -> (Vec<Links>, Vec<Links>) {
+    let above = no_links(n)
+    let below = no_links(n)
+    for e in edges {
+        if e.from != e.to && ranks[e.to] > ranks[e.from] {
+            above[e.to].to.push(e.from)
+            below[e.from].to.push(e.to)
+        }
+    }
+    (above, below)
+}
+
+priv fn crossings(edges: Vec<GraphEdge>, ranks: Vec<u64>, pos: Vec<f64>) -> u64 {
+    let near: Vec<GraphEdge> = edges.filter({ e => e.from != e.to && ranks[e.to] == ranks[e.from] + 1 })
+    let count: u64 = 0
+    for i in 0..near.len() {
+        for j in i + 1..near.len() {
+            let a = near[i]
+            let b = near[j]
+            if ranks[a.from] != ranks[b.from] { continue }
+            if (pos[a.from] < pos[b.from] && pos[a.to] > pos[b.to]) || (pos[a.from] > pos[b.from] && pos[a.to] < pos[b.to]) { count += 1 }
+        }
+    }
+    count
+}
+
+/// Where the neighbours of `v` are on average, or its own place.
+priv fn middle(v: u64, near: Vec<Links>, pos: Vec<f64>) -> f64 {
+    if near[v].to.len() == 0 { return pos[v] }
+    let sum: f64 = 0.0
+    for u in near[v].to { sum += pos[u] }
+    sum / near[v].to.len().to_f64()
+}
+
+priv fn number_row(row: Vec<u64>, mut pos: Vec<f64>) { for i in 0..row.len() { pos[row[i]] = i.to_f64() } }
+
+/// The rows to visit in pass `turn`: down the ranks, then up, and so on.
+priv fn visit(turn: u64, count: u64, skip_first: bool) -> Vec<u64> {
+    let out: Vec<u64> = [i for i in 0..count]
+    if turn % 2 == 1 { out.reverse() }
+    if skip_first { out.slice(1, count) } else { out }
+}
+
+priv fn order_ranks(mut rows: Vec<Links>, edges: Vec<GraphEdge>, ranks: Vec<u64>) {
+    let n = ranks.len()
+    if rows.len() < 2 || n < 3 { return }
+    let (above, below) = neighbours(n, edges, ranks)
+    let pos: Vec<f64> = Vec.filled(n, 0.0)
+    for r in rows { number_row(r.to, mut pos) }
+    let best = rows.clone()
+    let least = crossings(edges, ranks, pos)
+    for turn in 0..8 {
+        if least == 0 { break }
+        for r in visit(turn, rows.len(), true) {
+            let keyed: Vec<(f64, u64)> = rows[r].to.map({ v => (if turn % 2 == 0 { middle(v, above, pos) } else { middle(v, below, pos) }, v) })
+            keyed.sort_by({ a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+            rows[r].to = keyed.map({ k => k.1 })
+            number_row(rows[r].to, mut pos)
+        }
+        let now = crossings(edges, ranks, pos)
+        if now < least {
+            least = now
+            best = rows.clone()
+        }
+    }
+    rows = best
+}
+
+/// The center of each node along its rank.
+priv fn place_nodes(rows: Vec<Links>, size: Vec<u64>, gap: u64, edges: Vec<GraphEdge>, ranks: Vec<u64>) -> Vec<u64> {
+    let n = size.len()
+    let (above, below) = neighbours(n, edges, ranks)
+    let pos: Vec<f64> = Vec.filled(n, 0.0)
+    let gap_f = gap.to_f64()
+    for r in rows {
+        let x: f64 = 0.0
+        for v in r.to {
+            let half = size[v].to_f64() / 2.0
+            pos[v] = x + half
+            x += half * 2.0 + gap_f
+        }
+    }
+    for turn in 0..10 {
+        for r in visit(turn, rows.len(), false) { if turn % 2 == 0 { relax(rows[r].to, above, mut pos, size, gap_f) } else { relax(rows[r].to, below, mut pos, size, gap_f) } }
+    }
+    let least: f64 = 0.0
+    for v in 0..n {
+        let edge_at = pos[v] - size[v].to_f64() / 2.0
+        if v == 0 || edge_at < least { least = edge_at }
+    }
+    [(pos[v] - least + 0.5).floor().to_u64() for v in 0..n]
+}
+
+/// Moves a row toward its neighbours while keeping its order and gaps.
+priv fn relax(row: Vec<u64>, near: Vec<Links>, mut pos: Vec<f64>, size: Vec<u64>, gap: f64) {
+    let n = row.len()
+    if n == 0 { return }
+    let want: Vec<f64> = [middle(row[i], near, pos) for i in 0..n]
+    let half: Vec<f64> = [size[row[i]].to_f64() / 2.0 for i in 0..n]
+    let left = want.clone()
+    for i in 1..n {
+        let least = left[i - 1] + half[i - 1] + gap + half[i]
+        if left[i] < least { left[i] = least }
+    }
+    let right = want.clone()
+    let i = n - 1
+    while i > 0 {
+        i -= 1
+        let most = right[i + 1] - half[i + 1] - gap - half[i]
+        if right[i] > most { right[i] = most }
+    }
+    for k in 0..n { pos[row[k]] = (left[k] + right[k]) / 2.0 }
+    for k in 1..n {
+        let least = pos[row[k - 1]] + half[k - 1] + gap + half[k]
+        if pos[row[k]] < least { pos[row[k]] = least }
+    }
+}
+
+/// A stretch an edge covers beside others, so that stretches on one track do not touch.
+@derive(Copy) priv struct Stretch { from: u64, to: u64, source: u64, target: u64, edge: u64 }
+priv struct Track { items: Vec<Stretch> = [] }
+
+/// Sets the track of each stretch in `slots`, and answers how many tracks there are.
+priv fn assign_tracks(spans: Vec<Stretch>, mut slots: Vec<u64>) -> u64 {
+    let sorted = spans.clone()
+    sorted.sort_by({ a, b => a.from.cmp(b.from).then(a.to.cmp(b.to)).then(a.source.cmp(b.source)).then(a.target.cmp(b.target)).then(a.edge.cmp(b.edge)) })
+    let tracks: Vec<Track> = []
+    for s in sorted {
+        let slot = tracks.len()
+        for i in 0..tracks.len() {
+            if !tracks[i].items.any({ o => !(o.to + 2 <= s.from || s.to + 2 <= o.from || o.source == s.source || o.target == s.target) }) {
+                slot = i
+                break
+            }
+        }
+        if slot == tracks.len() { tracks.push(Track {}) }
+        tracks[slot].items.push(s)
+        slots[s.edge] = slot
+    }
+    tracks.len()
+}

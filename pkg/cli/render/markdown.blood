@@ -1,0 +1,356 @@
+/// Markdown as rows of styled text, laid out the way Rich lays it out for Python Yoke.
+namespace cli
+
+priv enum Node {
+    Para(Text),
+    Heading { level: u64, text: Text },
+    Quote(Vec<Node>),
+    Items { first: Option<u64>, items: Vec<Entry> },
+    Code { lang: str, text: str },
+    Rule,
+    Grid { heads: Vec<Text>, aligns: Vec<md.Align>, rows: Vec<GridRow> },
+    /// Raw HTML, which Rich leaves out but still puts a blank line around.
+    Nothing,
+}
+
+priv struct Entry { nodes: Vec<Node> }
+priv struct GridRow { cells: Vec<Text> }
+
+/// A quote, list or list item that is still open.
+priv struct Open { kind: OpenKind, nodes: Vec<Node> = [], items: Vec<Entry> = [], first: Option<u64> = .None }
+@derive(Copy, Eq) priv enum OpenKind { Page, Quote, Items, Entry }
+
+/// Deeper quotes and lists are drawn at this depth.
+priv const DEPTH_MAX: u64 = 24
+
+pub fn markdown_rows(source: str, width: u64, diagrams: bool) -> Vec<Text> {
+    let stack: Vec<Open> = [Open { kind: .Page }]
+    let skipped: Vec<OpenKind> = []
+    md.parse_events(source, .Gfm, { batch, mut inlines =>
+        for i in 0..batch.events.len {
+            read_block(batch, i, mut inlines, mut stack, mut skipped)
+        }
+    })
+    while stack.len() > 1 { close(mut stack, mut skipped) }
+    let out: Vec<Text> = []
+    let gap = false
+    for n in stack[0].nodes {
+        // Rich counts what is inside a list, quote or table as something before it.
+        if gap || n is .Quote(_) || n is .Items { .. } || n is .Grid { .. } { out.push(Text {}) }
+        out.append_move(node_rows(n, width, diagrams))
+        gap = !(n is .Rule)
+    }
+    out
+}
+
+priv fn open(mut stack: Vec<Open>, mut skipped: Vec<OpenKind>, kind: OpenKind, first: Option<u64>) {
+    if stack.len() >= DEPTH_MAX { skipped.push(kind) } else { stack.push(Open { kind, first }) }
+}
+
+priv fn close(mut stack: Vec<Open>, mut skipped: Vec<OpenKind>) {
+    if skipped.len() > 0 {
+        skipped.truncate(skipped.len() - 1)
+        return
+    }
+    if stack.len() < 2 { return }
+    let done = std.mem.replace(mut stack[stack.len() - 1], Open { kind: .Page })
+    stack.truncate(stack.len() - 1)
+    let top = stack.len() - 1
+    match done.kind {
+        .Entry => stack[top].items.push(Entry { nodes: done.nodes }),
+        .Items => stack[top].nodes.push(.Items { first: done.first, items: done.items }),
+        .Quote => stack[top].nodes.push(.Quote(done.nodes)),
+        .Page => {},
+    }
+}
+
+priv fn read_block(batch: md.Batch, i: u64, mut inlines: md.Inlines, mut stack: Vec<Open>, mut skipped: Vec<OpenKind>) {
+    let node: Node = match batch.events[i] {
+        .Quote { count } => {
+            for _k in 0..count { open(mut stack, mut skipped, .Quote, .None) }
+            return
+        },
+        .EndQuote { count } => {
+            for _k in 0..count { close(mut stack, mut skipped) }
+            return
+        },
+        .Item { kind, position, task } => {
+            if position is .First { .. } {
+                let first: Option<u64> = if kind is .Ordered { start } { .Some(start) } else { .None }
+                open(mut stack, mut skipped, .Items, first)
+            }
+            open(mut stack, mut skipped, .Entry, .None)
+            // Rich knows no task lists and shows the box as text.
+            let box: str = match task { .None => "", .Unchecked => "[ ] ", .Checked => "[x] " }
+            if box.len() > 0 && skipped.len() == 0 { stack[stack.len() - 1].nodes.push(.Para(plain(box))) }
+            return
+        },
+        .EndItem => {
+            close(mut stack, mut skipped)
+            return
+        },
+        .EndList { count, .. } => {
+            for _k in 0..count {
+                close(mut stack, mut skipped)
+                close(mut stack, mut skipped)
+            }
+            return
+        },
+        .Heading { level, text } => .Heading { level, text: inline_text(text.slice(batch.text), mut inlines, heading_style(level)) },
+        .Para { text, .. } => {
+            let t = inline_text(text.slice(batch.text), mut inlines, PLAIN)
+            // A task box waits for the text of its item.
+            let top = stack.len() - 1
+            if stack[top].kind == .Entry && stack[top].nodes.len() == 1 {
+                let box = match stack[top].nodes[0] { .Para(p) => p.string(), _ => "" }
+                if box == "[ ] " || box == "[x] " {
+                    let joined = plain(box)
+                    joined.join(t)
+                    stack[top].nodes = [.Para(joined)]
+                    return
+                }
+            }
+            .Para(t)
+        },
+        .Rule => .Rule,
+        .Code { info, text } => {
+            let words = words_of(std.text.from_utf8_lossy(info.slice(batch.text)))
+            .Code { lang: if words.len() > 0 { words[0].clone() } else { "" }, text: std.text.from_utf8_lossy(text.slice(batch.text)) }
+        },
+        .Raw { .. } => .Nothing,
+        .Table { text, layout } => read_table(batch, text.slice(batch.text), layout, mut inlines),
+    }
+    stack[stack.len() - 1].nodes.push(node)
+}
+
+priv fn read_table(batch: md.Batch, text: [u8], layout: md.TableLayout, mut inlines: md.Inlines) -> Node {
+    let heads: Vec<Text> = []
+    let aligns: Vec<md.Align> = []
+    for k in layout.start..layout.end {
+        if k >= batch.columns.len { break }
+        let c = batch.columns[k]
+        let name = cell_text(c.cell.slice(text), mut inlines, PLAIN)
+        for p in mut name.pieces { p.style = Style { fg: .Ansi(6), bg: p.style.bg, attrs: p.style.attrs & ~BOLD } }
+        heads.push(name)
+        aligns.push(c.align)
+    }
+    let rows: Vec<GridRow> = []
+    let at = layout.body
+    while at < text.len {
+        let end = std.bytes.find_byte(text, at, text.len, 10)
+        if end > at {
+            let spans: Vec<md.Span> = []
+            let line = text[at..end]
+            md.split_table_row(line, mut spans)
+            let cells: Vec<Text> = []
+            for k in 0..heads.len() { cells.push(if k < spans.len() { cell_text(spans[k].slice(line), mut inlines, PLAIN) } else { Text {} }) }
+            rows.push(GridRow { cells })
+        }
+        at = end + 1
+    }
+    .Grid { heads, aligns, rows }
+}
+
+priv fn heading_style(level: u64) -> Style {
+    match level {
+        1 => Style { attrs: BOLD | UNDERLINE },
+        2 => Style { fg: .Ansi(5), attrs: UNDERLINE },
+        3 => Style { fg: .Ansi(5), attrs: BOLD },
+        4 => Style { fg: .Ansi(5), attrs: ITALIC },
+        5 => Style { attrs: ITALIC },
+        _ => FAINT,
+    }
+}
+
+/// Text being built from inline events, with the styles that are open.
+priv struct Inliner { text: Text = Text {}, styles: Vec<Style>, link: str = "", picture: bool = false }
+
+priv fn Inliner.add(mut n: Inliner, bytes: [u8], style: Style) {
+    let s = std.text.from_utf8_lossy(bytes)
+    if n.link.len() == 0 { n.text.push(s, style) } else { n.text.pieces.push(Piece { text: s, style, link: n.link.clone() }) }
+}
+
+priv fn Inliner.on(mut n: Inliner, ev: md.Inline) {
+    let now = n.styles[n.styles.len() - 1]
+    match ev {
+        .Text { text } => n.add(text, now),
+        .Code { text } => n.add(text, Style { fg: .Ansi(6), bg: .Ansi(0), attrs: BOLD }.over(now)),
+        .Autolink { text, .. } => n.add(text, now),
+        .Html { .. } => {},
+        .Open { tag } => {
+            let attrs = match tag { .Em => ITALIC, .Strong => BOLD, .Del => STRIKE }
+            n.styles.push(Style { attrs }.over(now))
+        },
+        .Close { .. } => { if n.styles.len() > 1 { n.styles.truncate(n.styles.len() - 1) } },
+        .Link { dest, .. } => {
+            n.styles.push(Style { fg: .Ansi(4), attrs: UNDERLINE }.over(now))
+            n.link = std.text.from_utf8_lossy(dest)
+        },
+        .EndLink => {
+            if n.styles.len() > 1 { n.styles.truncate(n.styles.len() - 1) }
+            n.link = ""
+        },
+        .Image { .. } => n.text.push("🌆 ", now),
+        .EndImage => n.text.push(" ", now),
+        .Break { kind } => n.text.push(if kind == .Hard { "\n" } else { " " }, now),
+    }
+}
+
+priv fn inline_text(bytes: [u8], mut inlines: md.Inlines, base: Style) -> Text {
+    let n = Inliner { styles: [base] }
+    inlines.parse(bytes, { ev => n.on(ev) })
+    n.text
+}
+
+priv fn cell_text(bytes: [u8], mut inlines: md.Inlines, base: Style) -> Text {
+    let n = Inliner { styles: [base] }
+    inlines.parse_cell(bytes, { ev => n.on(ev) })
+    n.text
+}
+
+// ---------------------------------------------------------------- layout
+
+priv fn node_rows(n: Node, width: u64, diagrams: bool) -> Vec<Text> {
+    let room = std.num.max(width, 1)
+    match n {
+        .Para(t) => t.wrap(room),
+        .Heading { level, text } => {
+            let rows = text.wrap(room)
+            if level != 1 { return rows }
+            rows.map({ r => center(r, room) })
+        },
+        .Quote(nodes) => {
+            let bar = Style { fg: .Ansi(5) }
+            let out: Vec<Text> = []
+            for r in all_rows(nodes, if room > 4 { room - 4 } else { 1 }, diagrams) {
+                let row = styled("▌ ", bar)
+                row.join(r.clone().under(bar))
+                out.push(row)
+            }
+            out
+        },
+        .Items { first, items } => list_rows(first, items, room, diagrams),
+        .Code { lang, text } => if diagrams && lang.lower() == "mermaid" { diagram_rows(text, room) } else { code_rows(lang, text, room) },
+        .Rule => [styled("-".repeat(room), FAINT), Text {}],
+        .Grid { heads, aligns, rows } => grid_rows(heads, aligns, rows, room),
+        .Nothing => [],
+    }
+}
+
+priv fn all_rows(nodes: Vec<Node>, width: u64, diagrams: bool) -> Vec<Text> {
+    let out: Vec<Text> = []
+    for n in nodes { out.append_move(node_rows(n, width, diagrams)) }
+    out
+}
+
+priv fn center(t: Text, width: u64) -> Text {
+    let row = plain(spaces((width - std.num.min(t.width(), width)) / 2))
+    row.join(t)
+    row
+}
+
+priv fn list_rows(first: Option<u64>, items: Vec<Entry>, width: u64, diagrams: bool) -> Vec<Text> {
+    let out: Vec<Text> = []
+    let number: u64 = first ?? 0
+    let margin: u64 = if first.is_some() { "${number.saturating_add(items.len())}".len() + 2 } else { 3 }
+    for item in items {
+        let mark = if first.is_some() { styled("${pad_left("$number", margin - 1)} ", Style { fg: .Ansi(6) }) } else { styled(" • ", Style { attrs: BOLD }) }
+        let rows = all_rows(item.nodes, if width > margin { width - margin } else { 1 }, diagrams)
+        for k in 0..std.num.max(rows.len(), 1) {
+            let row = if k == 0 { mark.clone() } else { plain(spaces(margin)) }
+            if k < rows.len() { row.join(rows[k]) }
+            out.push(row)
+        }
+        number = number.saturating_add(1)
+    }
+    out
+}
+
+/// Takes `excess` cells away from the columns `may` allows, evenly, each losing at most `most`.
+priv fn shrink(mut widths: Vec<u64>, excess: u64, may: Vec<bool>, most: Vec<u64>) {
+    let shares: u64 = 0
+    for i in 0..widths.len() { if may[i] && most[i] > 0 { shares += 1 } }
+    let left = excess
+    for i in 0..widths.len() {
+        if !may[i] || most[i] == 0 || shares == 0 { continue }
+        let take = std.num.min(std.num.min(most[i], half_even(left, shares)), widths[i])
+        widths[i] -= take
+        left -= std.num.min(take, left)
+        shares -= 1
+    }
+}
+
+priv fn sum(v: Vec<u64>) -> u64 {
+    let n: u64 = 0
+    for x in v { n += x }
+    n
+}
+
+/// Narrows the widest columns first until the table fits.
+priv fn fit_columns(mut widths: Vec<u64>, room: u64) {
+    while sum(widths) > room {
+        let widest: u64 = 0
+        let second: u64 = 0
+        for w in widths { widest = std.num.max(widest, w) }
+        for w in widths { if w != widest { second = std.num.max(second, w) } }
+        if widest == second || widest <= 1 { break }
+        let excess = sum(widths) - room
+        let step = std.num.min(excess, widest - second)
+        shrink(mut widths, excess, widths.map({ w => w == widest }), widths.map({ _ => step }))
+        if step == 0 { break }
+    }
+    if sum(widths) > room { shrink(mut widths, sum(widths) - room, widths.map({ _ => true }), widths.clone()) }
+}
+
+priv fn grid_rows(heads: Vec<Text>, aligns: Vec<md.Align>, rows: Vec<GridRow>, width: u64) -> Vec<Text> {
+    let n = heads.len()
+    if n == 0 { return [] }
+    // Every column but the last has a space after it, and one more stands between columns.
+    let widths: Vec<u64> = []
+    for k in 0..n {
+        let w = widest_line(heads[k])
+        for r in rows { w = std.num.max(w, widest_line(r.cells[k])) }
+        widths.push(w + if k + 1 < n { 1 } else { 0 })
+    }
+    let extra = n + 1
+    fit_columns(mut widths, if width > extra { width - extra } else { 1 })
+    let out: Vec<Text> = [Text {}]
+    push_grid_row(mut out, heads, aligns, widths)
+    let total = sum(widths) + n - 1
+    out.push(styled(" ${"─".repeat(total)} ", Style { fg: .Ansi(6) }))
+    for r in rows { push_grid_row(mut out, r.cells, aligns, widths) }
+    out.push(Text {})
+    out
+}
+
+priv fn widest_line(t: Text) -> u64 {
+    let w: u64 = 0
+    for l in t.split_lines() { w = std.num.max(w, l.width()) }
+    w
+}
+
+priv fn push_grid_row(mut out: Vec<Text>, cells: Vec<Text>, aligns: Vec<md.Align>, widths: Vec<u64>) {
+    let columns: Vec<GridRow> = []
+    let height: u64 = 1
+    let n = cells.len()
+    for k in 0..n {
+        let gap: u64 = if k + 1 < n { 1 } else { 0 }
+        let lines = cells[k].wrap(if widths[k] > gap { widths[k] - gap } else { 1 })
+        height = std.num.max(height, lines.len())
+        columns.push(GridRow { cells: lines })
+    }
+    for y in 0..height {
+        let row = plain(" ")
+        for k in 0..n {
+            let gap: u64 = if k + 1 < n { 1 } else { 0 }
+            let room = if widths[k] > gap { widths[k] - gap } else { 0 }
+            let piece = if y < columns[k].cells.len() { columns[k].cells[y].clone() } else { Text {} }
+            let spare = room - std.num.min(piece.width(), room)
+            let before = match aligns[k] { .Right => spare, .Center => spare / 2, _ => 0 }
+            row.push(spaces(before))
+            row.join(piece)
+            row.push(spaces(spare - before + if k + 1 < n { 2 } else { 1 }))
+        }
+        out.push(row)
+    }
+}

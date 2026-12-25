@@ -1,0 +1,64 @@
+/// Selection and scrolling shared by every list on screen.
+namespace cli
+
+@derive(Copy, Eq, Show) pub struct ListCursor { index: u64 = 0, scroll: u64 = 0 }
+
+pub fn ListCursor.select(mut c: ListCursor, index: u64, count: u64) {
+    c.index = if count == 0 { 0 } else { std.num.min(index, count - 1) }
+}
+
+pub fn ListCursor.up(mut c: ListCursor, by: u64, count: u64) { c.select(c.index.saturating_sub(by), count) }
+pub fn ListCursor.down(mut c: ListCursor, by: u64, count: u64) { c.select(c.index.saturating_add(by), count) }
+
+/// Keeps the selected row on screen. The answer is the range of rows to draw.
+pub fn ListCursor.window(mut c: ListCursor, count: u64, rows: u64) -> (u64, u64) {
+    let room = std.num.max(rows, 1)
+    c.select(c.index, count)
+    c.scroll = std.num.min(c.scroll, count.saturating_sub(room))
+    if c.index < c.scroll { c.scroll = c.index }
+    if c.index >= c.scroll + room { c.scroll = c.index + 1 - room }
+    (c.scroll, std.num.min(c.scroll + room, count))
+}
+
+/// Moves for the keys every list shares. False when `key` is not one of them.
+pub fn ListCursor.key(mut c: ListCursor, key: str, count: u64, page: u64) -> bool {
+    let k: view str = key[0..key.len()]
+    match k {
+        "down" | "j" => c.down(1, count),
+        "up" | "k" => c.up(1, count),
+        "pagedown" => c.down(page, count),
+        "pageup" => c.up(page, count),
+        "home" => c.select(0, count),
+        "end" => c.select(count, count),
+        _ => return false,
+    }
+    true
+}
+
+/// `s` in exactly `width` cells, with `...` at the end when it is longer.
+pub fn fit_cell(s: str, width: u64) -> str {
+    if cells(s) <= width { return pad(s, width) }
+    if width <= 3 { return pad(cut(s, width), width) }
+    pad("${cut(s, width - 3)}...", width)
+}
+
+/// Like `fit_cell`, but keeps both ends and cuts the middle.
+pub fn fit_middle(s: str, width: u64) -> str {
+    if cells(s) <= width || width <= 3 { return cut(s, width) }
+    let right = std.num.max((width - 3) / 2, 1)
+    let left = width - 3 - right
+    "${cut(s, left)}...${last_cells(s, right)}"
+}
+
+/// The end of `s` that fits `width` cells.
+pub fn last_cells(s: str, width: u64) -> str {
+    let at = s.len()
+    let used: u64 = 0
+    while at > 0 {
+        let from = std.text.prev_grapheme(s, at)
+        used += std.text.str_width_range(s, from, at)
+        if used > width { break }
+        at = from
+    }
+    s[at..].clone()
+}

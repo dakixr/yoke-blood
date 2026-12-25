@@ -1,0 +1,156 @@
+/// Builds the menus from what the backend reports.
+namespace cli
+
+priv const MOVE_KEYS: str = "Use Up/Down or j/k"
+
+pub fn model_menu(models: Vec<Model>, session: SessionInfo) -> Menu {
+    let cells: Vec<Vec<str>> = []
+    for m in models { cells.push(["  ", m.provider.clone(), m.id.clone(), "${m.context}", std.text.join(m.efforts, ", ")]) }
+    let cols = Columns.of(["  ", "Provider", "Model", "Context", "Thinking"], cells, [0, 0, 0, 0, 42], 3)
+    let rows: Vec<MenuRow> = []
+    for i in 0..models.len() {
+        let star: str = if models[i].provider == session.provider && models[i].id == session.model { "*" } else { " " }
+        let rest = cols.row(cells[i])[2..].clone()
+        rows.push(MenuRow { text: " $star$rest", selected: ">$star$rest", key: "$i" })
+    }
+    Menu {
+        purpose: .SwitchModel, title: "Switch model:", subtitle: "Current model is marked with `*`.", header: cols.header(), rows,
+        footer: "$MOVE_KEYS, PgUp/PgDn, Home/End, Enter to switch, q to cancel.",
+    }
+}
+
+/// One row for each capability, and one for each tool without one.
+pub fn tool_menu(tools: Vec<Tool>) -> Menu {
+    let groups: Vec<ToolGroup> = tool_groups(tools)
+    let cells: Vec<Vec<str>> = []
+    for g in groups { cells.push(["", g.name.clone(), g.source.clone(), g.path.clone()]) }
+    let cols = Columns.of(["On  ", "Target", "Source", "Location"], cells, [0, 0, 0, 50])
+    let rows: Vec<MenuRow> = []
+    let marked: Vec<bool> = []
+    for i in 0..groups.len() {
+        let line = cells[i].clone()
+        if line[3].len() > 50 { line[3] = "...${last_cells(line[3], 47)}" }
+        // The menu puts the three cells of `[x]` in front.
+        rows.push(MenuRow { text: cols.row(line)[3..].clone(), key: groups[i].name.clone() })
+        marked.push(groups[i].on)
+    }
+    Menu {
+        purpose: .PickTools, title: "Toggle tools for this run:", subtitle: "Session-only changes. Nothing is written to config.",
+        header: cols.header(), rows, many: true, marked, footer: "Space toggles, a enables all, d disables all, Enter applies, q cancels.",
+    }
+}
+
+pub struct ToolGroup { name: str, source: str, path: str, on: bool = false, tools: Vec<str> = [] }
+
+pub fn tool_groups(tools: Vec<Tool>) -> Vec<ToolGroup> {
+    let caps: Vec<ToolGroup> = []
+    let singles: Vec<ToolGroup> = []
+    for t in tools {
+        let path: str = if t.path.len() > 0 { t.path.clone() } else { "builtin" }
+        if t.source == "default" && t.capability.len() > 0 {
+            let at = caps.len()
+            for i in 0..caps.len() { if caps[i].name == t.capability { at = i } }
+            if at == caps.len() { caps.push(ToolGroup { name: t.capability.clone(), source: t.source.clone(), path }) }
+            caps[at].tools.push(t.name.clone())
+            caps[at].on = caps[at].on || t.enabled
+        } else {
+            singles.push(ToolGroup { name: t.name.clone(), source: t.source.clone(), path, on: t.enabled, tools: [t.name.clone()] })
+        }
+    }
+    caps.sort_by({ a, b => a.name.cmp(b.name) })
+    singles.sort_by({ a, b => a.name.cmp(b.name) })
+    caps.append_move(singles)
+    caps
+}
+
+/// A short list drawn under the output.
+priv fn list_menu(purpose: Purpose, title: str, subtitle: str, items: Vec<(str, str, str)>, footer: str) -> Menu {
+    let rows: Vec<MenuRow> = []
+    for i in items {
+        let text: str = if i.2.len() > 0 { "${i.1} - ${i.2}" } else { i.1.clone() }
+        rows.push(MenuRow { text: "  $text", selected: "> $text", key: i.0.clone() })
+    }
+    Menu { purpose: purpose.clone(), title: title.clone(), subtitle: subtitle.clone(), rows, footer: footer.clone(), full: false }
+}
+
+pub fn tool_scope_menu(on: Vec<str>, off: Vec<str>, root: str, home: str) -> Menu {
+    let items: Vec<(str, str, str)> = [("session", "This session", "Current behavior; nothing is written to config.")]
+    if root != home { items.push(("repo", "This root path", "Write $root/.yoke/config.json")) }
+    items.push(("global", "Globally", "Write $home/.yoke/config.json"))
+    list_menu(.ToolScope { on: on.clone(), off: off.clone() }, "Apply tool changes where?", "Choose whether to keep changes temporary or persist them.", items, "$MOVE_KEYS, Enter to choose, q to cancel.")
+}
+
+pub fn mcp_menu(servers: Vec<McpServer>) -> Menu {
+    let cells: Vec<Vec<str>> = []
+    for s in servers { cells.push([if s.enabled { "[x]" } else { "[ ]" }, s.name.clone(), s.transport.clone(), s.source.clone()]) }
+    let cols = Columns.of(["On  ", "Server", "Transport", "Source"], cells, [0, 0, 0, 0])
+    let rows: Vec<MenuRow> = []
+    for i in 0..servers.len() { rows.push(MenuRow { text: cols.row(cells[i]), key: servers[i].name.clone() }) }
+    Menu {
+        purpose: .McpServer, title: "MCP servers:", subtitle: "Select a server to toggle or inspect its tools.", header: cols.header(), rows,
+        footer: "$MOVE_KEYS, Enter for actions, q to close.",
+    }
+}
+
+pub fn mcp_action_menu(s: McpServer) -> Menu {
+    let verb: str = if s.enabled { "Disable" } else { "Enable" }
+    list_menu(.McpAction { server: s.name.clone() }, "MCP server: ${s.name}", "Choose what to change.", [
+        ("tools", "Drill into tools", "List this MCP's tools and toggle them individually."),
+        ("session", "$verb for this session", "Temporary; nothing is written to config."),
+        ("repo", "$verb for this repo", "Write the workspace .yoke/mcp.json file."),
+        ("global", "$verb globally", "Write the ~/.yoke/mcp.json file."),
+    ], "$MOVE_KEYS, Enter to choose, q to go back.")
+}
+
+pub fn mcp_tool_menu(s: McpServer) -> Menu {
+    let cells: Vec<Vec<str>> = []
+    for t in s.tools { cells.push([if t.enabled { "[x]" } else { "[ ]" }, t.name.clone(), one_line(t.description)]) }
+    let cols = Columns.of(["On  ", "Tool", "Description"], cells, [0, 0, 80])
+    let rows: Vec<MenuRow> = []
+    for i in 0..s.tools.len() { rows.push(MenuRow { text: cols.row(cells[i]), key: s.tools[i].name.clone() }) }
+    Menu {
+        purpose: .McpTool { server: s.name.clone() }, title: "MCP tools: ${s.name}", subtitle: "Select a tool to enable/disable it for a scope.",
+        header: cols.header(), rows, footer: "$MOVE_KEYS, Enter for scopes, q to go back.",
+    }
+}
+
+pub fn mcp_scope_menu(server: str, tool: str, root: str, home: str) -> Menu {
+    list_menu(.McpToolScope { server: server.clone(), tool: tool.clone() }, "Apply MCP change where?", "Choose whether to keep changes temporary or persist them.", [
+        ("session", "This session", "Temporary; nothing is written to config."),
+        ("repo", "This repo", "Write $root/.yoke/mcp.json"),
+        ("global", "Globally", "Write $home/.yoke/mcp.json"),
+    ], "$MOVE_KEYS, Enter to choose, q to cancel.")
+}
+
+pub fn branch_menu(entry: str) -> Menu {
+    let m = list_menu(.BranchSummary { entry: entry.clone() }, "Branch Summary", "Choose whether to summarize the branch you are leaving.", [
+        ("none", "No summary", ""), ("plain", "Summarize", ""), ("custom", "Summarize with custom instructions", ""),
+    ], "enter select · esc returns to tree")
+    // This one has no marker.
+    for r in mut m.rows {
+        r.text = r.text[2..].clone()
+        r.selected = ""
+    }
+    m
+}
+
+pub fn permission_menu(r: PermissionRequest) -> Menu {
+    let about = if r.tool.len() > 0 { "${r.message}\n${r.tool}" } else { r.message.clone() }
+    list_menu(.Permission { id: r.id.clone() }, "Allow ${r.permission}?", about, [("allow", "Allow", ""), ("deny", "Deny", "")], "$MOVE_KEYS, Enter to choose, q to deny.")
+}
+
+pub fn question_menu(q: QuestionRequest) -> Menu {
+    let items: Vec<(str, str, str)> = []
+    for o in q.options { items.push((o.clone(), o.clone(), "")) }
+    let m = list_menu(.Question { id: q.id.clone(), multiple: q.multiple }, q.question, "", items, "$MOVE_KEYS, Enter to answer, q to decline.")
+    if q.multiple {
+        m.many = true
+        m.marked = Vec.filled(m.rows.len(), false)
+        for r in mut m.rows {
+            r.text = " ${r.key}"
+            r.selected = ""
+        }
+        m.footer = "Space marks, Enter answers, q declines."
+    }
+    m
+}

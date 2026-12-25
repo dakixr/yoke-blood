@@ -1,0 +1,174 @@
+/// Label text: quotes, entities, HTML tags, wrapping and cutting.
+namespace cli
+
+priv const WRAP_WIDTH: u64 = 24
+priv const WRAP_LINES: u64 = 4
+priv const LABEL_MAX: u64 = 28
+
+/// Drops control characters other than tab, line feed and carriage return.
+priv fn without_controls(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() { if !(c < 9 || c == 11 || c == 12 || (c > 13 && c < 32) || (c >= 127 && c <= 159)) { out.push_scalar(c) } }
+    out
+}
+
+priv const NAMED: [str; 10] = ["lt", "<", "gt", ">", "amp", "&", "quot", "\"", "apos", "'"]
+
+priv fn entity(body: str) -> Option<str> {
+    for i in 0..5 { if NAMED[i * 2] == body { return .Some(NAMED[i * 2 + 1].clone()) } }
+    if !body.starts_with("#") { return .None }
+    let digits = body[1..].clone()
+    let base: u32 = 10
+    if digits.starts_with("x") || digits.starts_with("X") {
+        digits = digits[1..].clone()
+        base = 16
+    }
+    if digits.len() == 0 || digits.len() > 8 { return .None }
+    let n: u32 = 0
+    let b: [u8] = digits
+    for c in b {
+        let .Some(v) = hex(c) else { return .None }
+        if v.to_u32() >= base || n > 0x10ffff { return .None }
+        n = n * base + v.to_u32()
+    }
+    if n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff) || n < 32 || (n >= 127 && n <= 159) { return .None }
+    .Some(std.text.from_scalar(n))
+}
+
+priv fn decode_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out: str = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        if c.c == '&' {
+            let window = first_chars(s[at + 1..], 10)
+            if (try window.find(";")).ok() is .Some(semi) {
+                if entity(window[0..semi]) is .Some(text) {
+                    out.push(text)
+                    at += semi + 2
+                    continue
+                }
+            }
+        }
+        out.push_scalar(c.c)
+        at += c.len
+    }
+    out
+}
+
+priv fn is_word(s: str) -> bool {
+    for c in s.chars() { return std.text.is_alphanumeric(c) }
+    false
+}
+
+priv fn strip_marks(s: str) -> str {
+    let text = s.replace("`", "").replace("**", "").replace("__", "")
+    let out: str = ""
+    let before: str = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let one = text[at..at + c.len].clone()
+        at += c.len
+        let inside = is_word(before) && is_word(text[at..])
+        before = one.clone()
+        if (one == "*" || one == "_") && !inside { continue }
+        out.push(one)
+    }
+    out.trim()
+}
+
+priv const FORMAT_TAGS: [str; 25] = [
+    "b", "strong", "i", "em", "u", "s", "strike", "del", "ins", "mark", "small", "big", "sub", "sup", "code", "kbd", "samp", "var", "tt", "span", "font", "q",
+    "abbr", "cite", "pre",
+]
+
+/// The name of the tag that starts at `at`, and where it ends.
+priv fn tag_at(s: str, at: u64) -> Option<(str, u64)> {
+    let b: [u8] = s
+    let i = at + 1
+    if i < b.len && b[i] == '/' { i += 1 }
+    let from = i
+    while i < b.len && std.text.is_ascii_alnum(b[i]) { i += 1 }
+    if i == from { return .None }
+    let name = s[from..i].lower()
+    while i < b.len && b[i] != '>' {
+        if b[i] == '<' { return .None }
+        i += 1
+    }
+    if i < b.len { .Some((name, i + 1)) } else { .None }
+}
+
+priv fn strip_tags(s: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        if c.c == '<' {
+            if tag_at(s, at) is .Some(t) {
+                if t.0 == "br" || one_of(FORMAT_TAGS, t.0) {
+                    if t.0 == "br" { out.push(" ") }
+                    at = t.1
+                    continue
+                }
+            }
+        }
+        out.push_scalar(c.c)
+        at += c.len
+    }
+    out
+}
+
+priv fn unwrap_marks(s: str, mark: str) -> Option<str> {
+    if s.len() >= 2 && s.starts_with(mark) && s.ends_with(mark) { .Some(s[1..s.len() - 1].clone()) } else { .None }
+}
+
+priv fn clean_label(raw: str) -> str {
+    let s = strip_tags(raw.trim()).trim()
+    let bare = (unwrap_marks(s, "\"") ?? (unwrap_marks(s, "'") ?? s)).trim()
+    decode_entities(match unwrap_marks(bare, "`") { .Some(md) => strip_marks(md.trim()), .None => bare.clone() })
+}
+
+/// Wraps a label at words, and long words after `_`, `-`, `.` or `/`.
+priv fn wrap_label(label: str, width: u64, most: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let now: str = ""
+    for word in words_of(label) {
+        if cells(word) > width {
+            if now.len() > 0 { lines.push(now) }
+            let chunk: str = ""
+            let at: u64 = 0
+            while at < word.len() {
+                let next = std.text.next_grapheme(word, at)
+                let g = word[at..next].clone()
+                if cells(chunk) + cells(g) > width && chunk.len() > 0 {
+                    let cut_at: u64 = 0
+                    for i in 0..chunk.len() { if "_-./".contains(std.text.from_scalar(chunk.byte(i).to_u32())) && chunk.byte(i) < 128 { cut_at = i + 1 } }
+                    if cut_at == 0 { cut_at = chunk.len() }
+                    lines.push(chunk[0..cut_at].clone())
+                    chunk = chunk[cut_at..].clone()
+                }
+                chunk.push(g)
+                at = next
+            }
+            now = chunk
+        } else if now.len() == 0 {
+            now = word.clone()
+        } else if cells(now) + 1 + cells(word) <= width {
+            now.push(" ")
+            now.push(word)
+        } else {
+            lines.push(now)
+            now = word.clone()
+        }
+    }
+    if now.len() > 0 || lines.len() == 0 { lines.push(now) }
+    if lines.len() > most {
+        lines.truncate(most)
+        lines[most - 1] = "${cut(lines[most - 1], std.num.max(width - 1, 1))}…"
+    }
+    lines
+}
+
+priv fn fit_label(label: str, room: u64) -> str { if cells(label) <= room { label.clone() } else { "${cut(label, room.saturating_sub(1))}…" } }

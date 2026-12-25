@@ -1,0 +1,181 @@
+/// Finished output: the things that go to the terminal's scrollback, and how each is drawn.
+namespace cli
+
+pub enum Block {
+    User(str),
+    /// An answer or a comment from the assistant, as Markdown.
+    Agent(str),
+    Tool { text: str, failed: bool },
+    Error(str),
+    Notice(str),
+    Warning(str),
+    /// The "Worked for" line and other faint remarks.
+    Remark(str),
+    Divider,
+    Rows(Vec<Text>),
+    Bell,
+}
+
+pub fn Block.rows(b: Block, width: u64, diagrams: bool) -> Vec<Text> {
+    let room = std.num.max(width, 1)
+    match b {
+        .User(s) => user_rows(s, room),
+        .Agent(s) => {
+            let out: Vec<Text> = [Text {}]
+            let body = s.trim_end()
+            out.append_move(markdown_rows(if body.len() == 0 { "(empty)" } else { body }, room, diagrams))
+            out.push(Text {})
+            out
+        },
+        .Tool { text, failed } => styled(text, if failed { RED } else { FAINT }).wrap(room),
+        .Error(s) => {
+            let out: Vec<Text> = [Text {}, rule("error", RED, room)]
+            out.append_move(labelled("error", Style { fg: .Ansi(1), attrs: BOLD }, s, room))
+            out
+        },
+        .Notice(s) => labelled("note", Style { fg: .Ansi(3), attrs: BOLD }, s, room),
+        .Warning(s) => labelled("warning", Style { fg: AMBER, attrs: BOLD }, s, room),
+        .Remark(s) => styled(s, FAINT).wrap(room),
+        .Divider => [styled("─".repeat(room), FAINT)],
+        .Rows(rows) => rows.map({ r => r.fit(room) }),
+        .Bell => [],
+    }
+}
+
+priv fn labelled(label: str, style: Style, s: str, width: u64) -> Vec<Text> {
+    let t = styled(label, style)
+    t.push(" $s")
+    t.wrap(width)
+}
+
+priv fn rule(label: str, style: Style, width: u64) -> Text {
+    let side = (width - std.num.min(cells(label), width)) / 2
+    let left = if side > 1 { side - 1 } else { 0 }
+    styled("${"─".repeat(left)} $label ${"─".repeat(width)}", style).fit(width)
+}
+
+/// A prompt on its own background, the full width of the screen.
+priv fn user_rows(s: str, width: u64) -> Vec<Text> {
+    let look = Style { fg: .Ansi(15), bg: .Rgb(0x41454c), attrs: BOLD }
+    let blank = styled(spaces(width), look)
+    let out: Vec<Text> = [blank.clone()]
+    for line in plain(s.trim_end()).split_lines() {
+        for r in line.wrap(width) { out.push(styled(pad(r.string(), width), look)) }
+    }
+    out.push(blank)
+    out
+}
+
+/// The same block for output that is not a terminal: no styles and no wrapping.
+pub fn Block.plain_text(b: Block) -> str {
+    match b {
+        .User(s) => "---\nuser:\n${s.trim_end()}\n---\n",
+        .Agent(s) => "\n${s.trim_end()}\n\n",
+        .Tool { text, .. } => "$text\n",
+        .Error(s) => "Error: $s\n",
+        .Notice(s) => "note $s\n",
+        .Warning(s) => " warn $s\n",
+        .Remark(s) => "$s\n",
+        .Divider => "---\n",
+        .Rows(rows) => {
+            let out: str = ""
+            for r in rows {
+                out.push(r.string().trim_end())
+                out.push("\n")
+            }
+            out
+        },
+        .Bell => "\x07",
+    }
+}
+
+// ---------------------------------------------------------------- tool lines
+
+/// `name key="value" ...`, short enough for a line or three.
+pub fn tool_line(name: str, arguments: str) -> str {
+    let shown = arguments_line(arguments)
+    if shown.len() == 0 { name.clone() } else { "$name $shown" }
+}
+
+pub fn arguments_line(arguments: str) -> str {
+    let parts: Vec<str> = []
+    if (try std.json.Value.parse(arguments)).ok() is .Some(v) {
+        if v is .Object { keys, values } {
+            for i in 0..keys.len() { parts.push("${keys[i]}=${argument_value(values[i])}") }
+        }
+    }
+    if parts.len() == 0 { shorten(arguments, 160) } else { shorten(std.text.join(parts, " "), 220) }
+}
+
+priv fn argument_value(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) {
+        let out = std.bytes.Bytes.new()
+        std.json.push_str_with(mut out, shorten(s, 72), std.json.PutStrOptions { escape_non_ascii: true })
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    shorten(v.encode(), 72)
+}
+
+/// The line that says why a tool failed.
+pub fn tool_error_line(result: str) -> str {
+    if (try std.json.Value.parse(result)).ok() is .Some(v) {
+        if v.get_view("error") is .Some(e) {
+            if e.as_str() is .Some(s) { if s.trim().len() > 0 { return shorten(s, 120) } }
+        }
+    }
+    "The tool returned an error."
+}
+
+pub fn compaction_line(c: Compaction) -> str {
+    let what: str = match c.reason[0..c.reason.len()] {
+        "threshold" => "auto context compaction",
+        "overflow_retry" => "context overflow retry compaction",
+        _ => "context compaction",
+    }
+    if c.before == 0 { what } else { "$what (from ${count_text(c.before)} tokens to ${count_text(c.after)} tokens)" }
+}
+
+/// A saved conversation as blocks.
+pub fn history_blocks(messages: Vec<Message>) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let divide = false
+    let in_tools = false
+    for m in messages {
+        match m.kind {
+            .Interrupted => {
+                out.push(.Remark("Interrupted"))
+                divide = false
+                in_tools = false
+            },
+            .User => {
+                out.push(.User(m.text.clone()))
+                divide = false
+                in_tools = false
+            },
+            .Assistant | .Commentary => {
+                let comment = m.kind == .Commentary
+                if m.calls.len() > 0 || comment { divide = true }
+                if comment && m.text.len() > 0 { out.push(.Agent(m.text.clone())) }
+                if m.calls.len() > 0 {
+                    if !in_tools && !comment { out.push(.Tool { text: "", failed: false }) }
+                    for c in m.calls { out.push(.Tool { text: tool_line(c.name, c.arguments), failed: false }) }
+                    in_tools = true
+                }
+                if m.text.len() > 0 && !comment {
+                    if divide { out.push(.Divider) }
+                    out.push(.Agent(m.text.clone()))
+                    divide = false
+                    in_tools = false
+                }
+            },
+            .ToolResult => {
+                if (try std.json.Value.parse(m.text)).ok() is .Some(v) {
+                    let ok = match v.get_view("ok") { .Some(x) => x.as_bool() ?? true, .None => true }
+                    if v.is_object() && !ok { out.push(.Tool { text: tool_error_line(m.text), failed: true }) }
+                }
+                divide = true
+            },
+        }
+    }
+    out
+}

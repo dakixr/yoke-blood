@@ -1,0 +1,335 @@
+/// The multi-line prompt editor: text, cursor, history, undo and the kill buffer.
+namespace cli
+
+priv const UNDO_MAX: u64 = 200
+
+priv struct Snapshot { priv text: str, priv cursor: u64 }
+
+/// The bytes `from..to` of the text shown on one screen row.
+@derive(Copy, Eq) priv struct RowSpan { priv from: u64, priv to: u64 }
+
+pub struct Editor {
+    priv text: str = ""
+    priv cursor: u64 = 0
+    /// Earlier prompts, then the draft at the end. Edits to an entry last until the next submit.
+    priv entries: Vec<str> = []
+    priv entry: u64 = 0
+    priv history: Vec<str> = []
+    priv undo: Vec<Snapshot> = []
+    priv typing: bool = false
+    priv killed: str = ""
+    priv rows: Vec<RowSpan> = []
+    priv rows_width: u64 = 0
+    priv scroll: u64 = 0
+    /// The column that moving up and down returns to after a shorter line.
+    priv column: Option<u64> = .None
+    /// Counts edits, so slow work can tell whether the text it started from is still there.
+    priv changes: u64 = 0
+}
+
+pub fn Editor.text(e: Editor) -> view str { e.text }
+pub fn Editor.cursor(e: Editor) -> u64 { e.cursor }
+pub fn Editor.changes(e: Editor) -> u64 { e.changes }
+pub fn Editor.before(e: Editor) -> view str { e.text[0..e.cursor] }
+pub fn Editor.after(e: Editor) -> view str { e.text[e.cursor..e.text.len()] }
+pub fn Editor.history(e: Editor) -> Vec<str> { e.history.clone() }
+
+priv fn save(mut e: Editor) {
+    e.typing = false
+    if e.undo.len() >= UNDO_MAX { let _ = try e.undo.remove(0) }
+    e.undo.push(Snapshot { text: e.text.clone(), cursor: e.cursor })
+}
+
+/// Puts `s` in place of the bytes `from..to` and the cursor after it.
+priv fn splice(mut e: Editor, from: u64, to: u64, s: str) {
+    let next = std.text.with_capacity(e.text.len() + s.len())
+    next.push(e.text[0..from])
+    next.push(s)
+    next.push(e.text[to..e.text.len()])
+    e.text = next
+    e.cursor = from + s.len()
+    e.rows_width = 0
+    e.changes += 1
+    e.column = .None
+}
+
+/// Replaces everything, with the cursor at the end.
+pub fn Editor.set(mut e: Editor, s: str) {
+    save(mut e)
+    splice(mut e, 0, e.text.len(), s)
+}
+
+/// One typed character joins the undo step of the one before it.
+pub fn Editor.insert_char(mut e: Editor, s: str) {
+    if !e.typing { save(mut e) }
+    splice(mut e, e.cursor, e.cursor, s)
+    e.typing = true
+}
+
+pub fn Editor.insert(mut e: Editor, s: str) {
+    save(mut e)
+    splice(mut e, e.cursor, e.cursor, s)
+}
+
+/// Puts `s` in place of what starts at `from` and ends `beyond` bytes after the cursor.
+pub fn Editor.replace(mut e: Editor, from: u64, beyond: u64, s: str) {
+    save(mut e)
+    splice(mut e, from, e.cursor + beyond, s)
+}
+
+/// Takes the text out and remembers it in the history.
+pub fn Editor.submit(mut e: Editor) -> str {
+    let s = e.text.clone()
+    if s.len() > 0 && (e.history.len() == 0 || e.history[e.history.len() - 1] != s) { e.history.push(s.clone()) }
+    splice(mut e, 0, e.text.len(), "")
+    e.undo.clear()
+    e.typing = false
+    e.entries = []
+    s
+}
+
+pub fn Editor.undo(mut e: Editor) {
+    e.typing = false
+    if (try e.undo.pop()).ok() is .Some(s) {
+        splice(mut e, 0, e.text.len(), s.text)
+        e.cursor = s.cursor
+    }
+}
+
+// ---------------------------------------------------------------- moving
+
+priv fn prev(s: str, at: u64) -> u64 { if at == 0 { 0 } else { std.text.prev_grapheme(s, at) } }
+priv fn next(s: str, at: u64) -> u64 { if at >= s.len() { s.len() } else { std.text.next_grapheme(s, at) } }
+
+priv fn line_start(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    let i = at
+    while i > 0 && b[i - 1] != '\n' { i -= 1 }
+    i
+}
+
+priv fn line_end(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    let i = at
+    while i < b.len && b[i] != '\n' { i += 1 }
+    i
+}
+
+/// A word for Alt+B and Alt+F is letters and digits. For Ctrl+W it is anything but white space.
+priv fn in_word(s: str, at: u64, by_space: bool) -> bool {
+    let c = std.text.decode_char(s, at).c
+    if by_space { !std.text.is_whitespace(c) } else { std.text.is_alphanumeric(c) }
+}
+
+priv fn word_left(s: str, from: u64, by_space: bool) -> u64 {
+    let at = from
+    while at > 0 && !in_word(s, std.text.char_start_before(s, at), by_space) { at = std.text.char_start_before(s, at) }
+    while at > 0 && in_word(s, std.text.char_start_before(s, at), by_space) { at = std.text.char_start_before(s, at) }
+    at
+}
+
+priv fn word_right(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && !in_word(s, at, false) { at += std.text.decode_char(s, at).len }
+    while at < s.len() && in_word(s, at, false) { at += std.text.decode_char(s, at).len }
+    at
+}
+
+@derive(Copy, Eq) pub enum Move { Left, Right, LineStart, LineEnd, WordLeft, WordRight, Start, End }
+
+pub fn Editor.move_to(mut e: Editor, m: Move) {
+    e.typing = false
+    e.column = .None
+    e.cursor = match m {
+        .Left => prev(e.text, e.cursor),
+        .Right => next(e.text, e.cursor),
+        .LineStart => line_start(e.text, e.cursor),
+        .LineEnd => line_end(e.text, e.cursor),
+        .WordLeft => word_left(e.text, e.cursor, false),
+        .WordRight => word_right(e.text, e.cursor),
+        .Start => 0,
+        .End => e.text.len(),
+    }
+}
+
+/// Moves up a line, or to the previous prompt from the first line.
+pub fn Editor.up(mut e: Editor) {
+    e.typing = false
+    let here = line_start(e.text, e.cursor)
+    if here == 0 {
+        e.recall_older()
+        return
+    }
+    let column = e.column ?? cells(e.text[here..e.cursor])
+    e.column = .Some(column)
+    let above = line_start(e.text, here - 1)
+    e.cursor = above + cut(e.text[above..here - 1], column).len()
+}
+
+/// Moves down a line, or to the next prompt from the last line.
+pub fn Editor.down(mut e: Editor) {
+    e.typing = false
+    let end = line_end(e.text, e.cursor)
+    if end == e.text.len() {
+        e.recall_newer()
+        return
+    }
+    let column = e.column ?? cells(e.text[line_start(e.text, e.cursor)..e.cursor])
+    e.column = .Some(column)
+    e.cursor = end + 1 + cut(e.text[end + 1..line_end(e.text, end + 1)], column).len()
+}
+
+priv fn switch_entry(mut e: Editor, to: u64) {
+    e.entries[e.entry] = e.text.clone()
+    e.entry = to
+    let s = e.entries[to].clone()
+    splice(mut e, 0, e.text.len(), s)
+    e.undo.clear()
+}
+
+priv fn load_entries(mut e: Editor) {
+    if e.entries.len() == 0 {
+        e.entries = e.history.clone()
+        e.entries.push("")
+        e.entry = e.entries.len() - 1
+    }
+}
+
+pub fn Editor.recall_older(mut e: Editor) {
+    load_entries(mut e)
+    if e.entry > 0 { switch_entry(mut e, e.entry - 1) }
+}
+
+pub fn Editor.recall_newer(mut e: Editor) {
+    load_entries(mut e)
+    if e.entry + 1 < e.entries.len() {
+        switch_entry(mut e, e.entry + 1)
+        e.cursor = line_end(e.text, 0)
+    }
+}
+
+// ---------------------------------------------------------------- deleting
+
+@derive(Copy, Eq) pub enum Erase { Back, Forward, WordBack, WordForward, SpaceWordBack, ToLineEnd }
+
+pub fn Editor.erase(mut e: Editor, what: Erase) {
+    let at = e.cursor
+    let (from, to) = match what {
+        .Back => (prev(e.text, at), at),
+        .Forward => (at, next(e.text, at)),
+        .WordBack => (word_left(e.text, at, false), at),
+        .SpaceWordBack => (word_left(e.text, at, true), at),
+        .WordForward => (at, word_right(e.text, at)),
+        .ToLineEnd => {
+            let end = line_end(e.text, at)
+            (at, if end == at { next(e.text, at) } else { end })
+        },
+    }
+    if from == to { return }
+    if what != .Back && what != .Forward { e.killed = e.text[from..to].clone() }
+    save(mut e)
+    splice(mut e, from, to, "")
+}
+
+/// What was last cut, for pasting.
+pub fn Editor.killed_text(e: Editor) -> str { e.killed.clone() }
+
+pub fn Editor.yank(mut e: Editor) {
+    let s = e.killed.clone()
+    if s.len() > 0 { e.insert(s) }
+}
+
+/// Swaps the two characters before the cursor, or around it.
+pub fn Editor.transpose(mut e: Editor) {
+    let at = if e.cursor == line_end(e.text, e.cursor) { e.cursor } else { next(e.text, e.cursor) }
+    let b = prev(e.text, at)
+    let a = prev(e.text, b)
+    if a == b || a < line_start(e.text, b) { return }
+    let s = "${e.text[b..at]}${e.text[a..b]}"
+    save(mut e)
+    splice(mut e, a, at, s)
+}
+
+// ---------------------------------------------------------------- layout
+
+/// What the editor shows for one character: control characters as `^X`.
+priv fn shown(s: str, at: u64, end: u64) -> str {
+    let c = std.text.scalar_at(s, at)
+    if c < 32 { "^${std.text.from_scalar(c + 64)}" } else if c == 127 { "^?" } else { s[at..end].clone() }
+}
+
+priv fn push_rows(mut rows: Vec<RowSpan>, s: str, from: u64, to: u64, width: u64) {
+    let start = from
+    let at = from
+    let used: u64 = 0
+    while at < to {
+        let end = std.text.next_grapheme(s, at)
+        let w = cells(shown(s, at, end))
+        if used + w > width && at > start {
+            rows.push(RowSpan { from: start, to: at })
+            start = at
+            used = 0
+        }
+        used += w
+        at = end
+    }
+    rows.push(RowSpan { from: start, to })
+    // The cursor after a full row needs somewhere to stand.
+    if used >= width { rows.push(RowSpan { from: to, to }) }
+}
+
+priv fn lay_out(mut e: Editor, width: u64) {
+    if e.rows_width == width { return }
+    e.rows_width = width
+    let rows: Vec<RowSpan> = []
+    let at: u64 = 0
+    while true {
+        let end = line_end(e.text, at)
+        push_rows(mut rows, e.text, at, end, width)
+        if end == e.text.len() { break }
+        at = end + 1
+    }
+    e.rows = rows
+}
+
+pub struct EditorView {
+    rows: Vec<str>
+    cursor_row: u64
+    cursor_col: u64
+}
+
+/// The rows to draw when each holds `width` cells and at most `limit` fit on screen.
+pub fn Editor.view(mut e: Editor, width: u64, limit: u64) -> EditorView {
+    lay_out(mut e, std.num.max(width, 1))
+    let at: u64 = 0
+    for i in 0..e.rows.len() {
+        if e.rows[i].from <= e.cursor { at = i } else { break }
+    }
+    let room = std.num.max(limit, 1)
+    if at < e.scroll { e.scroll = at }
+    if at >= e.scroll + room { e.scroll = at + 1 - room }
+    if e.scroll + room > e.rows.len() { e.scroll = if e.rows.len() > room { e.rows.len() - room } else { 0 } }
+    let rows: Vec<str> = []
+    for i in e.scroll..std.num.min(e.rows.len(), e.scroll + room) {
+        rows.push(show_range(e.text, e.rows[i].from, e.rows[i].to))
+    }
+    EditorView { rows, cursor_row: at - e.scroll, cursor_col: cells(show_range(e.text, e.rows[at].from, e.cursor)) }
+}
+
+priv fn show_range(s: str, from: u64, to: u64) -> str {
+    let part: view str = s[from..to]
+    if !terminal.has_term_hazard(part) { return part.to_owned() }
+    let out: str = ""
+    let at = from
+    while at < to {
+        let end = std.text.next_grapheme(s, at)
+        out.push(shown(s, at, end))
+        at = end
+    }
+    out
+}
+
+pub fn Editor.row_count(mut e: Editor, width: u64) -> u64 {
+    lay_out(mut e, std.num.max(width, 1))
+    e.rows.len()
+}

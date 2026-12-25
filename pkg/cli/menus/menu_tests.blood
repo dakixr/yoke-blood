@@ -1,0 +1,38 @@
+namespace cli
+
+priv fn key(name: str) -> Press { Press { name: name.clone(), text: if name.len() == 1 { name.clone() } else { "" } } }
+priv fn text_of(rows: Vec<Text>) -> str { std.text.join(rows.map({ r => r.string() }), "\n") }
+
+priv fn sample() -> Menu {
+    model_menu([
+        Model { provider: "codex", id: "gpt", context: 400_000, efforts: ["low", "high"] },
+        Model { provider: "zai", id: "glm-5", context: 200, efforts: [] },
+    ], SessionInfo { id: "s", provider: "zai", model: "glm-5" })
+}
+
+test "the model table lines up" {
+    let m = sample()
+    let rows = m.view(80, 24).map({ r => r.string().trim_end() })
+    assert rows[2] == "    Provider  Model  Context  Thinking"
+    assert rows[5] == ">   codex     gpt     400000  low, high"
+    assert rows[6] == " *  zai       glm-5      200"
+    assert rows[8].starts_with("Showing 1-2 of 2. Use Up/Down")
+    let _ = m.press(key("down"), 24)
+    assert m.press(key("enter"), 24) is .Picked(k) && k[0] == "1"
+}
+
+test "marking rows and taking them all" {
+    let m = tool_menu([Tool { name: "read", capability: "file.read" }, Tool { name: "grep", capability: "file.read", enabled: false }, Tool { name: "x", source: "mcp" }])
+    assert m.rows.len() == 2 && m.marked == [true, true]
+    let _ = m.press(key(" "), 24)
+    assert m.press(key("enter"), 24) is .Picked(k) && k == ["x"]
+}
+
+test "a long list scrolls and never passes the screen" {
+    let c = ListCursor {}
+    assert c.window(100, 10) == (0, 10)
+    c.select(50, 100)
+    assert c.window(100, 10) == (41, 51)
+    assert c.window(3, 10) == (0, 3)
+    assert c.window(0, 10) == (0, 0)
+}

@@ -1,0 +1,1 @@
+[{"until":"Version"},{"wait":2.5},{"show":"start"},"hello wor",{"show":"typing"},{"key":"c-u"},{"key":"bs bs bs bs bs bs bs bs bs"},"/t",{"wait":0.3},{"show":"slash"},{"key":"bs bs"},"fix it",{"key":"enter"},{"wait":1.5},{"show":"running"},{"until":"End."},{"wait":0.5},{"show":"done"},"exit",{"key":"enter"},{"wait":2},{"show":"exit"}]

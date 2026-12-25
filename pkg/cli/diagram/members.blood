@@ -1,0 +1,165 @@
+/// Class and entity diagrams: boxes with members.
+namespace cli
+
+priv struct ClassOp { op: str, from: Head, to: Head, line: u8 }
+
+priv fn class_ops() -> Vec<ClassOp> {
+    [
+        ClassOp { op: "<|--", from: .Triangle, to: .None, line: SOLID }, ClassOp { op: "--|>", from: .None, to: .Triangle, line: SOLID },
+        ClassOp { op: "<|..", from: .Triangle, to: .None, line: DOTTED }, ClassOp { op: "..|>", from: .None, to: .Triangle, line: DOTTED },
+        ClassOp { op: "*--", from: .DiamondFill, to: .None, line: SOLID }, ClassOp { op: "--*", from: .None, to: .DiamondFill, line: SOLID },
+        ClassOp { op: "o--", from: .DiamondOpen, to: .None, line: SOLID }, ClassOp { op: "--o", from: .None, to: .DiamondOpen, line: SOLID },
+        ClassOp { op: "<--", from: .Arrow, to: .None, line: SOLID }, ClassOp { op: "-->", from: .None, to: .Arrow, line: SOLID },
+        ClassOp { op: "<..", from: .Arrow, to: .None, line: DOTTED }, ClassOp { op: "..>", from: .None, to: .Arrow, line: DOTTED },
+        ClassOp { op: "--", from: .None, to: .None, line: SOLID }, ClassOp { op: "..", from: .None, to: .None, line: DOTTED },
+    ]
+}
+
+priv fn single_word(s: str) -> str fails { NotDrawn } {
+    if words_of(s).len() != 1 { fail NotDrawn {} }
+    trim_text(s)
+}
+
+priv fn parse_classes(source: str) -> Graph fails { NotDrawn } {
+    let all = statements(source)
+    let g = Graph {}
+    let inside: Option<u64> = .None
+    let ops = class_ops()
+    for k in 1..all.len() {
+        let st = all[k].clone()
+        let word = first_word(st)
+        if inside is .Some(i) {
+            if st == "}" { inside = .None } else { add_member(mut g.infos[i], st) }
+        } else if word == "direction" {
+            g.flow = flow_of(second_word(st))
+        } else if one_of(["note", "callback", "click", "link", "style", "cssclass", "classdef", "namespace", "}"], word) {
+            continue
+        } else if word == "class" {
+            let open = st.ends_with("{")
+            let name = single_word(if open { st[5..st.len() - 1].clone() } else { st[5..].clone() })?
+            let i = node(mut g, name, .None, .Rect)?
+            if open { inside = .Some(i) }
+        } else if st.starts_with("<<") {
+            let .Some(p) = split_at(st[2..].clone(), ">>") else { fail NotDrawn {} }
+            let i = node(mut g, single_word(p.1)?, .None, .Rect)?
+            g.infos[i].note = p.0.trim()
+        } else if class_relation(st, ops) is .Some(r) {
+            let from = node(mut g, r.0, .None, .Rect)?
+            let to = node(mut g, r.1, .None, .Rect)?
+            edge(mut g, GraphEdge { from, to, label: r.2.clone(), head_from: ops[r.3].from, head_to: ops[r.3].to, line: ops[r.3].line })?
+        } else {
+            let .Some(p) = split_at(st, ":") else { fail NotDrawn {} }
+            if p.1.trim().len() == 0 { fail NotDrawn {} }
+            let i = node(mut g, single_word(p.0)?, .None, .Rect)?
+            add_member(mut g.infos[i], p.1.trim())
+        }
+    }
+    if g.nodes.len() == 0 { fail NotDrawn {} }
+    g
+}
+
+priv fn push_capped(mut list: Vec<str>, s: str) { if list.len() < MEMBERS_MAX { list.push(s.clone()) } else if list.len() == MEMBERS_MAX { list.push("…") } }
+
+priv fn add_member(mut info: ClassInfo, raw: str) {
+    if raw.starts_with("<<") {
+        if split_at(raw[2..].clone(), ">>") is .Some(p) { info.note = p.0.trim() }
+        return
+    }
+    let s = decode_entities(generics(raw.trim()))
+    if s.contains("(") { push_capped(mut info.methods, s) } else { push_capped(mut info.fields, s) }
+}
+
+/// Both class names, the label, and which operator joins them.
+priv fn class_relation(st: str, ops: Vec<ClassOp>) -> Option<(str, str, str, u64)> {
+    let at: u64 = 0
+    while at < st.len() {
+        for k in 0..ops.len() {
+            let op = ops[k].op.clone()
+            if !st[at..].starts_with(op) { continue }
+            // An `o` that belongs to a name is not a diamond.
+            if op.starts_with("o") && at > 0 && starts_name(st, std.text.char_start_before(st, at)) { continue }
+            if op.ends_with("o") && starts_name(st, at + op.len()) { continue }
+            let (left, many) = card_after(st[0..at].trim())
+            let (right, few) = card_before(st[at + op.len()..].trim())
+            let (to, about) = split_at(right, ":") ?? (right.clone(), "")
+            if words_of(left).len() != 1 || words_of(to).len() != 1 { return .None }
+            return .Some((left.trim(), to.trim(), join_filled([many, decode_entities(about.trim()), few]), k))
+        }
+        at += std.text.decode_char(st, at).len
+    }
+    .None
+}
+
+/// `Name "1..*"` as the name and the number.
+priv fn card_after(s: str) -> (str, str) {
+    if s.ends_with("\"") && s.len() > 1 {
+        let body = s[0..s.len() - 1].clone()
+        if (try body.rfind("\"")).ok() is .Some(q) { return (body[0..q].trim_end(), body[q + 1..].clone()) }
+    }
+    (s.clone(), "")
+}
+
+priv fn card_before(s: str) -> (str, str) {
+    if s.starts_with("\"") { if split_at(s[1..].clone(), "\"") is .Some(p) { return (p.1.trim_start(), p.0.clone()) } }
+    (s.clone(), "")
+}
+
+// ---------------------------------------------------------------- entities
+
+priv fn parse_entities(source: str) -> Graph fails { NotDrawn } {
+    let all = statements(source)
+    let g = Graph {}
+    let inside: Option<u64> = .None
+    for k in 1..all.len() {
+        let st = all[k].clone()
+        if inside is .Some(i) {
+            if st == "}" {
+                inside = .None
+                continue
+            }
+            let parts: Vec<str> = []
+            for w in words_of(st) {
+                if w.starts_with("\"") { break }
+                parts.push(w.clone())
+            }
+            if parts.len() > 0 { push_capped(mut g.infos[i].fields, decode_entities(std.text.join(parts, " "))) }
+            continue
+        }
+        let (relation, about) = split_at(st, ":") ?? (st.clone(), "")
+        let w = words_of(relation)
+        if w.any({ t => entity_op(t).is_some() }) {
+            if w.len() != 3 { fail NotDrawn {} }
+            let .Some(op) = entity_op(w[1]) else { fail NotDrawn {} }
+            let from = named_entity(w[0], mut g)?
+            let to = named_entity(w[2], mut g)?
+            let label = join_filled([op.0.clone(), clean_label(about), op.1.clone()])
+            edge(mut g, GraphEdge { from, to, label, head_to: .None, line: op.2 })?
+            continue
+        }
+        let open = st.ends_with("{")
+        let i = named_entity(single_word(if open { st[0..st.len() - 1].clone() } else { st.clone() })?, mut g)?
+        if open { inside = .Some(i) }
+    }
+    if g.nodes.len() == 0 { fail NotDrawn {} }
+    g
+}
+
+priv fn named_entity(token: str, mut g: Graph) -> u64 fails { NotDrawn } {
+    let .Some(p) = split_at(token, "[") else { return node(mut g, token, .None, .Rect)? }
+    let label = clean_label(trim_end_of(p.1, ']'))
+    if p.0.len() == 0 || label.len() == 0 { fail NotDrawn {} }
+    name_node(mut g, p.0, label)?
+}
+
+/// `||--o{` as how many on each side, and the kind of line.
+priv fn entity_op(t: str) -> Option<(str, str, u8)> {
+    if t.len() != 6 || char_len(t) != 6 { return .None }
+    let line: u8 = if t[2..4] == "--" { SOLID } else if t[2..4] == ".." { DOTTED } else { return .None }
+    let .Some(a) = how_many(t[0..2]) else { return .None }
+    let .Some(b) = how_many(t[4..6]) else { return .None }
+    .Some((a, b, line))
+}
+
+priv fn how_many(t: str) -> Option<str> {
+    if t == "|o" || t == "o|" { .Some("0..1") } else if t == "||" { .Some("1") } else if t == "}o" || t == "o{" { .Some("0..*") } else if t == "}|" || t == "|{" { .Some("1..*") } else { .None }
+}

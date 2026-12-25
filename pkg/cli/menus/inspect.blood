@@ -1,0 +1,240 @@
+/// What the inspectors show for tool calls and processes.
+namespace cli
+
+priv fn status_icon(s: CallStatus) -> str { match s { .Ok => "✓", .Failed => "✗", .Cancelled => "■", .Running => "…", .Pending => "?" } }
+priv fn status_name(s: CallStatus) -> str { match s { .Ok => "success", .Failed => "failed", .Cancelled => "cancelled", .Running => "running", .Pending => "pending" } }
+
+/// `1.2s`, or `12s` from ten seconds on.
+pub fn seconds_text(ms: u64) -> str {
+    if ms >= 9_950 { return "${half_even(ms, 1000)}s" }
+    let tenths = half_even(ms, 100)
+    "${tenths / 10}.${tenths % 10}s"
+}
+
+pub fn call_items(calls: Vec<ToolCall>) -> Vec<PaneItem> {
+    let out: Vec<PaneItem> = []
+    for c in calls {
+        for s in c.before { out.push(said_item(s, "said before ${c.id}")) }
+        out.push(call_item(c))
+        for s in c.after { out.push(said_item(s, "said after ${c.id}")) }
+    }
+    out
+}
+
+priv fn said_item(s: Said, key: str) -> PaneItem {
+    let who: str = if s.by_user { "User Message" } else { "Assistant Message" }
+    let role: str = if s.by_user { "user" } else { "assistant" }
+    PaneItem {
+        key: "$key $role ${s.text}",
+        row: "${if s.by_user { "usr" } else { "asst" }} ${one_line(s.text)}",
+        ink: if s.by_user { .Ansi(7) } else { .Ansi(4) },
+        detail: "$who\n\n${section("Message")}\n${if s.text.len() > 0 { s.text.clone() } else { "(empty)" }}",
+        raw: pretty("{\"role\":${quoted(role)},\"content\":${quoted(s.text)}}"),
+        find: "$role ${s.text}".lower(),
+    }
+}
+
+priv fn call_item(c: ToolCall) -> PaneItem {
+    let took: str = match c.duration_ms { .Some(ms) => seconds_text(ms), .None => "" }
+    let ink: Ink = match c.status { .Ok => .Ansi(2), .Failed => .Ansi(1), .Cancelled => .Ansi(8), _ => .Ansi(3) }
+    let output: str = ""
+    for o in c.output { output.push(o.text) }
+    PaneItem {
+        key: c.id.clone(),
+        row: "${status_icon(c.status)} ${c.name} $took ${arguments_line(c.arguments)}",
+        ink,
+        detail: call_detail(c, took),
+        raw: raw_call(c),
+        find: "${c.name} ${c.id} ${c.arguments} ${c.executed} ${c.result} $output".lower(),
+    }
+}
+
+priv fn call_detail(c: ToolCall, took: str) -> str {
+    let about = "id: ${c.id} · status: ${status_name(c.status)}"
+    if c.iteration is .Some(n) { about.push(" · iteration: $n") }
+    if took.len() > 0 { about.push(" · duration: $took") }
+    let out: str = "${c.name}  ${status_icon(c.status)}\n$about\n\n${section("Arguments")}\n${arguments_detail(c.arguments)}"
+    if c.executed.len() > 0 { out.push("\n\n${section("Executed Arguments")}\n${pretty(c.executed)}") }
+    if c.output.len() > 0 {
+        out.push("\n\n${section("Live Output")}")
+        let any = false
+        for o in c.output {
+            let text = o.text.trim_end()
+            if text.len() == 0 { continue }
+            any = true
+            out.push("\n${if o.stream.len() > 0 { "[${o.stream}] " } else { "" }}$text")
+        }
+        if !any { out.push("\n(empty)") }
+    }
+    out.push("\n\n${section("Output")}\n${result_detail(c.result)}")
+    out
+}
+
+priv fn section(title: str) -> str { "╭─ $title ${"─".repeat(std.num.max(34u64.saturating_sub(title.len()), 2))}" }
+
+priv fn quoted(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pretty(json: str) -> str { std.json.format_pretty(json) ?? json.clone() }
+priv fn json_or_null(json: str) -> str { if json.len() == 0 { "null" } else if (try std.json.Value.parse(json)).ok().is_some() { json.clone() } else { quoted(json) } }
+
+priv fn raw_call(c: ToolCall) -> str {
+    let chunks = c.output.map({ o => "{\"stream\":${quoted(o.stream)},\"text\":${quoted(o.text)}}" })
+    let seconds: str = match c.duration_ms { .Some(ms) => "${ms / 1000}.${pad_zero(ms % 1000)}", .None => "null" }
+    let round: str = match c.iteration { .Some(n) => "$n", .None => "null" }
+    pretty("{\"tool_call_id\":${quoted(c.id)},\"tool_name\":${quoted(c.name)},\"status\":${quoted(status_key(c.status))},\"iteration\":$round,\"duration_seconds\":$seconds,\"raw_arguments\":${quoted(c.arguments)},\"executed_arguments\":${json_or_null(c.executed)},\"result\":${json_or_null(c.result)},\"output_chunks\":[${std.text.join(chunks, ",")}]}")
+}
+
+priv fn status_key(s: CallStatus) -> str { if s == .Ok { "ok" } else { status_name(s) } }
+priv fn pad_zero(n: u64) -> str { if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" } }
+
+priv fn unescaped(s: str) -> str { s.replace("\\r\\n", "\n").replace("\\n", "\n") }
+
+priv fn numbered(s: str) -> str {
+    let lines = lines_of(s)
+    if lines.len() == 0 { lines.push("") }
+    let width = "${lines.len()}".len()
+    let out: Vec<str> = []
+    for i in 0..lines.len() { out.push("${pad_left("${i + 1}", width)} │ ${lines[i]}") }
+    std.text.join(out, "\n")
+}
+
+priv fn arguments_detail(arguments: str) -> str {
+    if arguments.len() == 0 { return "(empty)" }
+    let .Some(v) = (try std.json.Value.parse(arguments)).ok() else { return arguments.clone() }
+    if !(v is .Object { .. }) { return pretty(arguments) }
+    let parts: Vec<str> = []
+    if v is .Object { keys, values } {
+        let width: u64 = 0
+        for i in 0..keys.len() { width = std.num.max(width, std.num.min(cells(keys[i]), 24)) }
+        for i in 0..keys.len() {
+            let name: str = if char_len(keys[i]) > 24 { "${first_chars(keys[i], 23)}…" } else { keys[i].clone() }
+            let label = "${pad(name, width)} │"
+            if values[i].as_str() is .Some(s) {
+                let text = unescaped(s)
+                parts.push(if text.contains("\n") { "$label\n${numbered(text)}" } else { "$label $text" })
+            } else if values[i] is .Object { .. } || values[i] is .List { .. } {
+                parts.push("$label\n${pretty(values[i].encode())}")
+            } else {
+                // Python prints these as its own literals.
+                let s = values[i].encode()
+                parts.push("$label ${if s == "true" { "True" } else if s == "false" { "False" } else if s == "null" { "None" } else { s }}")
+            }
+        }
+    }
+    if parts.len() == 0 { "(empty)" } else { std.text.join(parts, "\n\n") }
+}
+
+priv const TEXT_KEYS: [str; 6] = ["stderr", "error", "input", "stdout", "output", "content"]
+
+priv fn result_detail(result: str) -> str {
+    if result.len() == 0 { return "(pending)" }
+    let .Some(v) = (try std.json.Value.parse(result)).ok() else { return result.clone() }
+    let blocks: Vec<str> = []
+    for key in TEXT_KEYS {
+        if v.get_view(key) is .Some(x) {
+            if x.as_str() is .Some(s) { if s.len() > 0 { blocks.push("[${key.upper()}]\n${numbered(unescaped(s))}") } }
+        }
+    }
+    if v is .Object { keys, values } {
+        let rest: Vec<str> = []
+        for i in 0..keys.len() { if !one_of(TEXT_KEYS, keys[i]) { rest.push("${quoted(keys[i])}:${values[i].encode()}") } }
+        if rest.len() > 0 { blocks.push("[META]\n${pretty("{${std.text.join(rest, ",")}}")}") }
+    }
+    if blocks.len() == 0 { pretty(result) } else { std.text.join(blocks, "\n\n") }
+}
+
+pub fn process_items(processes: Vec<Process>) -> Vec<PaneItem> {
+    processes.map({ p => process_item(p) })
+}
+
+priv fn process_name(s: ProcessStatus) -> str { match s { .Running => "running", .Exited => "exited", .Failed => "failed" } }
+
+priv fn process_item(p: Process) -> PaneItem {
+    let icon: str = match p.status { .Running => "…", .Exited => "✓", .Failed => "✗" }
+    let code: str = match p.exit_code { .Some(n) => "$n", .None => "-" }
+    let note: str = if p.total_bytes > p.kept_bytes { " (tail of ${grouped(p.total_bytes)} output bytes)" } else { "" }
+    let took = seconds_text(p.elapsed_ms)
+    PaneItem {
+        key: "${p.session}",
+        row: "$icon ${p.session} $took ${one_line(p.command)}",
+        ink: match p.status { .Exited => .Ansi(2), .Failed => .Ansi(1), .Running => .Ansi(3) },
+        detail: std.text.join([
+            "Command session ${p.session}", "", "PROCESS", "status │ ${process_name(p.status)}", "session ID │ ${p.session}", "OS PID │ ${p.pid}",
+            "exit code │ $code", "started │ ${p.started}", "elapsed │ $took", "TTY │ ${if p.tty { "yes" } else { "no" }}", "working directory │ ${p.cwd}",
+            "", "COMMAND", p.command.clone(), "", "OUTPUT$note", if p.tail.len() > 0 { p.tail.clone() } else { "(no output)" },
+        ], "\n"),
+    }
+}
+
+priv fn grouped(n: u64) -> str {
+    let s = "$n"
+    let out: str = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+/// The table basic mode prints for `/ps`.
+pub fn process_table(processes: Vec<Process>) -> Vec<Text> {
+    let rows: Vec<Vec<str>> = []
+    for p in processes { rows.push(["${p.session}", process_name(p.status), "${p.pid}", seconds_text(p.elapsed_ms), visible(one_line(p.command))]) }
+    table_rows("Command Processes", ["ID", "Status", "PID", "Elapsed", "Command"], rows)
+}
+
+pub fn agent_table(runs: Vec<AgentRun>) -> Vec<Text> {
+    let latest: Vec<AgentRun> = []
+    for r in runs {
+        let at = latest.len()
+        for i in 0..latest.len() { if latest[i].agent == r.agent { at = i } }
+        if at == latest.len() { latest.push(r.clone()) } else if r.started > latest[at].started { latest[at] = r.clone() }
+    }
+    latest.sort_by({ a, b => b.started.cmp(a.started) })
+    let live: u64 = 0
+    let rows: Vec<Vec<str>> = []
+    for r in latest {
+        if r.status == "running" && r.observation == "live" { live += 1 }
+        rows.push([
+            or_dash(r.name), or_dash(r.agent), or_dash(r.model), run_status(r), or_dash(r.last_tool),
+            match r.tools { .Some(n) => "$n", .None => "-" },
+        ])
+    }
+    let out: Vec<Text> = [plain("SDK agents: $live running, ${latest.len()} total. Latest run per agent.")]
+    out.append_move(table_rows("", ["Agent", "ID", "Model", "Status", "Last tool", "Tools"], rows))
+    out
+}
+
+priv fn or_dash(s: str) -> str { if s.len() == 0 { "-" } else { visible(shorten(s, 163)) } }
+
+priv fn run_status(r: AgentRun) -> str {
+    let odd = r.observation == "stale" || r.observation == "lost"
+    if r.status == "running" && r.observation != "live" { return if odd { r.observation.clone() } else { "unobserved" } }
+    if !one_of(["running", "completed", "failed", "cancelled", "interrupted"], r.status) { return "unknown" }
+    if odd { "${r.status} / ${r.observation}" } else { r.status.clone() }
+}
+
+/// A table without lines, as Rich draws one with no box.
+priv fn table_rows(title: str, heads: Vec<str>, rows: Vec<Vec<str>>) -> Vec<Text> {
+    let widths: Vec<u64> = []
+    for i in 0..heads.len() {
+        let w = cells(heads[i])
+        for r in rows { w = std.num.max(w, cells(r[i])) }
+        widths.push(w)
+    }
+    let out: Vec<Text> = []
+    if title.len() > 0 { out.push(styled(title, Style { attrs: ITALIC })) }
+    let head = Text {}
+    for i in 0..heads.len() { head.push(pad(heads[i], widths[i] + 2), Style { attrs: BOLD }) }
+    out.push(head)
+    for r in rows {
+        let line = Text {}
+        for i in 0..heads.len() { line.push(pad(r[i], widths[i] + 2)) }
+        out.push(line)
+    }
+    out
+}

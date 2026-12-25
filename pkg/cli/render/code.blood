@@ -1,0 +1,97 @@
+/// Code blocks with the Monokai colors Rich gives them.
+namespace cli
+
+priv const CODE_BG: Ink = .Rgb(0x272822)
+priv const CODE_FG: Ink = .Rgb(0xf8f8f2)
+priv const DEFINED: Ink = .Rgb(0xa6e22e)
+
+priv fn tone_ink(tone: syntax.Tone, defines: bool) -> Ink {
+    match tone {
+        .Keyword | .Constant => .Rgb(0x66d9ef),
+        .StringLit => .Rgb(0xe6db74),
+        .Comment | .Info => .Rgb(0x959077),
+        .Number => .Rgb(0xae81ff),
+        .Operator | .Deletion => .Rgb(0xff4689),
+        .Addition => .Rgb(0xa6e22e),
+        .Function | .Type => if defines { .Rgb(0xa6e22e) } else { CODE_FG },
+        _ => CODE_FG,
+    }
+}
+
+/// Words after which a name is being defined, and words Monokai shows in pink.
+priv const DEFINING: [str; 8] = ["def", "fn", "func", "function", "class", "struct", "enum", "trait"]
+priv const IMPORTING: [str; 4] = ["import", "from", "use", "package"]
+
+priv fn one_of(list: [str], s: str) -> bool {
+    for x in list { if x == s { return true } }
+    false
+}
+
+/// `text` highlighted, one entry per line.
+pub fn highlight(lang: str, text: str) -> Vec<Text> {
+    let lexer = syntax.start(lang)
+    let python = lang.lower() == "python" || lang.lower() == "py"
+    let json = lang.lower() == "json"
+    let out: Vec<Text> = []
+    let spans: Vec<syntax.Span> = []
+    for line in lines_of(text) {
+        spans.clear()
+        syntax.lex_line(mut lexer, line, mut spans)
+        let row = Text {}
+        let at: u64 = 0
+        let defines = false
+        for s in spans {
+            if s.start < at || s.end > line.len() || s.end <= s.start || !line.is_char_boundary(s.start) || !line.is_char_boundary(s.end) { continue }
+            if s.start > at { row.push(line[at..s.start].clone(), Style { fg: CODE_FG }) }
+            let word = line[s.start..s.end].clone()
+            let ink = tone_ink(s.tone, defines)
+            if s.tone == .Type && !defines { ink = if python { DEFINED } else if word[0..1] == word[0..1].lower() { .Rgb(0x66d9ef) } else { CODE_FG } }
+            if python && (word == "self" || word.starts_with("@")) { ink = DEFINED }
+            if s.tone == .Keyword && one_of(IMPORTING, word) { ink = .Rgb(0xff4689) }
+            if json && s.tone == .Property { ink = .Rgb(0xff4689) }
+            if s.tone != .Space && word.trim().len() > 0 { defines = s.tone == .Keyword && one_of(DEFINING, word) }
+            row.push(word, Style { fg: ink })
+            at = s.end
+        }
+        if at < line.len() { row.push(line[at..].clone(), Style { fg: CODE_FG }) }
+        out.push(row)
+    }
+    out
+}
+
+/// A code block filling `width` cells, with one cell of space around it.
+priv fn code_rows(lang: str, text: str, width: u64) -> Vec<Text> {
+    let base = Style { fg: CODE_FG, bg: CODE_BG }
+    let blank = styled(spaces(width), Style { bg: CODE_BG })
+    let out: Vec<Text> = [blank.clone()]
+    let room = if width > 2 { width - 2 } else { 1 }
+    for line in highlight(lang, tabs_to_four(text.trim_end())) {
+        for r in line.wrap(room) {
+            let w = std.num.min(r.width(), room)
+            let row = styled(" ", base)
+            row.join(r)
+            row.push(spaces(room - w + 1))
+            out.push(row.under(base).fit(width))
+        }
+    }
+    if out.len() == 1 { out.push(blank.clone()) }
+    out.push(blank)
+    out
+}
+
+priv fn tabs_to_four(text: str) -> str {
+    if !text.contains("\t") { return text.clone() }
+    let out: str = ""
+    let col: u64 = 0
+    for c in text.chars() {
+        if c == '\t' {
+            let gap = 4 - col % 4
+            out.push(spaces(gap))
+            col += gap
+        } else {
+            out.push_scalar(c)
+            col = if c == '\n' { 0 } else { col + 1 }
+        }
+    }
+    out
+}

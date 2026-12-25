@@ -1,0 +1,275 @@
+/// Draws a Mermaid block, or shows its source in a frame.
+namespace cli
+
+priv struct Drawing { rows: Vec<Text>, warnings: Vec<str> = [] }
+
+/// A `mermaid` block in at most `width` cells.
+pub fn diagram_rows(source: str, width: u64) -> Vec<Text> {
+    let clean = without_controls(source.trim_end())
+    let art = draw_source(clean) ?? Drawing { rows: [] }
+    let widest_row: u64 = 0
+    for r in art.rows { widest_row = std.num.max(widest_row, r.width()) }
+    if art.rows.len() == 0 || widest_row > width { return source_box(clean, width) }
+    let out = art.rows
+    for w in art.warnings { out.append_move(styled("warning: $w", Style { fg: AMBER, attrs: DIM }).wrap(width)) }
+    out
+}
+
+/// Draws `source`. When that fails, drops its last line and tries once more, since a block that is
+/// cut short usually ends in half a line.
+priv fn draw_source(source: str) -> Drawing fails { NotDrawn } {
+    let (body, title) = front_matter(source)
+    let art = try { draw_kind(body)? } catch {
+        NotDrawn { .. } => {
+            let text = body.trim_end()
+            let .Ok(end) = try text.rfind("\n") else { fail NotDrawn {} }
+            let less = draw_kind(text[0..end])?
+            less.warnings.push("dropped, unreadable final line: \"${text[end + 1..].trim()}\"")
+            less
+        },
+    }
+    if title.len() > 0 {
+        let w: u64 = cells(title)
+        for r in art.rows { w = std.num.max(w, r.width()) }
+        let rows: Vec<Text> = [plain("${spaces((w - cells(title)) / 2)}$title"), Text {}]
+        rows.append_move(std.mem.replace(mut art.rows, []))
+        art.rows = rows
+    }
+    art
+}
+
+/// Takes the `---` header off, and the title out of it.
+priv fn front_matter(source: str) -> (str, str) {
+    let lines = lines_of(source)
+    if lines.len() == 0 || lines[0].trim() != "---" { return (source.clone(), "") }
+    let title: str = ""
+    for i in 1..lines.len() {
+        let l = trim_text(lines[i])
+        if l == "---" { return (std.text.join(lines.slice(i + 1, lines.len()), "\n"), title) }
+        if std.text.ascii_lower_str(l).starts_with("title:") { title = l[6..].trim().replace("\"", "") }
+    }
+    (source.clone(), "")
+}
+
+priv fn draw_kind(source: str) -> Drawing fails { NotDrawn } {
+    let all = statements(source)
+    if all.len() == 0 { fail NotDrawn {} }
+    let kind = first_word(all[0])
+    if kind == "graph" || kind == "flowchart" {
+        let g = parse_flowchart(source)?
+        return Drawing { rows: canvas_rows(draw_flow(g)?), warnings: g.warnings.clone() }
+    }
+    let rows = if kind.starts_with("statediagram") {
+        canvas_rows(draw_flow(parse_states(source)?)?)
+    } else if kind.starts_with("classdiagram") {
+        canvas_rows(draw_classes(parse_classes(source)?)?)
+    } else if kind == "erdiagram" {
+        canvas_rows(draw_classes(parse_entities(source)?)?)
+    } else if kind == "sequencediagram" {
+        canvas_rows(draw_sequence(parse_sequence(source)?)?)
+    } else if kind == "pie" {
+        colored(pie(source))
+    } else if kind == "mindmap" {
+        colored(mindmap(source))
+    } else if kind == "timeline" {
+        colored(timeline(source))
+    } else if kind == "gitgraph" {
+        colored(gitgraph(source))
+    } else {
+        fail NotDrawn {}
+    }
+    if rows.len() == 0 { fail NotDrawn {} }
+    Drawing { rows }
+}
+
+/// The source in a frame, with long lines broken to fit.
+priv fn source_box(source: str, width: u64) -> Vec<Text> {
+    let words = words_of(source)
+    let title = " mermaid: ${if words.len() > 0 { words[0].clone() } else { "diagram" }} "
+    let limit = std.num.max(width.saturating_sub(4), 8)
+    let body: Vec<str> = []
+    for raw in lines_of(source) {
+        let line = expand_tabs(raw.trim_end())
+        if line.len() == 0 && body.len() == 0 { continue }
+        while cells(line) > limit {
+            let part = cut(line, limit)
+            line = line[part.len()..].clone()
+            body.push(part)
+        }
+        body.push(line)
+    }
+    let inner = cells(title)
+    for l in body { inner = std.num.max(inner, cells(l)) }
+    let edge_style = paint_style(.Border)
+    let top = styled("╭", edge_style)
+    top.push(title, paint_style(.Title))
+    top.push("${"─".repeat(inner + 2 - cells(title))}╮", edge_style)
+    let out: Vec<Text> = [top]
+    for l in body {
+        let row = styled("│ ", edge_style)
+        row.push(l)
+        row.push("${spaces(inner - cells(l))} │", edge_style)
+        out.push(row)
+    }
+    out.push(styled("╰${"─".repeat(inner + 2)}╯", edge_style))
+    out.map({ r => r.fit(width) })
+}
+
+priv fn colored(lines: Vec<str>) -> Vec<Text> {
+    lines.map({ l =>
+        let row = Text {}
+        for c in l.trim_end().chars() {
+            let g = std.text.from_scalar(c)
+            row.push(g, if "┌┐└┘╭╮╰╯├┤┬┴┼─│═║╱╲△◇◆".contains(g) { paint_style(.Border) } else if "▶◀▲▼×●╌┄┆╎▏".contains(g) { paint_style(.Edge) } else { PLAIN })
+        }
+        row
+    })
+}
+
+// ---------------------------------------------------------------- small kinds
+
+priv struct Slice_ { label: str, value: f64, shown: str }
+
+priv fn pie(source: str) -> Vec<str> {
+    let lines = lines_of(source)
+    let title: str = ""
+    let show_data = lines[0].lower().contains("showdata")
+    let slices: Vec<Slice_> = []
+    for i in 0..lines.len() {
+        let l = trim_text(lines[i])
+        if split_at(std.text.ascii_lower_str(l), "title ") is .Some(p) {
+            if i == 0 || p.0.len() == 0 { title = clean_label(l[p.0.len() + 6..]) }
+            continue
+        }
+        if i == 0 { continue }
+        let .Ok(at) = try l.rfind(":") else { continue }
+        let shown = l[at + 1..].trim()
+        let .Ok(value) = try std.num.parse_f64(shown) else { continue }
+        slices.push(Slice_ { label: clean_label(l[0..at]), value: if value > 0.0 { value } else { 0.0 }, shown })
+    }
+    if slices.len() == 0 { return [] }
+    let total: f64 = 0.0
+    let wide: u64 = 0
+    for s in slices {
+        total += s.value
+        wide = std.num.max(wide, cells(s.label))
+    }
+    if !(total > 0.0) { total = 1.0 }
+    let out: Vec<str> = []
+    if title.len() > 0 {
+        // Python's `center` puts an odd space on the left when the width is odd.
+        let spare = (wide + 29).saturating_sub(cells(title))
+        out.push("${spaces(spare / 2 + (spare & (wide + 29) & 1))}$title")
+        out.push("")
+    }
+    for s in slices {
+        let share = s.value / total
+        let bar = std.num.min((share * 20.0 + 0.5).floor().to_u64(), 20)
+        let percent = (share * 100.0 + 0.5).floor().to_u64()
+        out.push("${pad(s.label, wide)}  ${"█".repeat(bar)}${"░".repeat(20 - bar)} ${pad_left("$percent", 3)}%${if show_data { "  (${s.shown})" } else { "" }}")
+    }
+    out
+}
+
+priv struct Topic { label: str, depth: u64 }
+
+priv fn mindmap(source: str) -> Vec<str> {
+    let topics: Vec<Topic> = []
+    let open: Vec<u64> = []
+    let lines = lines_of(source)
+    for i in 1..lines.len() {
+        let l = lines[i].clone()
+        let text = l.trim()
+        if text.len() == 0 || text.starts_with("%%") { continue }
+        let indent = l.len() - l.trim_start().len()
+        while open.len() > 0 && open[open.len() - 1] >= indent { open.truncate(open.len() - 1) }
+        // Anything beside the root hangs from it.
+        topics.push(Topic { label: topic_label(text), depth: if topics.len() > 0 { std.num.max(open.len(), 1) } else { 0 } })
+        open.push(indent)
+    }
+    let out: Vec<str> = []
+    for i in 0..topics.len() {
+        let d = topics[i].depth
+        let line: str = ""
+        for level in 1..=d {
+            // Whether another topic of this level follows under the same parent.
+            let more = false
+            for k in i + 1..topics.len() {
+                if topics[k].depth < level { break }
+                if topics[k].depth == level {
+                    more = true
+                    break
+                }
+            }
+            line.push(if level == d { if more { "├── " } else { "└── " } } else if more { "│   " } else { "    " })
+        }
+        out.push("$line${topics[i].label}")
+    }
+    out
+}
+
+/// `id((Text))` as `Text`.
+priv fn topic_label(s: str) -> str {
+    let text = s.clone()
+    let at = std.text.skip_bytes(s, 0, { b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' })
+    if at > 0 && at < s.len() && (s.byte(at) == '(' || s.byte(at) == '[') { text = s[at + (if s[at..].starts_with("((") { 2 } else { 1 })..].clone() }
+    if text.ends_with("))") { text = text[0..text.len() - 2].clone() } else if text.ends_with(")") || text.ends_with("]") { text = text[0..text.len() - 1].clone() }
+    clean_label(text)
+}
+
+priv fn timeline(source: str) -> Vec<str> {
+    let title: str = ""
+    let out: Vec<str> = []
+    let lines = lines_of(source)
+    for i in 1..lines.len() {
+        let l = trim_text(lines[i])
+        let low = std.text.ascii_lower_str(l)
+        if l.len() == 0 || l.starts_with("%%") { continue }
+        if low.starts_with("title ") {
+            title = clean_label(l[6..])
+        } else if low.starts_with("section ") {
+            out.push(clean_label(l[8..]))
+        } else {
+            let parts = l.split(":")
+            let period = clean_label(parts[0])
+            for k in 1..parts.len() { out.push("${if k == 1 { period.clone() } else { spaces(cells(period)) }} ─ ${clean_label(parts[k])}") }
+        }
+    }
+    if title.len() == 0 { return out }
+    let titled: Vec<str> = ["── $title ──"]
+    titled.append_move(out)
+    titled
+}
+
+priv struct Commit { lane: u64, label: str }
+
+priv fn lane_of(mut branches: Vec<str>, name: str) -> u64 {
+    for i in 0..branches.len() { if branches[i] == name { return i } }
+    branches.push(name.clone())
+    branches.len() - 1
+}
+
+priv fn gitgraph(source: str) -> Vec<str> {
+    let branches: Vec<str> = ["main"]
+    let lane: u64 = 0
+    let commits: Vec<Commit> = []
+    let lines = lines_of(source)
+    for i in 1..lines.len() {
+        let l = trim_text(lines[i])
+        let word = first_word(l)
+        if word == "branch" || word == "checkout" || word == "switch" {
+            lane = lane_of(mut branches, clean_label(l[word.len()..]))
+        } else if word.starts_with("commit") {
+            let label: str = "commit"
+            if split_at(l, "id:") is .Some(p) {
+                let w = words_of(p.1.replace("\"", " "))
+                if w.len() > 0 { label = w[0].clone() }
+            }
+            commits.push(Commit { lane, label })
+        } else if word == "merge" {
+            commits.push(Commit { lane, label: "⇐ ${clean_label(second_word(l))}" })
+        }
+    }
+    commits.reverse()
+    commits.map({ c => "${"│ ".repeat(c.lane)}● ${"│ ".repeat(branches.len() - c.lane - 1)}${c.label} (${branches[c.lane]})" })
+}

@@ -1,0 +1,164 @@
+/// Completion of slash commands, skill names and image paths, and the menu that shows them.
+namespace cli
+
+pub struct Choice {
+    insert: str
+    label: str
+    about: str = ""
+    /// A `$skill` name: choosing it does not send the prompt.
+    mention: bool = false
+}
+
+pub struct Completion {
+    items: Vec<Choice>
+    index: u64 = 0
+    /// Where the text being completed starts.
+    from: u64
+}
+
+priv const MENU_ROWS: u64 = 6
+priv const LABEL_MIN: u64 = 24
+priv const GAP: u64 = 4
+priv const ABOUT_MIN: u64 = 12
+
+priv fn is_name_char(c: std.text.Char) -> bool { c == '_' || c == '-' || c == ':' || std.text.is_alphanumeric(c) }
+
+priv fn all_name_chars(s: str) -> bool {
+    for c in s.chars() { if !is_name_char(c) { return false } }
+    true
+}
+
+priv fn has_space(s: str) -> bool {
+    for c in s.chars() { if std.text.is_whitespace(c) { return true } }
+    false
+}
+
+/// What the text before the cursor can be completed to.
+pub fn complete_text(before: str, skills: Vec<Skill>, root: str) -> Option<Completion> needs { std.sys.Fs } {
+    if (try before.rfind("$")).ok() is .Some(at) {
+        let token = before[at + 1..].clone()
+        if all_name_chars(token) { return completion(skill_choices(token, skills, true), at + 1, token) }
+    }
+    let line = before.trim_start()
+    if !line.starts_with("/") { return .None }
+    if line.starts_with("/skill ") {
+        let token = line[7..].trim_start()
+        if has_space(token) { return .None }
+        return completion(skill_choices(token, skills, false), before.len() - token.len(), token)
+    }
+    if line.starts_with("/image ") {
+        let token = line[7..].trim_start()
+        return completion(path_choices(token, root), before.len() - token.len(), token)
+    }
+    if has_space(line) { return .None }
+    let items: Vec<Choice> = []
+    for c in slash_commands() {
+        if c.name.starts_with(line) { items.push(Choice { insert: c.name.clone(), label: c.with_usage(), about: c.about.clone() }) }
+    }
+    completion(items, before.len() - line.len(), line)
+}
+
+/// No menu when there is nothing left to complete.
+priv fn completion(items: Vec<Choice>, from: u64, token: str) -> Option<Completion> {
+    if items.len() == 0 || (items.len() == 1 && items[0].insert == token) { return .None }
+    .Some(Completion { items: items.clone(), from })
+}
+
+priv fn skill_choices(token: str, skills: Vec<Skill>, mention: bool) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for s in skills {
+        if !s.name.starts_with(token) { continue }
+        out.push(Choice { insert: s.name.clone(), label: if mention { "$$${s.name}" } else { s.name.clone() }, about: s.description.clone(), mention })
+    }
+    out.sort_by({ a, b => a.insert.cmp(b.insert) })
+    out
+}
+
+priv const PATHS_MAX: u64 = 200
+
+priv fn path_choices(token: str, root: str) -> Vec<Choice> needs { std.sys.Fs } {
+    let cut_at = match try token.rfind("/") { .Ok(i) => i + 1, .Err(_) => 0 }
+    let dir = token[0..cut_at].clone()
+    let name = token[cut_at..].clone()
+    let folder = if dir.starts_with("/") { dir.clone() } else { std.path.join(root, dir) }
+    let out: Vec<Choice> = []
+    let entries = std.sys.Fs.list(folder) ?? []
+    for e in entries {
+        if out.len() >= PATHS_MAX { break }
+        if !e.name.starts_with(name) || (e.name.starts_with(".") && !name.starts_with(".")) { continue }
+        let is_dir = e.kind is .Dir
+        if !is_dir && !is_image_name(e.name) { continue }
+        let slash: str = if is_dir { "/" } else { "" }
+        out.push(Choice { insert: "$dir${e.name}$slash", label: "${e.name}$slash" })
+    }
+    out.sort_by({ a, b => a.insert.cmp(b.insert) })
+    out
+}
+
+pub fn is_image_name(name: str) -> bool {
+    let s = name.lower()
+    s.ends_with(".png") || s.ends_with(".jpg") || s.ends_with(".jpeg") || s.ends_with(".gif") || s.ends_with(".webp") || s.ends_with(".bmp")
+}
+
+pub fn Completion.step(mut c: Completion, down: bool) {
+    let n = c.items.len()
+    c.index = if down { (c.index + 1) % n } else { (c.index + n - 1) % n }
+}
+
+/// Puts the selected choice in the prompt. True for a skill mention, which is not sent yet.
+pub fn Completion.apply(c: Completion, mut e: Editor) -> bool {
+    let item = c.items[c.index].clone()
+    let beyond: u64 = 0
+    if item.mention {
+        for ch in e.after().chars() {
+            if !is_name_char(ch) { break }
+            beyond += std.text.from_scalar(ch).len()
+        }
+    }
+    e.replace(c.from, beyond, item.insert)
+    if item.mention {
+        let next = e.after()
+        if next.len() == 0 || !(".,;:!?)]}".contains(first_chars(next, 1)) || has_space(first_chars(next, 1))) { e.insert(" ") }
+    }
+    item.mention
+}
+
+priv fn trimmed(s: str, width: u64) -> str {
+    if cells(s) <= width { return s.clone() }
+    if width <= 3 { return ".".repeat(width) }
+    "${cut(s, width - 3)}..."
+}
+
+/// The menu rows, at most `limit` of them, in `width` cells.
+pub fn Completion.view(c: Completion, width: u64, limit: u64) -> Vec<Text> {
+    let widest: u64 = LABEL_MIN
+    let about: u64 = 0
+    for i in c.items {
+        widest = std.num.max(widest, cells(i.label))
+        about = std.num.max(about, cells(i.about))
+    }
+    let bar: u64 = 1
+    let want = if about > 0 { widest + GAP + about } else { widest }
+    let room = std.num.min(want, if width > bar { width - bar } else { 1 })
+    let label = if room <= LABEL_MIN + GAP { room } else if room >= widest + GAP + ABOUT_MIN { widest } else { std.num.min(widest, room - GAP) }
+    let about_room = if room > label + GAP { room - label - GAP } else { 0 }
+    let shown = std.num.min(std.num.min(c.items.len(), MENU_ROWS), std.num.max(limit, 1))
+    let top = if c.index >= shown { c.index + 1 - shown } else { 0 }
+    let thumb = std.num.max(shown * shown / c.items.len(), 1)
+    let thumb_at = shown * top / c.items.len()
+    let out: Vec<Text> = []
+    for k in 0..shown {
+        let item = c.items[top + k]
+        let current = top + k == c.index
+        let row = Text {}
+        let main = if current { Style { fg: ACCENT, attrs: BOLD } } else { Style { fg: .Rgb(0xffffff) } }
+        row.push(pad(trimmed(item.label, label), label), main)
+        if about_room > 0 {
+            let s = trimmed(item.about, about_room)
+            row.push("${spaces(GAP)}${pad(s, about_room)}", if current { Style { fg: ACCENT } } else { Style { fg: .Rgb(0x9a9a9a) } })
+        }
+        row.push(" ", if k >= thumb_at && k <= thumb_at + thumb { Style { bg: .Rgb(0x555555) } } else { PLAIN })
+        out.push(row)
+    }
+    out
+}

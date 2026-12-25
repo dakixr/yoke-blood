@@ -22,6 +22,13 @@ yoke-blood --headless "fix the failing test"
 - Most PDFs need `pdftotext` installed to be read.
 - Data lives in `~/.yoke-blood`. It never writes to `~/.yoke`.
 
+## Third-party code
+
+`pkg/cli/diagram` is ported from
+[grok-mermaid](https://github.com/xl0/grok-mermaid) under the Apache License 2.0.
+Its [licence](pkg/cli/diagram/LICENSE) and [notice](pkg/cli/diagram/NOTICE) are
+in that directory.
+
 ## Build
 
 You need Blood 0.0.23, Clang and OpenSSL 3 with its headers.

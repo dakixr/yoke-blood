@@ -1,0 +1,161 @@
+/// What the part of the screen the UI owns looks like: the prompt and toolbar, or a menu.
+namespace cli
+
+pub struct Frame {
+    rows: Vec<Text>
+    /// Where the cursor stands. Hidden when None.
+    cursor: Option<(u64, u64)> = .None
+    /// Takes the whole screen instead of the rows below the output.
+    full: bool = false
+}
+
+priv const MARK: str = "› "
+/// Rows the prompt keeps so the completion menu has somewhere to go.
+priv const PROMPT_ROWS: u64 = 6
+
+/// Draws at most `height` rows, and at least `room` of them, so the toolbar is at the bottom.
+pub fn Ui.frame(mut u: Ui, width: u64, height: u64, room: u64, now: u64) -> Frame {
+    u.height = height
+    let f = mode_frame(mut u, width, height, room, now)
+    // A row wider than the screen would wrap and move everything under it.
+    f.rows = f.rows.map({ r => r.fit(width) })
+    f
+}
+
+priv fn mode_frame(mut u: Ui, width: u64, height: u64, room: u64, now: u64) -> Frame {
+    match u.mode {
+        .Prompt => prompt_frame(mut u, width, height, room, now),
+        .Line => line_frame(mut u, width, height, room),
+        .Menu => { if u.menu.full { full_frame(u.menu.view(width, height), height) } else { Frame { rows: first_rows(u.menu.view(width, height), height) } } },
+        .Panes => full_frame(u.panes.view(width, height), height),
+        .Tree => full_frame(u.tree.view(width, height), height),
+        .Queue => full_frame(u.queue.view(width, height), height),
+    }
+}
+
+priv fn first_rows(rows: Vec<Text>, n: u64) -> Vec<Text> { if rows.len() > n { rows.slice(0, n) } else { rows.clone() } }
+
+priv fn full_frame(rows: Vec<Text>, height: u64) -> Frame {
+    let out = first_rows(rows, height)
+    while out.len() < height { out.push(Text {}) }
+    Frame { rows: out, full: true }
+}
+
+priv fn toolbar(u: Ui, width: u64, now: u64) -> Vec<Text> {
+    let active = u.busy()
+    let live = now.saturating_sub(u.view_at) / 1_000_000
+    let elapsed: Option<u64> = if !active {
+        .None
+    } else if u.view.busy() && u.view.input.len() > 0 {
+        .Some(u.view.elapsed_ms + live)
+    } else if u.turn.running {
+        .Some(now.saturating_sub(u.turn.started) / 1_000_000)
+    } else {
+        .None
+    }
+    let s = u.session
+    Bar {
+        parts: u.setup.parts,
+        active,
+        stopping: u.view.state == .Stopping,
+        status: if u.view.held.len() > 0 { "Queue held: ${u.view.held} · Ctrl+R to resume" } else { u.view.activity.clone() },
+        queue: u.view.queue.items.clone(),
+        images: u.images.clone(),
+        usage: s.usage,
+        model: if s.provider.len() > 0 && s.model.len() > 0 { "${s.provider}:${s.model}" } else { s.model.clone() },
+        root: root_label(s.root, u.setup.home),
+        title: s.title.clone(),
+        frame: u.tick,
+        elapsed_ms: elapsed,
+        tools: u.turn.tools,
+        turn: u.turn.number,
+    }.view(width)
+}
+
+/// Splits `text` around the matches of `query`, which are drawn reversed.
+priv fn marked_row(text: str, query: str) -> Text {
+    let t = Text {}
+    if query.len() == 0 { return plain(text) }
+    let first = true
+    for part in text.split(query) {
+        if !first { t.push(query, Style { attrs: REVERSE }) }
+        first = false
+        t.push(part)
+    }
+    t
+}
+
+priv fn prompt_frame(mut u: Ui, width: u64, height: u64, room: u64, now: u64) -> Frame {
+    if !u.open { return Frame { rows: [Text {}] } }
+    let bar = if height > 1 { toolbar(u, width, now) } else { [] }
+    // A long queue must not push the prompt off the screen.
+    let bar_room = std.num.max(height.saturating_sub(PROMPT_ROWS + 1), 1)
+    if bar.len() > bar_room {
+        let last = bar[bar.len() - 1].clone()
+        bar.truncate(bar_room - 1)
+        bar.push(last)
+    }
+    if height > 2 && u.search is .Some(s) {
+        let row = styled("I-search backward: ", Style { attrs: BOLD })
+        row.push(s.query)
+        let rest = std.mem.replace(mut bar, [])
+        bar.push(row)
+        bar.append_move(rest)
+    }
+    let most = std.num.max(height.saturating_sub(bar.len()), 1)
+    let mark = cells(MARK)
+    let view = u.editor.view(std.num.max(width.saturating_sub(mark), 1), most)
+    let area = std.num.min(std.num.max(std.num.max(view.rows.len(), PROMPT_ROWS), room.saturating_sub(bar.len())), most)
+    let rows: Vec<Text> = []
+    let query: str = match u.search { .Some(s) => s.query.clone(), .None => "" }
+    for i in 0..area {
+        let row = plain(if i == 0 { MARK } else if i < view.rows.len() { spaces(mark) } else { "" })
+        if i < view.rows.len() { row.join(marked_row(view.rows[i], query)) }
+        rows.push(row.fit(width))
+    }
+    if u.completion is .Some(c) { lay_menu(mut rows, c, view.cursor_row, width) }
+    let cursor = (view.cursor_row, view.cursor_col + mark)
+    if u.search is .Some(s) { cursor = (std.num.min(area, rows.len() + bar.len() - 1), std.num.min(19 + cells(s.query), width - 1)) }
+    rows.append_move(bar)
+    Frame { rows, cursor: .Some(cursor) }
+}
+
+/// Puts the completion menu under the cursor row, or above it when there is more room there.
+priv fn lay_menu(mut rows: Vec<Text>, c: Completion, cursor: u64, width: u64) {
+    let below = rows.len() - std.num.min(cursor + 1, rows.len())
+    let up = below < std.num.min(c.items.len(), MENU_ROWS) && cursor > below
+    let items = c.view(width, if up { cursor } else { below })
+    // The menu starts under the text, or further left when it needs the room.
+    let wide: u64 = 0
+    for r in items { wide = std.num.max(wide, r.width()) }
+    let indent = std.num.min(cells(MARK), width.saturating_sub(wide))
+    if below == 0 && !up { return }
+    let from = if up { cursor - std.num.min(items.len(), cursor) } else { cursor + 1 }
+    for i in 0..items.len() {
+        if from + i >= rows.len() { break }
+        let row = plain(spaces(indent))
+        row.join(items[i])
+        rows[from + i] = row.fit(width)
+    }
+}
+
+priv fn line_frame(mut u: Ui, width: u64, height: u64, room: u64) -> Frame {
+    let above = lines_of(u.line.label)
+    let label: str = if above.len() > 0 { above[above.len() - 1].clone() } else { "" }
+    let rows: Vec<Text> = []
+    for i in 0..above.len().saturating_sub(1) { rows.append_move(plain(above[i]).wrap(width)) }
+    let indent = std.num.min(cells(label), width.saturating_sub(8))
+    let hint: u64 = if u.line.hint.len() > 0 { 1 } else { 0 }
+    let view = u.line.editor.view(std.num.max(width - indent, 1), std.num.max(height.saturating_sub(rows.len() + hint), 1))
+    let top = rows.len()
+    for i in 0..view.rows.len() {
+        let row = plain(if i == 0 { cut(label, indent) } else { spaces(indent) })
+        row.push(view.rows[i])
+        rows.push(row)
+    }
+    if hint > 0 {
+        while rows.len() + 1 < room { rows.push(Text {}) }
+        rows.push(styled(u.line.hint, Style { attrs: REVERSE }).fit(width))
+    }
+    Frame { rows, cursor: .Some((top + view.cursor_row, std.num.min(view.cursor_col + indent, width.saturating_sub(1)))) }
+}

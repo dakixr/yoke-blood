@@ -1,0 +1,26 @@
+/// Reads an image from the system clipboard with the tools each desktop has.
+namespace cli
+
+/// The path of a file with the clipboard's image, None when it holds none, or why it cannot be read.
+pub fn clipboard_image() -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = "/tmp/yoke-clipboard-${std.sys.Process.pid()}-${std.perf.now_ns()}.png"
+    let quoted = "'$path'"
+    let script: str = if std.os.target() is .MacOs {
+        "osascript -e 'set f to open for access POSIX file \"$path\" with write permission' -e 'write (the clipboard as «class PNGf») to f' -e 'close access f' 2>/dev/null"
+    } else if std.sys.Env.var("WAYLAND_DISPLAY").is_some() {
+        "command -v wl-paste >/dev/null || exit 9; timeout 3 wl-paste -t image/png > $quoted 2>/dev/null"
+    } else {
+        "command -v xclip >/dev/null || exit 9; timeout 3 xclip -selection clipboard -t image/png -o > $quoted 2>/dev/null"
+    }
+    let made = try { std.sys.Process.run(std.sys.shell_command("umask 077; $script"))?; true } catch {
+        std.sys.Nonzero { output } => {
+            if output.status is .Code { code: 9 } { return .Err("wl-paste or xclip is required to paste images on Linux") }
+            false
+        },
+        std.sys.IoError { .. } => false,
+    }
+    let size = match try std.sys.Fs.stat(path) { .Ok(s) => s.len, .Err(_) => 0 }
+    if made && size > 0 { return .Ok(.Some(path)) }
+    let _ = try std.sys.Fs.remove(path)
+    .Ok(.None)
+}

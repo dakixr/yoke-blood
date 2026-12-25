@@ -1,0 +1,171 @@
+/// The toolbar under the prompt: queue, draft images, and one status line.
+namespace cli
+
+/// Which optional parts to show. `YOKE_BAR_*` sets them.
+@derive(Copy, Eq) pub struct BarParts { timer: bool = true, gauge: bool = true, tools: bool = true, tokens: bool = false, turn: bool = false }
+
+priv fn part_enabled(name: str, or: bool) -> bool needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(name) else { return or }
+    let s = v.lower()
+    !(s == "0" || s == "false" || s == "no" || s == "off")
+}
+
+pub fn BarParts.from_env() -> BarParts needs { std.sys.Env } {
+    BarParts {
+        timer: part_enabled("YOKE_BAR_TIMER", true),
+        gauge: part_enabled("YOKE_BAR_GAUGE", true),
+        tools: part_enabled("YOKE_BAR_TOOLS", true),
+        tokens: part_enabled("YOKE_BAR_TOKENS", false),
+        turn: part_enabled("YOKE_BAR_TURN", false),
+    }
+}
+
+pub struct Bar {
+    parts: BarParts = BarParts {}
+    active: bool = false
+    stopping: bool = false
+    status: str = ""
+    queue: Vec<QueueItem> = []
+    images: Vec<str> = []
+    usage: Option<ContextUse> = .None
+    model: str = ""
+    root: str = ""
+    title: str = ""
+    frame: u64 = 0
+    elapsed_ms: Option<u64> = .None
+    tools: u64 = 0
+    turn: u64 = 0
+}
+
+priv const FRAMES: [str; 4] = ["▰▱▱", "▱▰▱", "▱▱▰", "▱▰▱"]
+priv const BASE: Style = Style { fg: GREY }
+priv const LIVE: Style = Style { fg: ACCENT, attrs: BOLD }
+
+pub fn count_text(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    if n % 1000 == 0 || n >= 10_000 { return "${half_even(n, 1000)}k" }
+    let tenths = half_even(n, 100)
+    "${tenths / 10}.${tenths % 10}k"
+}
+
+/// `n / by`, rounded as Python rounds: halves go to the even number.
+pub fn half_even(n: u64, by: u64) -> u64 {
+    let q = n / by
+    let twice = n % by * 2
+    if twice > by || (twice == by && q % 2 == 1) { q + 1 } else { q }
+}
+
+pub fn duration_text(ms: u64) -> str {
+    let s = ms / 1000
+    if s < 60 { return "${half_even(ms, 1000)}s" }
+    if s < 3600 { return "${s / 60}m${two(s % 60)}s" }
+    "${s / 3600}h${two(s / 60 % 60)}m"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn percent_left(u: ContextUse) -> str { "${100 - std.num.min(u.percent, 100)}% left" }
+
+priv fn queue_summary(items: Vec<QueueItem>) -> str {
+    let steering: u64 = 0
+    for q in items { if q.steering { steering += 1 } }
+    let parts: Vec<str> = []
+    if steering > 0 { parts.push("$steering steering") }
+    if items.len() > steering { parts.push("${items.len() - steering} queued") }
+    std.text.join(parts, " · ")
+}
+
+priv fn separate(mut line: Text) { line.push(if line.is_empty() { " " } else { " · " }, BASE) }
+
+pub fn Bar.view(b: Bar, width: u64) -> Vec<Text> {
+    let out: Vec<Text> = []
+    let n: u64 = 0
+    for q in b.queue {
+        n += 1
+        let label: str = if q.paused {
+            if q.pause_cause.len() > 0 { "paused (${q.pause_cause})" } else { "paused" }
+        } else if q.steering { "steering" } else { "queued" }
+        out.push(styled(" $label $n: ${shorten(q.text, 72)} ", Style { fg: AMBER }).fit(width))
+    }
+    n = 0
+    for path in b.images {
+        n += 1
+        out.push(styled(" image $n: ${file_name(path)} ", BASE).fit(width))
+    }
+    let line = Text {}
+    if b.active && b.stopping {
+        let what: str = if b.status.starts_with("Cancelling ") { b.status.clone() } else { "Cancelling model request" }
+        line.push(" $what...", Style { fg: .Rgb(0xd04040) })
+    } else if b.active {
+        line.push(" ${FRAMES[b.frame % 4]} ", LIVE)
+        line.push(if b.status.len() > 0 { b.status.clone() } else { "Thinking" }, LIVE)
+        if b.queue.len() > 0 { line.push(" · ${queue_summary(b.queue)}", Style { fg: AMBER }) }
+        push_metrics(b, mut line)
+    } else if b.queue.len() > 0 {
+        line.push(queue_summary(b.queue), BASE)
+    }
+    if b.usage is .Some(u) {
+        if b.parts.gauge {
+            separate(mut line)
+            line.push(percent_left(u), BASE)
+            if b.parts.tokens && u.limit > 0 { line.push(" (${count_text(u.input)}/${count_text(u.limit)})", BASE) }
+        }
+    }
+    let identity: Vec<str> = []
+    if b.model.len() > 0 { identity.push(b.model.clone()) }
+    if b.root.len() > 0 { identity.push(b.root.clone()) }
+    if identity.len() > 0 {
+        separate(mut line)
+        line.push(std.text.join(identity, " · "), BASE)
+    }
+    push_title(b, mut line, width)
+    out.push(line.fit(width))
+    out
+}
+
+priv fn push_metrics(b: Bar, mut line: Text) {
+    if b.parts.turn {
+        separate(mut line)
+        line.push("#${b.turn}", BASE)
+    }
+    if b.parts.tokens {
+        if b.usage is .Some(u) {
+            separate(mut line)
+            let s: str = "↓${count_text(u.input)} ↑${count_text(u.output)}"
+            if u.reasoning > 0 { s.push(" ⚡${count_text(u.reasoning)}") }
+            line.push(s, Style { fg: .Rgb(0xffffff) })
+        }
+    }
+    if b.parts.timer {
+        if b.elapsed_ms is .Some(ms) {
+            separate(mut line)
+            // The toolbar has no hours: 75 minutes is 75m00s.
+            line.push(if ms < 60_000 { duration_text(ms) } else { "${ms / 60_000}m${two(ms / 1000 % 60)}s" }, BASE)
+        }
+    }
+    if b.parts.tools && b.tools > 0 {
+        separate(mut line)
+        line.push(if b.tools == 1 { "1 tool" } else { "${b.tools} tools" }, BASE)
+    }
+}
+
+priv fn push_title(b: Bar, mut line: Text, width: u64) {
+    let title = one_line(b.title)
+    let used = line.width()
+    if title.len() == 0 || used + 3 + 8 > width { return }
+    let room = width - used - 3
+    if cells(title) > room { title = "${cut(title, room - 3).trim_end()}..." }
+    line.push(spaces(std.num.max(2, width - used - cells(title) - 1)), BASE)
+    line.push(title, Style { fg: GREY, attrs: ITALIC })
+}
+
+pub fn file_name(path: str) -> str {
+    match try path.rfind("/") { .Ok(i) => path[i + 1..].clone(), .Err(_) => path.clone() }
+}
+
+/// `root` with the home directory shown as `~`.
+pub fn root_label(root: str, home: str) -> str {
+    if home.len() == 0 || home == "/" { return root.clone() }
+    if root == home { return "~" }
+    if root.starts_with("$home/") { "~${root[home.len()..]}" } else { root.clone() }
+}

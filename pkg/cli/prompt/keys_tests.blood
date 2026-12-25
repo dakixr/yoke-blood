@@ -1,0 +1,60 @@
+namespace cli
+
+/// The names of the keys in raw terminal input.
+priv fn names(bytes: str) -> str {
+    let k = Keyboard {}
+    let got = k.feed(bytes, false, 1_000_000)
+    got.append_move(k.feed("", false, 1_000_000_000))
+    let out: Vec<str> = []
+    for s in got {
+        match s {
+            .Pressed(p) => out.push(if p.pasted { "paste:${p.text}" } else { p.name.clone() }),
+            .Resized { cols, rows } => out.push("$cols by $rows"),
+            .CursorAt { row } => out.push("row $row"),
+        }
+    }
+    std.text.join(out, ",")
+}
+
+test "raw input has the names the binding table uses" {
+    assert names("a\r\n\t\x7f") == "a,enter,c-j,tab,backspace"
+    assert names("\x01\x0b\x18o\x18\x10\x1f\x03\x04") == "c-a,c-k,c-x,o,c-x,c-p,c-_,c-c,c-d"
+    assert names("\x1b[A\x1b[1;5C\x1b[Z\x1b[H\x1b[3~\x1b[5~") == "up,c-right,s-tab,home,delete,pageup"
+    assert names("\x1bv\x1b\r") == "escape v,escape enter"
+    assert names("\x1b") == "escape"
+    assert names("\x1b\x1b") == "escape escape"
+    assert names("\u{e9}\u{65e5}") == "\u{e9},\u{65e5}"
+}
+
+test "every binding has its own keys" {
+    let seen: Vec<str> = []
+    for b in bindings() {
+        for k in b.keys {
+            assert !seen.contains(k)
+            seen.push(k.clone())
+            assert find_action(k) == .Some(b.action)
+        }
+    }
+}
+
+test "help lists every binding" {
+    let help = shortcut_help(false)
+    for b in bindings() { assert help.contains(b.help) }
+    assert help.contains("`$$skill-name`")
+}
+
+test "a paste arrives whole, however it is cut up" {
+    assert names("\x1b[200~a\r\nb\x1b[201~c") == "paste:a\nb,c"
+    let k = Keyboard {}
+    let n = k.feed("\x1b[200~one ", false, 1).len() + k.feed("two\x1b[20", false, 2).len()
+    assert n == 0
+    let got = k.feed("1~", false, 3)
+    assert got.len() == 1 && got[0] is .Pressed(p) && p.text == "one two"
+}
+
+test "cursor reports are not keys" {
+    let k = Keyboard {}
+    k.expect_cursor()
+    let got = k.feed("\x1b[7;1R", false, 1)
+    assert got.len() == 1 && got[0] is .CursorAt { row: 6 }
+}
