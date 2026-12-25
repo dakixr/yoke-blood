@@ -13,9 +13,10 @@ pub struct Config {
     default_effort: Option<str> = .None
 }
 
-/// `shell` and `mcp` start denied.
-priv const DEFAULT_CAPABILITIES: [str; 8] = [
-    "file.read", "file.write", "file.search", "image.attach", "image.generate", "web.fetch", "web.research", "web.search",
+/// All built-in capabilities start allowed. Use `config.json` or `yoke-blood tools deactivate` to restrict them.
+priv const DEFAULT_CAPABILITIES: [str; 10] = [
+    "file.read", "file.write", "file.search", "image.attach", "image.generate",
+    "web.fetch", "web.research", "web.search", "shell", "mcp",
 ]
 
 pub fn Config.default() -> Config {

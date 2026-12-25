@@ -4,15 +4,17 @@ priv fn names(s: ToolSet) -> Vec<str> { tool_names(json_list(s.definitions)) }
 
 priv fn context(model: str) -> ToolContext { ToolContext { model: model.clone() } }
 
-test "shell is denied until a file allows it, and later files win" {
+test "all built-in capabilities start allowed, and later files win" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/h")?
-        assert !names(choose_tools(load_config([])?, context("deepseek"))).contains("command_exec")
-        std.sys.write_text("/h/global.json", r#"{"capabilities":{"shell":"allow","web.fetch":"deny"},"tools":{"write":"deny"}}"#)?
+        let base = load_config([])?
+        assert names(choose_tools(base.clone(), context("deepseek"))).contains("command_exec")
+        assert base.allows("shell", "command_exec") && base.allows("mcp", "mcp_call")
+        std.sys.write_text("/h/global.json", r#"{"capabilities":{"shell":"deny","web.fetch":"deny"},"tools":{"write":"deny"}}"#)?
         std.sys.write_text("/h/repo.json", r#"{"capabilities":{"web.fetch":"allow"},"default_model":"ZAI:glm","default_reasoning_effort":"MAX"}"#)?
         let c = load_config(["/h/global.json", "/h/none.json", "/h/repo.json"])?
         let got = names(choose_tools(c, context("deepseek")))
-        assert got.contains("command_exec") && got.contains("web_fetch") && got.contains("edit") && !got.contains("write")
+        assert !got.contains("command_exec") && got.contains("web_fetch") && got.contains("edit") && !got.contains("write")
         assert c.default_model == .Some("zai:glm") && c.default_effort == .Some("max")
     }
 }
@@ -25,8 +27,9 @@ test "a broken config file is an error, never a more open policy" {
             assert (try load_config(["/h/c.json"])) is .Err(_)
         }
         // Tool globs from old versions stand for the default policy.
-        std.sys.write_text("/h/c.json", r#"{"capabilities":{"shell":"allow"},"tools":{"*":"allow"}}"#)?
-        assert !load_config(["/h/c.json"])?.allows("shell", "command_exec")
+        std.sys.write_text("/h/c.json", r#"{"capabilities":{"shell":"deny"},"tools":{"*":"allow"}}"#)?
+        let legacy = load_config(["/h/c.json"])?
+        assert legacy.allows("shell", "command_exec") && !legacy.allows("custom", "other")
     }
 }
 

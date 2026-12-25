@@ -6,7 +6,8 @@ terminal and browser, in [Blood](https://github.com/anomalyco/blood).
 It includes the terminal UI, per-user daemon, embedded web UI, SQLite session
 store, MCP client, compaction, steering, process inspector, and OpenCode Go,
 Z.ai Coding Plan, ChatGPT Codex, and configured Chat Completions endpoints.
-Shell commands are off until you enable them.
+All built-in capabilities (including shell commands and MCP) are enabled by
+default.
 
 ```sh
 yoke-blood providers doctor
@@ -77,6 +78,7 @@ personal skills and the built-in `create-skill` and `yoke-sessions` skills.
 - No `yoke-mcp` server and no Agent Client Protocol (`yoke acp`).
 - Linux x86-64 and macOS on Apple silicon only.
 - Most PDFs need `pdftotext` installed to be read.
+- All built-in capabilities (`shell` and `mcp` included) are enabled by default.
 - Data lives in `~/.yoke-blood`. It never writes to `~/.yoke`.
 
 ## Third-party code
