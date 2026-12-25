@@ -237,7 +237,7 @@ priv fn prepare(job: std.json.Value) -> Option<yoke.Session> needs { Net,yoke.Tu
     let selected = upstream.find_model(available_models(home,provider),provider,model) ?? return .None
     let path = std.sys.Env.var("PATH") ?? ""
     let tools = yoke.choose_tools(config,yoke.ToolContext {
-        model:model.clone(),images:selected.images,generation:provider=="codex",rg:yoke.find_search_binary("rg",path).is_some(),fd:yoke.find_search_binary("fd",path).is_some(),
+        model:model.clone(),images:selected.images,media:provider=="codex" && model==yoke.ASTRA,generation:provider=="codex",rg:yoke.find_search_binary("rg",path).is_some(),fd:yoke.find_search_binary("fd",path).is_some(),
     })
     let (skills,_) = yoke.find_skills(dirs)
     let preamble = yoke.preamble(root,"$home/.yoke-blood","https://github.com/dakixr/yoke-blood")

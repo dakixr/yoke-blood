@@ -41,6 +41,11 @@ def answer(request):
             return [{"id": request["id"], "error": {"code": -32602, "message": "bad input"}}]
         if mode == "bad":
             result = []
+        elif mode == "media":
+            import base64
+
+            data = base64.b64encode(Path("tone.wav").read_bytes()).decode()
+            result = {"content": [{"type": "audio", "mimeType": "audio/wav", "data": data}]}
         elif mode == "huge":
             result = {"content": [{"type": "text", "text": "é" * 600000}],
                       "structuredContent": {"lines": list(range(2500))}}

@@ -63,10 +63,11 @@ priv fn catalog_models(home: str,dir: str,r: Request) -> Response needs { Net,st
                     .raw("currentReasoningEffort",if ready { q(model.default_effort) } else { "null" }).done())
             } else {
                 if !std.text.lower("${model.name} ${model.id}").contains(std.text.lower(param(r,"search"))) { continue }
-                let caps = yoke.Obj.new().bool("tools",true).bool("images",model.images).done()
+                let caps = yoke.Obj.new().bool("tools",true).bool("images",model.images)
+                if name=="codex" && model.id==yoke.ASTRA { caps=caps.bool("audio",true) }
                 list.push(yoke.Obj.new().str("id",model.id).str("name",model.name).str("provider",name)
                     .raw("reasoningEfforts",std.json.encode(model.efforts)).str("defaultReasoningEffort",model.default_effort)
-                    .raw("capabilities",caps).raw("contextWindowTokens","${model.context_window}").done())
+                    .raw("capabilities",caps.done()).raw("contextWindowTokens","${model.context_window}").done())
             }
         }
     }
@@ -147,7 +148,7 @@ priv fn tools(mut s: Server,mut db: store.Store,r: Request,id: str) -> Response 
     let all = config.clone()
     for (_,name,_) in yoke.tool_policies(config) { all.tools.insert(name.clone(),true) }
     for model in ["gpt",""] {
-        for raw in yoke.choose_tools(all,yoke.ToolContext {model:model.clone(),generation:true}).definitions {
+        for raw in yoke.choose_tools(all,yoke.ToolContext {model:model.clone(),generation:true,media:true}).definitions {
             let item = std.json.Value.parse(raw) ?? continue
             let f = item.get("function") ?? continue
             definitions.insert(field(f,"name"),f)

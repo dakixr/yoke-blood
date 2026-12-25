@@ -127,3 +127,25 @@ test "the image tool keeps legacy restrictions and accepts the new name" {
         assert got.contains("view_img") && !got.contains("attach_image") && !got.contains("extract_file_context")
     }
 }
+
+test "local media requires model support and respects policy" {
+    let c = Config.default()
+    let astra = ToolContext { model: ASTRA.clone(), media: true }
+    let tools = names(choose_tools(c, astra))
+    assert tools.contains("view_video") && tools.contains("listen_audio")
+    let other = names(choose_tools(c, context("gpt-6.2-sol")))
+    assert !other.contains("listen_audio") && !other.contains("view_video")
+    c.capabilities.insert("video.view", false)
+    c.tools.insert("listen_audio", false)
+    let disabled = names(choose_tools(c, astra))
+    assert !disabled.contains("view_video") && !disabled.contains("listen_audio")
+}
+
+test "audio duration counts at ten tokens a second without counting the data URL" {
+    let m = Message { role: .Tool, content: "ok", call_id: "one" }
+    let plain = estimate([m.clone()], ASTRA)
+    m.media.push(MediaPart {url:"data:audio/mpeg;base64,AAAA", at_ms:0, duration_ms:30000})
+    assert estimate([m.clone()], ASTRA) == plain + 300
+    assert estimate([m.clone()], "gpt-6.2-sol") == plain
+    assert !m.to_chat_json().contains("base64")
+}

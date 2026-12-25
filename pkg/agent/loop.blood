@@ -125,6 +125,8 @@ priv fn run_with_state(mut s: Session, call: ToolCall, mut context: Vec<Message>
                 ToolResult.of(json)
             },
             "image_generation" => generate(s, args, mut context)?,
+            "listen_audio" => inspect_media(s.workspace, args, false)?,
+            "view_video" => inspect_media(s.workspace, args, true)?,
             "view_img" => {
                 let number = std.u64.saturating_add(next_image_number(s.messages), next_image_number(context) - 1)
                 let (result, message) = view_img(s.workspace, number, args)?
@@ -172,7 +174,13 @@ priv fn run_group(mut s: Session, batch: Vec<ToolCall>, allowed: Vec<str>, mut c
     let results = invoke_group(mut s, batch, allowed, mut context)
     for i in 0..batch.len() {
         let result = results[i].clone()
-        s.messages.push(Message { role: .Tool, content: result.json.clone(), projected: result.shown.clone(), call_id: batch[i].id.clone() })
+        if result.media.len() > 0 {
+            if s.provider.name != "codex" || s.provider.model != ASTRA { result.media = [] }
+            else if !media_fits(s, result.media) {
+                result = ToolResult.of(failure("Media context full. Compact the session before inspecting more clips.").done())
+            }
+        }
+        s.messages.push(Message { role: .Tool, content: result.json.clone(), projected: result.shown.clone(), media: result.media.clone(), call_id: batch[i].id.clone() })
         on_event(.ToolEnd { call: batch[i].clone(), result })
     }
 }

@@ -124,3 +124,41 @@ priv fn project(v: std.json.Value, s: Session, tool: str) -> str
     if !full.is_empty() { o = o.str("full_output_path", full) }
     o.done()
 }
+
+/// Responses accepts inline MCP media. Keep the existing printable projection for the UI.
+priv fn inline_media(v: std.json.Value) -> Vec<yoke.MediaPart> {
+    let parts: Vec<yoke.MediaPart> = []
+    let xs = v.get_view("content") ?? return parts
+    let bytes: u64 = 0
+    for i in 0..xs.len() {
+        let item = xs.at_view(i) ?? continue
+        let kind = yoke.opt_str(item,"type") ?? ""
+        if kind != "audio" && kind != "image" { continue }
+        let mime = std.text.ascii_lower_str(yoke.opt_str(item,"mimeType") ?? "")
+        if !mime.starts_with("$kind/") { continue }
+        let canonical = match mime {
+            "audio/wave" | "audio/x-wav" | "audio/vnd.wave" => "audio/wav",
+            "audio/mp3" => "audio/mpeg",
+            "audio/m4a" | "audio/x-m4a" => "audio/mp4",
+            "audio/wav" | "audio/mpeg" | "audio/mp4" | "audio/webm" | "audio/ogg" |
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif" => mime.clone(),
+            _ => continue,
+        }
+        let data = yoke.opt_str(item,"data") ?? continue
+        let prefix = "data:$mime;base64,"
+        let payload = if data.starts_with(prefix) { data[prefix.len()..].clone() } else { data }
+        if payload.len()==0 || payload.len()>4_000_000-bytes { continue }
+        let decoded = std.enc.base64_decode_vec(payload,.Standard) ?? continue
+        if decoded.len()==0 { continue }
+        bytes += payload.len()
+        parts.push(yoke.MediaPart {url:"data:$canonical;base64,$payload",at_ms:0,duration_ms:0})
+        if parts.len()>=16 { break }
+    }
+    parts
+}
+
+test "inline MCP media accepts raw and prefixed data, skipping external URLs" {
+    let v = std.json.Value.parse(r#"{"content":[{"type":"audio","mimeType":"audio/x-wav","data":"YWJj"},{"type":"image","mimeType":"image/png","data":"data:image/png;base64,QUJD"},{"type":"audio","mimeType":"audio/ogg","data":"https://example.com/a"}]}"#)?
+    let parts = inline_media(v)
+    assert parts.len()==2 && parts[0].url=="data:audio/wav;base64,YWJj" && parts[1].url=="data:image/png;base64,QUJD"
+}

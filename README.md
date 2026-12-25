@@ -24,6 +24,39 @@ yoke-blood --headless "review this" # print the answer and exit
 A positional prompt works like `--prompt "prompt"`. Use `--headless` or `-p`
 for a single turn. Omit the prompt in headless mode to read from a pipe.
 
+## Audio and video with GPT-6.3 Astra
+
+Select `codex:gpt-6.3-astra` in `/model` or pass it for one session.
+The Codex default stays the same. Astra defaults to low reasoning effort
+and accepts `low`, `medium`, `high`, `xhigh` and `max`.
+
+```sh
+yoke-blood --model codex:gpt-6.3-astra "Listen to interview.wav and summarize the decisions"
+yoke-blood --model codex:gpt-6.3-astra "Inspect demo.mp4 and check the narration against the screen"
+```
+
+Install FFmpeg with `ffprobe` and the MP3 encoder `libmp3lame` for local files.
+The agent chooses when to call these read-only tools. Relative paths start
+at the workspace root.
+
+- `listen_audio` sends audio from a local recording or a video's sound track.
+- `view_video` sends six evenly spaced JPEG frames by default, labeled with
+  their sample times, plus matching audio if present. Set `frames` to 1–12
+  or `include_audio` to false. Sampling can miss brief events.
+- Both tools accept `start_ms` and `duration_ms`. The default window is
+  60 seconds and the maximum is 120 seconds per call. Longer files can be
+  inspected in successive windows. Use `yoke-blood tools deactivate video.view`
+  or `yoke-blood tools deactivate audio.listen` to disable each tool separately.
+  Disable both to prevent either local tool from sending audio.
+
+The [Codex model catalog](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/models-manager/models.json)
+lists text, images and audio for Astra. Yoke sends frames as `input_image`
+and audio as `input_audio` in a Responses function result. Compatible inline
+images and audio from MCP tools also reach Astra. The selected media is
+sent to the provider and stored with the session for replay. Switching to
+another model leaves only the text result in its requests. Compact the
+session when active tool media reaches 12 MiB of encoded data.
+
 ## Models and configuration
 
 Use `--image FILE` to attach an image to a prompt. Repeat it for multiple images.
@@ -102,6 +135,7 @@ You need Blood 0.0.23, Clang and OpenSSL 3 with its headers.
 . scripts/env.sh          # macOS only: finds Homebrew's OpenSSL 3
 blood check
 blood build app.main -o build/yoke-blood
+uv run --with websockets tests/parity/providers/media.py build/yoke-blood
 blood build fetch.main -o build/fetch
 scripts/test_tls.sh build/fetch
 ```

@@ -1282,5 +1282,79 @@
     "type": "object"
    }
   }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "listen_audio",
+   "description": "Listen to a local audio file or the sound track of a video. Returns actual audio for speech, music, and sound analysis. Defaults to the first minute. Use start_ms and duration_ms to inspect other sections, up to 120 seconds per call.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string",
+      "description": "Local file path, relative to the workspace or absolute."
+     },
+     "start_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 604800000,
+      "default": 0
+     },
+     "duration_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120000,
+      "default": 60000
+     }
+    },
+    "required": [
+     "path"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "view_video",
+   "description": "Inspect a local video as timestamped, evenly sampled frames and the matching audio if present. For fast motion request a shorter interval or more frames. Defaults to the first minute. Use start_ms and duration_ms to inspect other sections, up to 120 seconds per call.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string",
+      "description": "Local file path, relative to the workspace or absolute."
+     },
+     "start_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 604800000,
+      "default": 0
+     },
+     "duration_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120000,
+      "default": 60000
+     },
+     "frames": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 12,
+      "default": 6
+     },
+     "include_audio": {
+      "type": "boolean",
+      "default": true
+     }
+    },
+    "required": [
+     "path"
+    ],
+    "additionalProperties": false
+   }
+  }
  }
 ]

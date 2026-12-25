@@ -3,7 +3,7 @@ namespace daemon
 priv layer Human(move mode: str, move manager: mcpclient.Manager): yoke.Extensions needs { Net, std.sys.Stdio, mcpclient.Runtime, std.tasks.Tasks } {
     defer mcpclient.Manager.close(move manager)
     fn blocked(call: yoke.ToolCall) -> Option<str> {
-        let read = ["read","rg","fd","grep","find","ls","web_fetch","web_search","web_research","view_img","mcp_inspect","process_read","skill"]
+        let read = ["read","rg","fd","grep","find","ls","web_fetch","web_search","web_research","view_img","listen_audio","view_video","mcp_inspect","process_read","skill"]
         if mode=="full-access" || read.any({ x => x==call.name }) || (mode=="auto-accept-edits" && edit_tool(call.name)) { return .None }
         if mode=="plan" { return .Some("Plan mode permits read-only tools. Switch mode before executing changes.") }
         if permission(call) { return .None }

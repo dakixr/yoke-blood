@@ -23,6 +23,8 @@ pub fn Role.name(r: Role) -> str {
     call_id: str = ""
     /// Text and images in order. When set, these are the content and `content` is empty.
     parts: Vec<Part> = []
+    /// Typed tool output, kept separate from printable text.
+    media: Vec<MediaPart> = []
 }
 
 pub fn Message.system(move content: str) -> Message { Message { role: .System, content } }

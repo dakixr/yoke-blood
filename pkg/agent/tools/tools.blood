@@ -2,7 +2,7 @@
 namespace yoke
 
 /// `json` is stored in the session. `shown`, when set, is the shorter form sent to the model.
-pub struct ToolResult { json: str, shown: str = "", ok: bool = true }
+pub struct ToolResult { json: str, shown: str = "", ok: bool = true, media: Vec<MediaPart> = [] }
 
 pub fn ToolResult.of(move json: str) -> ToolResult { ToolResult { json, ok: !json.starts_with("{\"ok\":false") } }
 
@@ -34,9 +34,9 @@ pub fn Workspace.display(w: Workspace, path: str) -> str {
 }
 
 /// Every built-in tool. `choose_tools` decides which of them a session gets.
-pub const TOOL_NAMES: [str; 17] = [
+pub const TOOL_NAMES: [str; 19] = [
     "read", "edit", "write", "command_exec", "rg", "fd", "apply_patch", "python_exec",
-    "process_input", "process_read", "process_cancel", "view_img", "image_generation", "web_fetch", "web_search", "web_research", "skill",
+    "process_input", "process_read", "process_cancel", "view_img", "listen_audio", "view_video", "image_generation", "web_fetch", "web_search", "web_research", "skill",
 ]
 
 /// Tools that change nothing and keep no state, so calls next to each other can run together.

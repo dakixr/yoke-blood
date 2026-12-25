@@ -2,7 +2,7 @@ namespace yoke
 
 /// Splits a conversation into `instructions` and input items. Leading system messages become
 /// instructions; later ones stay in place as developer messages, so the cached prefix survives.
-pub fn responses_messages(messages: Vec<Message>, codex: bool) -> (str, Vec<str>) {
+pub fn responses_messages(messages: Vec<Message>, codex: bool, media: bool = false) -> (str, Vec<str>) {
     let instructions: Vec<str> = []
     let items: Vec<str> = []
     for m in close_tool_batches(messages) {
@@ -17,7 +17,21 @@ pub fn responses_messages(messages: Vec<Message>, codex: bool) -> (str, Vec<str>
             },
             .Tool => {
                 let output = if m.projected.len() > 0 { m.projected.clone() } else { m.content.clone() }
-                items.push(Obj.new().str("type", "function_call_output").str("call_id", m.call_id).str("output", output).done())
+                let item = Obj.new().str("type", "function_call_output").str("call_id", m.call_id)
+                if codex && media && m.media.len() > 0 {
+                    let parts: Vec<str> = [input_text(output)]
+                    for part in m.media {
+                        if part.url.starts_with("data:audio/") {
+                            parts.push(Obj.new().str("type","input_audio").str("audio_url",part.url).done())
+                        } else if part.url.starts_with("data:image/") {
+                            if part.duration_ms > 0 { parts.push(input_text("Frame at ${part.at_ms} ms")) }
+                            parts.push(Obj.new().str("type","input_image").str("image_url",part.url).done())
+                        }
+                    }
+                    items.push(item.raw("output",json_list(parts)).done())
+                } else {
+                    items.push(item.str("output",output).done())
+                }
             },
             .Assistant if m.calls.len() > 0 => {
                 if m.content.len() > 0 { items.push(text_item("assistant", [m.content.clone()], codex)) }

@@ -1,0 +1,122 @@
+/// Local media for Responses tool outputs. Only the small text result goes to the UI.
+namespace yoke
+
+@derive(Eq, std.Json) pub struct MediaPart {
+    url: str
+    at_ms: u64
+    duration_ms: u64
+}
+
+pub const ASTRA: str = "gpt-6.3-astra"
+
+priv fn media_binary(name: str, path: str) -> str needs { std.sys.Fs } fails { BadArgs } {
+    find_search_binary(name, path) ?? fail BadArgs { message: "Install FFmpeg ($name) to inspect local media." }
+}
+
+priv fn capture_media(binary: str, move args: Vec<str>) -> Vec<u8>
+    needs { std.sys.Process } fails { BadArgs } {
+    let cmd = std.sys.command(binary)
+    cmd.args = args
+    cmd.timeout_ns = 15_000_000_000
+    let runs = std.sys.run_capture_batch([cmd], 1) ?? fail BadArgs { message: "Could not run $binary." }
+    let r = runs.get_view(0) ?? fail BadArgs { message: "No result from $binary." }
+    if r.timed_out { fail BadArgs { message: "Media decoding timed out. Try a shorter clip." } }
+    if r.status is .Code { code } && code == 0 && r.stdout.len() > 0 && r.stdout.len() <= 1_500_000 {
+        return r.stdout.clone()
+    }
+    fail BadArgs { message: "Cannot decode this media stream. Check the format and requested time range." }
+}
+
+/// No playlist, pipe, remote URL or nested network input.
+priv fn media_input() -> Vec<str> {
+    ["-v", "error", "-protocol_whitelist", "file", "-format_whitelist",
+        "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegts,flv,ogg,wav,flac,mp3,aac,aiff,opus"]
+}
+
+priv fn clip_bytes(binary: str, path: str, at: u64, duration: u64, audio: bool) -> Vec<u8>
+    needs { std.sys.Process } fails { BadArgs } {
+    let args = media_input()
+    args.append_move(["-nostdin", "-threads", "1", "-ss", "${at}ms", "-i", path.clone()])
+    if audio {
+        args.append_move(["-t", "${duration}ms", "-map", "0:a:0", "-map_metadata", "-1", "-ac", "1", "-ar", "24000",
+            "-c:a", "libmp3lame", "-b:a", "64k", "-f", "mp3", "pipe:1"])
+    } else {
+        args.append_move(["-map", "0:V:0", "-frames:v", "1", "-vf",
+            "scale=w='min(960,iw)':h='min(960,ih)':force_original_aspect_ratio=decrease",
+            "-threads", "1", "-q:v", "4", "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"])
+    }
+    capture_media(binary, move args)?
+}
+
+priv fn inspect_media(w: Workspace, args: std.json.Value, video: bool) -> ToolResult
+    needs { ProcessNeeds, std.tasks.Tasks } fails { BadArgs } {
+    if video { only_keys(args, ["path","start_ms","duration_ms","frames","include_audio"])? }
+    else { only_keys(args, ["path","start_ms","duration_ms"])? }
+    let path = w.resolve(filled_arg(args,"path")?)?
+    if !is_file(path) { fail BadArgs { message: "Media file not found: $path" } }
+    let start = int_arg(args,"start_ms",0,604_800_000)? ?? 0
+    let length = int_arg(args,"duration_ms",1,120_000)? ?? 60_000
+    let frames = int_arg(args,"frames",1,12)? ?? 6
+    let sound = if args.get_view("include_audio") is .Some(v) {
+        v.as_bool() ?? fail BadArgs { message: "include_audio must be a boolean" }
+    } else { true }
+    let search_path = env_get(base_env(w),"PATH") ?? "/usr/bin:/bin"
+    let ffmpeg = media_binary("ffmpeg",search_path)?
+    let probe = media_binary("ffprobe",search_path)?
+    let query = media_input()
+    query.append_move(["-show_entries","format=duration:stream=codec_type","-of","json","-i",path.clone()])
+    let bytes = capture_media(probe,move query)?
+    let info = std.json.Value.parse(std.text.from_utf8_lossy(bytes.view_of())) ?? fail BadArgs { message:"Invalid media metadata." }
+    let streams = info.get_view("streams") ?? std.json.Value.Null
+    let has_audio = false
+    let has_video = false
+    for i in 0..streams.len() {
+        let stream = streams.at_view(i) ?? continue
+        let kind = opt_str(stream,"codec_type")
+        if kind == .Some("audio") { has_audio = true }
+        if kind == .Some("video") { has_video = true }
+    }
+    if video && !has_video { fail BadArgs { message:"No video stream found." } }
+    if !video && !has_audio { fail BadArgs { message:"No audio stream found." } }
+    let format = info.get_view("format") ?? std.json.Value.Null
+    let seconds = (try std.num.parse_f64(opt_str(format,"duration") ?? "")).ok() ?? 0.0
+    if !(seconds > 0.0 && seconds <= 604800.0) { fail BadArgs { message:"Missing or invalid media duration." } }
+    let total = (seconds * 1000.0).to_u64()
+    if start >= total { fail BadArgs { message:"start_ms is beyond the end of the file ($total ms)." } }
+    let duration = std.num.min(length,total-start)
+    let parts: Vec<MediaPart> = []
+    let size: u64 = 0
+    if video {
+        let count = std.num.min(frames,duration)
+        for i in 0..count {
+            if std.tasks.scope_cancelled() { fail BadArgs { message:"Cancelled" } }
+            let at = start + duration * i / count
+            let frame = clip_bytes(ffmpeg,path,at,0,false) ?? {
+                if parts.len() > 0 { break }
+                fail BadArgs { message:"Cannot decode a video frame at $at ms." }
+            }
+            size += frame.len()
+            if size > 3_000_000 { fail BadArgs { message:"Video frames too large. Request fewer frames." } }
+            parts.push(MediaPart { url:"data:image/jpeg;base64,${std.enc.base64_str(frame.view_of(),.Standard)}",at_ms:at,duration_ms:duration })
+        }
+    }
+    let result = ok().str("path",path).raw("start_ms","$start").raw("duration_ms","$duration")
+        .raw("file_duration_ms","$total").raw("frames","${parts.len()}").bool("audio",sound && has_audio)
+    if sound && has_audio {
+        let clip = clip_bytes(ffmpeg,path,start,duration,true)?
+        parts.push(MediaPart { url:"data:audio/mpeg;base64,${std.enc.base64_str(clip.view_of(),.Standard)}",at_ms:start,duration_ms:duration })
+    }
+    ToolResult { json: result.done(), media: parts }
+}
+
+/// Reserve space for ordinary messages in the 32 MiB worker transport.
+priv fn media_fits(s: Session, parts: Vec<MediaPart>) -> bool {
+    let size: u64 = 0
+    for part in parts { size += part.url.len() }
+    let offset: u64 = 0
+    if s.checkpoints.len() > 0 { offset = s.checkpoints[s.checkpoints.len()-1].offset }
+    for i in offset..s.messages.len() {
+        for part in s.messages[i].media { size += part.url.len() }
+    }
+    size <= 12_582_912
+}

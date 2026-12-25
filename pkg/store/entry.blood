@@ -51,6 +51,7 @@ pub fn message_json(m: yoke.Message, extra: Extra = Extra {}) -> str {
         yoke.Obj.new().str("id", c.id).str("type", "function").raw("function", f).done()
     })
     let o = yoke.Obj.new().str("role", m.role.name()).str("content", m.content)
+    if m.media.len() > 0 { o = o.raw("tool_media", std.json.encode(m.media)) }
     o = opt_field(move o, "tool_call_id", if m.role == .Tool { .Some(m.call_id.clone()) } else { .None })
     o = o.raw("tool_calls", yoke.json_list(calls))
     o = opt_field(move o, "phase", extra.phase)
@@ -93,6 +94,9 @@ pub fn parse_message(json: str, projected: str = "") -> yoke.Message fails { Err
         }
     }
     yoke.Message {
+        media: if role == .Tool && v.get_view("tool_media") is .Some(parts) {
+            std.json.decode<Vec<yoke.MediaPart>>(parts.encode()) ?? fail corrupt("Invalid tool media.")
+        } else { [] },
         role, calls, content: content_text(v), projected: projected.clone(),
         reasoning: yoke.opt_str(v, "reasoning_content"), call_id: yoke.opt_str(v, "tool_call_id") ?? "",
     }

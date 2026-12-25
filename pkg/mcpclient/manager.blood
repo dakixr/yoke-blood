@@ -155,7 +155,7 @@ priv fn inspection(m: Manager, server: Server, args: std.json.Value, token: std.
     } catch { Error { message } => o.str("status", "error").raw("tools", "[]").str("error", message).done() }
 }
 
-priv fn call_tool(mut s: Session, tool: str, arguments: str, token: std.tasks.CancelToken) -> str
+priv fn call_tool(mut s: Session, tool: str, arguments: str, token: std.tasks.CancelToken) -> yoke.ToolResult
     needs { Sys, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Error } {
     let server = s.server.name.clone()
     if !s.server.supports(tool) { fail problem("MCP tool is disabled: $server/$tool") }
@@ -166,10 +166,12 @@ priv fn call_tool(mut s: Session, tool: str, arguments: str, token: std.tasks.Ca
     let params = yoke.Obj.new().str("name", tool).raw("arguments", arguments).done()
     let timeout = s.server.timeout_ms
     let result = rpc(mut s, "tools/call", params, timeout, token)?
-    project(result, s, tool)?
+    let output = yoke.ToolResult.of(project(result, s, tool)?)
+    if output.ok { output.media = inline_media(result) }
+    output
 }
 
-priv fn dispatch(m: Manager, call: yoke.ToolCall, token: std.tasks.CancelToken) -> str
+priv fn dispatch(m: Manager, call: yoke.ToolCall, token: std.tasks.CancelToken) -> yoke.ToolResult
     needs { Sys, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Error } {
     let args = std.json.Value.parse(call.arguments) ?? fail problem("Tool arguments must be a valid JSON object")
     if !args.is_object() { fail problem("Tool arguments must decode to a JSON object") }
@@ -197,7 +199,7 @@ priv fn dispatch(m: Manager, call: yoke.ToolCall, token: std.tasks.CancelToken) 
             let paths = m.state.with_mutex { mut st => std.json.encode(st.config.paths) }
             o = o.raw("config_paths", paths)
         }
-        return o.done()
+        return yoke.ToolResult.of(o.done())
     } }
     let results: Vec<str> = []
     for s in config.servers {
@@ -213,13 +215,12 @@ priv fn dispatch(m: Manager, call: yoke.ToolCall, token: std.tasks.CancelToken) 
         return answer?
     }
     if name is .Some(n) && results.is_empty() { fail problem("Unknown or disabled MCP server: $n") }
-    yoke.ok().raw("servers", yoke.json_list(results)).raw("config_paths", std.json.encode(config.paths)).done()
+    yoke.ToolResult.of(yoke.ok().raw("servers", yoke.json_list(results)).raw("config_paths", std.json.encode(config.paths)).done())
 }
 
 priv fn execute(m: Manager, call: yoke.ToolCall, token: std.tasks.CancelToken) -> yoke.ToolResult
     needs { Sys, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
-    let json = dispatch(m, call, token) catch { Error { message } => yoke.failure(message).done() }
-    yoke.ToolResult.of(json)
+    dispatch(m, call, token) catch { Error { message } => yoke.ToolResult.of(yoke.failure(message).done()) }
 }
 
 /// Full unfiltered inventory for the CLI, including tools disabled by policy.

@@ -12,7 +12,7 @@ priv struct Request { fields: Vec<Field>, input: Vec<str> }
 
 priv fn build_request(c: Config, key: str, turn_state: Option<str>, messages: Vec<yoke.Message>, tools: str, wire: Wire) -> Request
     fails { yoke.ProviderError } {
-    let (instructions, input) = yoke.responses_messages(messages, true)
+    let (instructions, input) = yoke.responses_messages(messages, true, c.model == yoke.ASTRA)
     let lite = is_lite(c.model)
     let socket = wire is .WebSocket
     let reasoning = yoke.Obj.new().str("effort", c.effort).str("summary", "auto")

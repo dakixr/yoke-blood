@@ -17,6 +17,8 @@ priv const FULL: str = "none low medium high xhigh max"
 /// Models offered for selection.
 pub fn models() -> Vec<upstream.Model> {
     [
+        upstream.Model { id: yoke.ASTRA.clone(), name: "GPT-6.3 Astra", context_window: 272_000,
+            efforts: SOL.split(" "), default_effort: "low", images: true },
         model("gpt-6.2-sol", "GPT-6.2 Sol", SOL),
         model("gpt-6.1-sol", "GPT-6.1 Sol", SOL),
         model("gpt-6.1-terra", "GPT-6.1 Terra", FULL),
@@ -35,7 +37,7 @@ pub fn find_model(id: str) -> upstream.Model fails { yoke.ProviderError } {
 }
 
 /// Models that need the Responses Lite request contract.
-priv fn is_lite(model: str) -> bool { model == "gpt-5.6-luna" }
+priv fn is_lite(model: str) -> bool { model == "gpt-5.6-luna" || model == yoke.ASTRA }
 
 pub struct Config {
     pub model: str
@@ -72,7 +74,7 @@ pub fn Config.new(data_dir: str, model_id: str, effort: Option<str>) -> Config f
 pub fn Config.from_env(data_dir: str, model_id: Option<str>, effort: Option<str>, env: |str| -> Option<str>) -> Config
     fails { yoke.ProviderError } {
     let id = model_id.clone() ?? first(env, "YOKE_CODEX_MODEL", "YOKE_CODEX_WEBSOCKETS_MODEL") ?? DEFAULT_MODEL
-    let level = effort.clone() ?? first(env, "YOKE_CODEX_REASONING_EFFORT", "YOKE_CODEX_WEBSOCKETS_REASONING_EFFORT") ?? "medium"
+    let level = effort.clone() ?? first(env, "YOKE_CODEX_REASONING_EFFORT", "YOKE_CODEX_WEBSOCKETS_REASONING_EFFORT") ?? (if id == yoke.ASTRA { "low" } else { "medium" })
     let c = Config.new(data_dir, id, .Some(level))?
     if first(env, "YOKE_CODEX_DOMAIN", "") is .Some(domain) {
         c.base_url = base_url_for_domain(domain)?
@@ -81,7 +83,7 @@ pub fn Config.from_env(data_dir: str, model_id: Option<str>, effort: Option<str>
     }
     c.api_key = first(env, "YOKE_CODEX_API_KEY", "")
     c.originator = first(env, "YOKE_CODEX_ORIGINATOR", "") ?? "yoke"
-    c.verbosity = first(env, "YOKE_CODEX_TEXT_VERBOSITY", "YOKE_CODEX_WEBSOCKETS_TEXT_VERBOSITY") ?? "medium"
+    c.verbosity = first(env, "YOKE_CODEX_TEXT_VERBOSITY", "YOKE_CODEX_WEBSOCKETS_TEXT_VERBOSITY") ?? (if id == yoke.ASTRA { "low" } else { "medium" })
     if first(env, "YOKE_CODEX_TIMEOUT_SECONDS", "YOKE_CODEX_WEBSOCKETS_TIMEOUT_SECONDS") is .Some(t) {
         c.timeout_ms = (number(t, "YOKE_CODEX_TIMEOUT_SECONDS")? * 1000.0).to_u64()
     }

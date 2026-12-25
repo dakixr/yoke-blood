@@ -14,8 +14,8 @@ pub struct Config {
 }
 
 /// All built-in capabilities start allowed. Use `config.json` or `yoke-blood tools deactivate` to restrict them.
-priv const DEFAULT_CAPABILITIES: [str; 10] = [
-    "file.read", "file.write", "file.search", "image.attach", "image.generate",
+priv const DEFAULT_CAPABILITIES: [str; 12] = [
+    "file.read", "file.write", "file.search", "image.attach", "image.generate", "audio.listen", "video.view",
     "web.fetch", "web.research", "web.search", "shell", "mcp",
 ]
 
@@ -112,6 +112,7 @@ pub struct ToolContext {
     /// The model without its provider, such as `gpt-6.1-sol`.
     model: str
     generation: bool = false
+    media: bool = false
     images: bool = true
     rg: bool = true
     fd: bool = true
@@ -138,6 +139,8 @@ priv fn inventory(x: ToolContext) -> Vec<(str, str, str, bool)> {
         ("shell", "process_read", TOOL_PROCESS_READ, true),
         ("shell", "process_cancel", TOOL_PROCESS_CANCEL, true),
         ("image.attach", "view_img", TOOL_VIEW_IMG, x.images),
+        ("audio.listen", "listen_audio", TOOL_LISTEN_AUDIO, x.media),
+        ("video.view", "view_video", TOOL_VIEW_VIDEO, x.media && x.images),
         ("image.generate", "image_generation", TOOL_IMAGE_GENERATION, x.generation),
         ("web.fetch", "web_fetch", TOOL_WEB_FETCH, true),
         ("web.search", "web_search", TOOL_WEB_SEARCH, true),
