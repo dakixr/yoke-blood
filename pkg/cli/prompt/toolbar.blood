@@ -25,6 +25,7 @@ pub struct Bar {
     active: bool = false
     stopping: bool = false
     status: str = ""
+    notice: str = ""
     queue: Vec<QueueItem> = []
     images: Vec<str> = []
     usage: Option<ContextUse> = .None
@@ -96,6 +97,9 @@ pub fn Bar.view(b: Bar, width: u64) -> Vec<Text> {
     if b.active && b.stopping {
         let what: str = if b.status.starts_with("Cancelling ") { b.status.clone() } else { "Cancelling model request" }
         line.push(" $what...", Style { fg: .Rgb(0xd04040) })
+    } else if b.notice.len() > 0 {
+        line.push(" ${b.notice}", LIVE)
+        if b.active { push_metrics(b, mut line) }
     } else if b.active {
         line.push(" ${FRAMES[b.frame % 4]} ", LIVE)
         line.push(if b.status.len() > 0 { b.status.clone() } else { "Thinking" }, LIVE)

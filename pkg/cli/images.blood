@@ -47,10 +47,7 @@ priv fn hex(c: u8) -> Option<u8> {
 
 priv fn attach_named(mut u: Ui, raw: str) needs { Backend, std.sys.Fs } {
     match find_image(raw, u.session.root) {
-        .Ok(path) => {
-            attach(mut u, path)
-            u.note("Attached image: ${file_name(path)}")
-        },
+        .Ok(path) => attach(mut u, path),
         .Err(why) => u.note(why),
     }
 }

@@ -28,11 +28,8 @@ priv fn on_answer(mut u: Ui, e: Event, now: u64) needs { Backend } {
             u.models = list.clone()
             if list.len() == 0 { u.note("No models advertised by providers.") } else { u.open_menu(model_menu(list, u.session)) }
         },
-        .ModelSwitched { model, effort, warning } => {
+        .ModelSwitched { warning, .. } => {
             if warning.len() > 0 { u.note("Model switched, but session metadata was not saved: $warning") }
-            let context: str = if model.context > 0 { ", ctx=${model.context}" } else { "" }
-            let thinking: str = if effort.len() > 0 { ", thinking=$effort" } else { "" }
-            u.note("model switched to ${model.provider}:${model.id}$context$thinking")
         },
         .Tools(list) => {
             if !asked(mut u, .Tools) { return }
@@ -51,7 +48,8 @@ priv fn on_answer(mut u: Ui, e: Event, now: u64) needs { Backend } {
             }
         },
         .Navigated { messages, editor, summarized } => {
-            u.note(if summarized { "Navigated to selected point with branch summary." } else { "Navigated to selected point." })
+            u.navigating = false
+            if summarized { u.note("Navigated to selected point with branch summary.") }
             u.blocks.append_move(history_blocks(messages))
             if editor is .Some(s) { u.editor.set(s) }
         },
@@ -85,7 +83,7 @@ priv fn on_answer(mut u: Ui, e: Event, now: u64) needs { Backend } {
             if runs.len() == 0 { u.note("No SDK agent runs yet.") } else { u.say(.Rows(agent_table(runs))) }
         },
         .SkillActivated { name } => {
-            u.note("Activated skill: $name")
+            show_briefly(mut u, "Activated skill: $name", now)
             let rest = std.mem.replace(mut u.after_skill, "")
             if rest.len() > 0 { u.submit(rest, false, now) }
         },
@@ -160,11 +158,7 @@ priv fn choose_session(mut u: Ui) {
 
 priv fn on_done(mut u: Ui, r: Request) needs { Backend } {
     match r {
-        .SetTitle { .. } | .RegenerateTitle => u.note("Updated session title: ${u.session.title}"),
-        .SetPinned { pinned } => u.note("Session ${if pinned { "pinned" } else { "unpinned" }}: ${u.session.id}"),
-        .LabelEntry { .. } => u.note("Updated tree label."),
         .SelectTools { .. } => u.note(u.tool_note.clone()),
-        .SaveQueue { items, .. } => u.note("Queue updated: ${items.len()} pending."),
         .SetMcpServer { server, scope, enabled } => {
             u.note("MCP server $server ${if enabled { "enabled" } else { "disabled" }} for ${scope_name(scope)}.")
             u.load(.Mcp { open: "" }, .Mcp { tools: false })
@@ -185,7 +179,14 @@ priv fn on_failed(mut u: Ui, r: Request, text: str, now: u64) {
         },
         .ActivateSkill { .. } | .SwitchModel { .. } => u.note(text),
         .RegenerateTitle => u.note("Could not regenerate session title."),
-        .Compact => u.say(.Error("Compaction failed: $text")),
+        .Compact => {
+            u.compacting = false
+            u.say(.Error("Compaction failed: $text"))
+        },
+        .Navigate { .. } => {
+            u.navigating = false
+            u.say(.Error(text.clone()))
+        },
         .OpenSession { .. } => {
             u.say(.Rows([error_line(text)]))
             u.closing = .Now

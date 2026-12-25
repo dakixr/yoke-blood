@@ -13,6 +13,7 @@ pub fn Ui.on(mut u: Ui, e: Event, now: u64) needs { Backend } {
         },
         .Settled { input, outcome, text } => on_settled(mut u, input, outcome, text, now),
         .Compacted(c) => {
+            u.compacting = false
             u.turn.running = false
             u.note(if c.reason == "none" { "Nothing to compact right now." } else { compaction_line(c) })
         },
@@ -28,7 +29,13 @@ pub fn Ui.on(mut u: Ui, e: Event, now: u64) needs { Backend } {
         .Skills(list) => { u.skills = list.clone() },
         .Notice(s) => u.note(s),
         .Warning(s) => u.say(.Warning(s.clone())),
-        .Connected(up) => u.note(if up { "Reconnected to the daemon." } else { "Lost the daemon. Reconnecting..." }),
+        .Connected(up) => {
+            if up { show_briefly(mut u, "Reconnected to the daemon.", now) }
+            else {
+                u.flash_until = 0
+                u.note("Lost the daemon. Reconnecting...")
+            }
+        },
         _ => on_answer(mut u, e, now),
     }
     next_request(mut u)
@@ -64,11 +71,13 @@ priv fn on_opened(mut u: Ui, session: SessionInfo, messages: Vec<Message>, image
     u.view = View {}
     u.turn = Turn { number: u.turn.number }
     u.calls = []
+    u.flash_until = 0
+    u.compacting = false
+    u.navigating = false
     match reason {
-        .New => u.note("Started new session ${session.id}"),
+        .New | .Started => {},
         .Forked => u.note("Forked session $old -> ${session.id}"),
         .Resumed => u.blocks.append_move(history_blocks(messages)),
-        .Started => {},
     }
     let first = !u.open
     u.open = true
@@ -189,7 +198,6 @@ pub fn Ui.submit(mut u: Ui, text: str, queue: bool, now: u64) needs { Backend } 
         }
         u.local.push(id.clone())
         u.say(.User(text.clone()))
-        if steer { u.note("Model steered.") }
     }
     Backend.send(.Submit { id, text: text.clone(), images, delivery: if steer { .Steer } else { .Queue } })
 }

@@ -47,7 +47,7 @@ test "a turn runs, is steered, and late events of the old one are dropped" {
         write(mut u, "second", "enter", 3 * SECOND)
         u.on(.Turn { input: "inp_t1", event: .Commentary("late") }, 3 * SECOND)
         u.on(.Settled { input: "inp_t1", outcome: .Stopped, text: "" }, 3 * SECOND)
-        assert output(mut u) == "---\nuser:\nsecond\n---\nnote Model steered.\n"
+        assert output(mut u) == "---\nuser:\nsecond\n---\n"
         u.on(running("inp_t2", []), 3 * SECOND)
         u.on(.Settled { input: "inp_t2", outcome: .Completed, text: "ok" }, 70 * SECOND)
         assert output(mut u) == "\nok\n\nWorked for 1m09s · 1 tool\n\x07"
@@ -77,6 +77,30 @@ test "Tab queues, Esc Esc stops, and a queued prompt shows when it starts" {
         assert output(mut u) == "---\nuser:\ntwo\n---\n\ndone\n\n"
         let sent = Shared.with_mutex(fake, { mut f => f.take_requests() })
         assert sent[3] == Request.Stop { input: "inp_t1" }
+    }
+    Shared.release_mutex(move fake)
+}
+
+test "brief toolbar updates expire without entering the transcript" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = started()
+        let _ = output(mut u)
+        u.on(.SkillActivated { name: "demo" }, SECOND)
+        assert screen(mut u, SECOND).contains("Activated skill: demo")
+        assert !screen(mut u, 4 * SECOND).contains("Activated skill")
+        u.on(.Connected(true), 5 * SECOND)
+        assert screen(mut u, 5 * SECOND).contains("Reconnected")
+        write(mut u, "/compact", "enter", 6 * SECOND)
+        assert screen(mut u, 6 * SECOND).contains("Compacting conversation")
+        assert output(mut u) == ""
+        u.on(.Compacted(Compaction { reason: "none" }), 9 * SECOND)
+        assert !screen(mut u, 9 * SECOND).contains("Compacting conversation")
+        assert output(mut u) == "note Nothing to compact right now.\n"
+        u.on(.Navigated { messages: [], editor: .None, summarized: false }, 10 * SECOND)
+        assert output(mut u) == ""
+        u.on(.Navigated { messages: [], editor: .None, summarized: true }, 11 * SECOND)
+        assert output(mut u).contains("with branch summary")
     }
     Shared.release_mutex(move fake)
 }

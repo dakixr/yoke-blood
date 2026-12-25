@@ -93,6 +93,7 @@ priv fn run_screen(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
         }
         let until = earlier(keys.deadline(), if dirty { draw_at } else { 0 })
         until = earlier(until, tick_at)
+        if u.flash_until > 0 { until = earlier(until, u.flash_until) }
         if u.chord.len() > 0 { until = earlier(until, u.chord_until) }
         if watching { until = earlier(until, list_at) }
         if u.closing is .WhenIdle { until: end } { until = earlier(until, end) }
@@ -119,6 +120,10 @@ priv fn run_screen(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
             if n > 0 { signals = keys.feed(input.view_of()[0..n.to_u64()], host.last_read_was_report(), then) }
         } else if keys.deadline() != 0 && then >= keys.deadline() {
             signals = keys.feed("", false, then)
+        }
+        if u.flash_until > 0 && then >= u.flash_until {
+            u.flash_until = 0
+            dirty = true
         }
         u.expire(then)
         for s in signals {

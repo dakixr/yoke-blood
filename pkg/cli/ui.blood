@@ -65,6 +65,10 @@ pub struct Ui {
     search: Option<HistorySearch> = .None
     chord: str = ""
     chord_until: u64 = 0
+    compacting: bool = false
+    navigating: bool = false
+    flash: str = ""
+    flash_until: u64 = 0
     menu: Menu = Menu {}
     panes: Panes = Panes {}
     tree: TreePicker = TreePicker {}
@@ -108,6 +112,11 @@ pub fn Ui.say_first(mut u: Ui, rows: Vec<Text>) {
     u.blocks.append_move(later)
 }
 
+priv fn show_briefly(mut u: Ui, text: str, now: u64) {
+    u.flash = text.clone()
+    u.flash_until = now + 3_000_000_000
+}
+
 pub fn Ui.note(mut u: Ui, s: str) { u.blocks.push(.Notice(s.clone())) }
 
 /// Whether the UI should end now.
@@ -143,10 +152,7 @@ pub fn Ui.press(mut u: Ui, p: Press, now: u64) needs { Backend, std.sys.Fs, std.
         .Tree => {
             match u.tree.press(p, u.height) {
                 .Open => {},
-                .Closed => {
-                    u.mode = .Prompt
-                    u.note("Tree navigation cancelled.")
-                },
+                .Closed => { u.mode = .Prompt },
                 .Picked(id) => pick_entry(mut u, id),
                 .Label(id) => u.ask_line("Label (empty clears): ", "", .Label { entry: id }, ""),
             }
@@ -154,10 +160,7 @@ pub fn Ui.press(mut u: Ui, p: Press, now: u64) needs { Backend, std.sys.Fs, std.
         .Queue => {
             match u.queue.press(p.name) {
                 .Open => {},
-                .Cancelled => {
-                    u.mode = .Prompt
-                    u.note("Queue manager cancelled.")
-                },
+                .Cancelled => { u.mode = .Prompt },
                 .Save => {
                     u.mode = .Prompt
                     Backend.send(.SaveQueue { items: u.queue.items.clone(), revision: u.queue.revision })

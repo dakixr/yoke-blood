@@ -31,7 +31,7 @@ priv fn run_slash(mut u: Ui, id: Slash, rest: str) needs { Backend, std.sys.Fs }
         .Help => u.note(command_help(u.setup.basic)),
         .Shortcuts => u.note(shortcut_help(u.setup.basic)),
         .Compact => {
-            u.note("Compacting conversation...")
+            u.compacting = true
             Backend.send(.Compact)
         },
         .New => Backend.send(.NewSession),
@@ -84,7 +84,7 @@ priv fn close_menu(mut u: Ui, keys: Option<Vec<str>>) needs { Backend } {
                 changed = changed || want != g.on
                 for t in g.tools { if want { on.push(t.clone()) } else { off.push(t.clone()) } }
             }
-            if changed { u.open_menu(tool_scope_menu(on, off, u.session.root, home)) } else { u.note("No tool changes applied.") }
+            if changed { u.open_menu(tool_scope_menu(on, off, u.session.root, home)) }
         },
         .ToolScope { on, off } => {
             u.tool_note = tool_change(u.tools, on, off, key)
@@ -120,14 +120,12 @@ priv const MENU_WIDTH: u64 = 1000
 
 priv fn menu_cancelled(mut u: Ui, purpose: Purpose) needs { Backend } {
     match purpose {
-        .PickTools | .ToolScope { .. } => u.note("Tool changes cancelled."),
-        .McpServer => u.note("MCP menu closed."),
         .McpAction { .. } | .McpTool { .. } => u.open_menu(mcp_menu(u.servers)),
         .McpToolScope { server, .. } => { if find_server(u.servers, server) is .Some(s) { u.open_menu(mcp_tool_menu(s)) } },
         .BranchSummary { entry } => u.load(.Tree { at: entry.clone() }, .Tree),
         .Permission { id } => Backend.send(.ReplyPermission { id: id.clone(), allow: false }),
         .Question { id, .. } => Backend.send(.RejectQuestion { id: id.clone() }),
-        .None | .SwitchModel => {},
+        .None | .SwitchModel | .PickTools | .ToolScope { .. } | .McpServer => {},
     }
 }
 
@@ -159,11 +157,11 @@ priv fn tool_change(tools: Vec<Tool>, on: Vec<str>, off: Vec<str>, scope: str) -
 
 priv fn pick_entry(mut u: Ui, id: str) {
     u.mode = .Prompt
-    if u.tree.current_id() == id { u.note("Already at this point.") } else { u.open_menu(branch_menu(id)) }
+    if u.tree.current_id() != id { u.open_menu(branch_menu(id)) }
 }
 
 priv fn navigate(mut u: Ui, entry: str, summarize: bool, instructions: str) needs { Backend } {
-    u.note("Navigating session tree...")
+    u.navigating = true
     Backend.send(.Navigate { entry: entry.clone(), summarize, instructions: instructions.clone() })
 }
 

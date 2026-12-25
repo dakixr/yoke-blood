@@ -232,8 +232,7 @@ def images():
         screen(resumed, "Forked session")
         assert len(api(f, "session")) == 2
         resumed.send("/new\r")
-        screen(resumed, "Started new session")
-        assert len(api(f, "session")) == 3
+        wait(lambda: len(api(f, "session")) == 3)
         print("image, resume, fork and new passed", flush=True)
 
 
@@ -250,9 +249,9 @@ def controls():
         t.send("check the notes\r")
         screen(t, "control answer")
         t.send("/title Manual title\r")
-        screen(t, "Updated session title: Manual title")
+        wait(lambda: api(f, base)["title"] == "Manual title")
         t.send("/regenerate-title\r")
-        screen(t, "Updated session title: Fix the notes")
+        wait(lambda: api(f, base)["title"] == "Fix the notes")
         t.send("/tree\r")
         screen(t, "l label")
         t.send("l")
