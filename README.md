@@ -70,7 +70,7 @@ personal skills and the built-in `create-skill` and `yoke-sessions` skills.
 ## Differences from Yoke
 
 - No Python plugins for tools or providers, and no Python SDK.
-- No `yoke-mcp` server.
+- No `yoke-mcp` server and no Agent Client Protocol (`yoke acp`).
 - Linux x86-64 and macOS on Apple silicon only.
 - Most PDFs need `pdftotext` installed to be read.
 - Data lives in `~/.yoke-blood`. It never writes to `~/.yoke`.

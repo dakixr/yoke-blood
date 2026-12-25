@@ -13,7 +13,7 @@ porting a feature, and match its behavior and its provider-visible text.
 - A runtime trap kills the whole process. Check indexes, conversions, UTF-8
   boundaries and arithmetic on anything that comes from outside, and return an
   error instead.
-- Not ported, by decision: Python tool and provider plugins, the SDK, the
+- Not ported, by decision: ACP, Python tool and provider plugins, the SDK, the
   `yoke-subagents` skill, `yoke-mcp`, and Windows.
 - Leave out Pydantic's boilerplate in validation errors. Keep the message.
 - Packages own their state and have a small public interface. Aim for files of
