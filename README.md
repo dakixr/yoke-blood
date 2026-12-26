@@ -91,7 +91,10 @@ transcript stays available. A failed or unusable summary leaves the old context
 in place. Title generation does not reset the clock.
 
 Use `/cold off` to opt out for this session, `/cold on` to restore the default,
-or `/cold` to check. The web composer shows a checkbox when eligible.
+or `/cold` to check. The web composer shows a checkbox when eligible, with the
+model and effort that write the summary. It starts on GPT-6.1 Terra for Codex
+sessions and on the session's own model elsewhere. The choice covers one message,
+and the session keeps its model. The terminal uses the session model.
 Normal context-limit compaction still applies. The web ring measures the
 threshold for automatic compaction and shows the full window in its tooltip.
 

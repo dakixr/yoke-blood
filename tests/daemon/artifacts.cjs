@@ -48,7 +48,15 @@ const { chromium } = require(modules);
     assert.ok(await page.locator(".katex").count(), "inline math renders");
 
     // The idle compaction choice belongs to the session.
-    await page.locator(".cold-compaction input").uncheck();
+    const cold = page.locator(".cold-compaction");
+    // Its model is chosen beside it, for the next message only.
+    await cold.getByText("Only this message uses this compaction model.").waitFor();
+    await cold.locator(".model-picker__trigger").click();
+    await page.getByRole("option", { name: /Summarizer endpoint|summarizer/ }).first().click();
+    await cold.getByText("Conversation context will be sent to local for compaction").waitFor();
+    assert.match(await page.locator(".composer-meta-row .model-picker__trigger").innerText(), /DeepSeek/);
+    await shot("cold");
+    await cold.locator("input[type=checkbox]").uncheck();
 
     // Settings sit in the sidebar footer and share config.json with the terminal.
     const settings = page.locator(".sidebar__footer [data-settings-opener]");
@@ -68,7 +76,7 @@ const { chromium } = require(modules);
     await frame.waitFor();
     assert.equal(await page.locator("html").getAttribute("data-theme"), "light");
     assert.equal(await page.locator("html").getAttribute("data-color-theme"), "nord");
-    assert.equal(await page.locator(".cold-compaction input").isChecked(), false);
+    assert.equal(await page.locator(".cold-compaction input[type=checkbox]").isChecked(), false);
 
     // A delegate shows in the chat and the panel, never as a sidebar session.
     await composer.fill("delegate it");

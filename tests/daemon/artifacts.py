@@ -1,6 +1,7 @@
 """Exercise the embedded web client with Chrome and the local scripted provider."""
 
 import http.server
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -55,6 +56,8 @@ def run(binary):
     ]
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         with start(binary, Path(tmp) / "home", replies=replies) as (_, record):
+            endpoint = dict(base_url=record["fake_url"], model="summarizer", context_window=400000, efforts=["low", "high"])
+            (Path(tmp) / "home/.byoke/config.json").write_text(json.dumps({"providers": {"local": endpoint}}))
             info = call(
                 record,
                 "session",

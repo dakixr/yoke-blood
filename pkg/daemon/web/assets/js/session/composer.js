@@ -35,6 +35,7 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
   const [busy, setBusy] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [coldChoice, setColdChoice] = useState(null);
+  const [customColdSelection, setCustomColdSelection] = useState(null);
   const [coldNow, setColdNow] = useState(() => Date.now());
   const [cursorPosition, setCursorPosition] = useState(() => text.length);
   const fileInput = useRef(null);
@@ -91,7 +92,9 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
   const coldAvailable = Boolean(session.coldCompaction) &&
     Number.isFinite(eligibleTime) && coldNow >= eligibleTime &&
     !running && !attentionCount;
-  const coldEnabled = coldChoice ?? Boolean(session.coldCompaction?.enabled);
+  const coldEnabled = coldAvailable && (coldChoice ?? Boolean(session.coldCompaction?.enabled));
+  const coldSelection = customColdSelection ?? session.coldCompaction?.defaultSelection;
+  const coldNeedsModel = coldEnabled && (!coldSelection?.provider || !coldSelection?.model);
   useEffect(() => {
     const now = Date.now();
     setColdNow(now);
@@ -102,7 +105,10 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
     }, Math.min(eligibleTime - now + 1, 2147483647));
     return () => clearTimeout(timer);
   }, [eligibleTime, sessionID]);
-  useEffect(() => setColdChoice(null), [coldAvailable, sessionID]);
+  useEffect(() => {
+    setColdChoice(null);
+    setCustomColdSelection(null);
+  }, [coldAvailable, sessionID]);
   const slashMenu = useSlashCompletions({
     text,
     cursorPosition,
@@ -139,13 +145,17 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
   };
   const submit = async (delivery) => {
     if (!hasContent || busy || !store.getState().connection.current || unavailable || imageUploads.isBlocked()) return;
+    if (coldNeedsModel) return;
     const submittedText = text;
     const submittedAttachments = [...attachments];
+    const coldCompaction = coldEnabled && delivery === "steer"
+      ? { ...coldSelection, reasoningEffort: coldSelection.reasoningEffort || null } : null;
     let handedOff = false;
     setBusy(true);
     try {
       if (!attachments.length && await executeSlash(text)) {
         setColdChoice(null);
+        setCustomColdSelection(null);
         return;
       }
       if (!store.getState().connection.current) return;
@@ -158,8 +168,10 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
         text: submittedText,
         attachments: submittedAttachments,
         delivery,
+        coldCompaction,
       });
       setColdChoice(null);
+      setCustomColdSelection(null);
     } catch (error) {
       if (handedOff) updateSessionComposerDraft(sessionID, (current) => mergeRecoveredDraft(
         current,
@@ -235,7 +247,17 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
         onChange=${(event) => void toggleCold(event.currentTarget.checked)} />
       <span>Prompt cache likely expired. Compact before sending.</span>
     </label>
-    <div class="cold-compaction__notice">${coldEnabled ? "The session model summarizes older context first." : "Off for this session until you turn it back on."}</div>
+    ${coldEnabled ? html`<div class="cold-compaction__options">
+      <${ModelSelectionControl} key=${`cold:${sessionID}`} directory=${session.location.directory}
+        selection=${coldSelection} onDraftChange=${setCustomColdSelection} autoSelectDefault=${false}
+        disabled=${unavailable || !connected || busy} />
+      <div class="cold-compaction__notice" role="status">
+        ${coldNeedsModel ? "Choose a model for compaction." :
+          coldSelection.provider !== session.selection?.provider
+            ? `Conversation context will be sent to ${coldSelection.provider} for compaction, a different provider from this session. The session model does not change.`
+            : "Only this message uses this compaction model. The session model does not change."}
+      </div>
+    </div>` : html`<div class="cold-compaction__notice">Off for this session until you turn it back on.</div>`}
   </div>` : null;
   const resizeButton = html`<button
     class="composer-resize-button"
@@ -324,7 +346,7 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
               class="primary composer-icon-action composer-send-button"
               aria-label=${busy ? "Sending message" : "Send message"}
               title="Send · Enter"
-              disabled=${unavailable || !hasContent || busy || !connected || imageUploads.blocked}
+              disabled=${unavailable || !hasContent || busy || !connected || imageUploads.blocked || coldNeedsModel}
               onClick=${() => submit("steer")}
             >${busy ? html`<span class="pending-spinner" aria-hidden="true"></span>` : html`<${SendArrow} />`}</button>
           `}

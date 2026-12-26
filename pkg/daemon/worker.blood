@@ -157,7 +157,9 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value,epoch: store.ProviderEpo
         let token=std.tasks.scope_token()
         let watcher=fork { watch_cancel(turn,token) }
         if yoke.flag(job,"cold") {
-            if yoke.cold_compact(mut s) {
+            let choice=std.json.Value.parse(field(job,"compactor")) ?? .Null
+            let own=!choice.is_object() || (field(choice,"provider")==s.provider.name && field(choice,"model")==s.provider.model && field(choice,"effort")==(s.provider.effort ?? ""))
+            if (if own { yoke.cold_compact(mut s) } else { cold_compact_with(mut s,choice) }) {
                 emit(yoke.Obj.new().str("event","session.context.compacted").str("reason","cold").done())
             } else {
                 emit(yoke.Obj.new().str("event","session.notice").str("message","Cold compaction skipped. Continuing with the original context.").done())
@@ -234,6 +236,25 @@ priv fn dispatch(mut session: yoke.Session, mut job: std.json.Value,manager: mcp
     }
 }
 
+/// Everything a request to one model needs, from the built-in catalog, the environment and `config.json`.
+priv fn provider_for(home: str,session: str,provider: str,model: str,effort: Option<str>) -> Option<yoke.Provider> needs { std.sys.Fs,std.sys.Env } {
+    let selected=upstream.find_model(available_models(home,provider),provider,model) ?? return .None
+    let gateway=gateways(home).get(provider) ?? .Null
+    let key = match provider {
+        "opencode-go" => std.sys.Env.var("OPENCODE_API_KEY") ?? return .None,
+        "zai" => std.sys.Env.var("ZAI_API_KEY") ?? return .None,
+        "codex" => "",
+        _ => if field(gateway,"api_key_env")=="" { "" } else { std.sys.Env.var(field(gateway,"api_key_env")) ?? return .None },
+    }
+    let url = if models(provider).len()==0 { field(gateway,"base_url") } else if provider=="zai" { std.sys.Env.var("YOKE_ZAI_BASE_URL") ?? "https://api.z.ai/api/coding/paas/v4" }
+        else { std.sys.Env.var("YOKE_OPENCODE_GO_BASE_URL") ?? "https://opencode.ai/zen/go/v1" }
+    .Some(yoke.Provider {
+        name:provider.clone(),base_url:url,
+        api_key:key,model:model.clone(),effort:.Some(selected.effort(effort)),images:selected.images,context_window:selected.context_window,
+        max_tokens:65_536,session_id:session.clone(),max_retries:5,
+    })
+}
+
 priv fn prepare(job: std.json.Value, binary: str) -> Option<(yoke.Session,store.ProviderEpoch)> needs { Net,yoke.TurnNeeds,std.sys.Env } {
     let id = field(job,"id")
     let root = field(job,"root")
@@ -271,15 +292,6 @@ priv fn prepare(job: std.json.Value, binary: str) -> Option<(yoke.Session,store.
             preamble.push(yoke.Message.system("The client selected plan mode. Inspect files and develop a plan. File mutations, command execution, and unclassified MCP calls are blocked until the client switches mode."))
         }
     }
-    let gateway=gateways(home).get(provider) ?? .Null
-    let key = match provider {
-        "opencode-go" => std.sys.Env.var("OPENCODE_API_KEY") ?? return .None,
-        "zai" => std.sys.Env.var("ZAI_API_KEY") ?? return .None,
-        "codex" => "",
-        _ => if field(gateway,"api_key_env")=="" { "" } else { std.sys.Env.var(field(gateway,"api_key_env")) ?? return .None },
-    }
-    let url = if models(provider).len()==0 { field(gateway,"base_url") } else if provider=="zai" { std.sys.Env.var("YOKE_ZAI_BASE_URL") ?? "https://api.z.ai/api/coding/paas/v4" }
-        else { std.sys.Env.var("YOKE_OPENCODE_GO_BASE_URL") ?? "https://opencode.ai/zen/go/v1" }
     let workspace = yoke.Workspace { root,home,search_binary:binary.clone(),shell:std.sys.Env.var("YOKE_SHELL") ?? std.sys.Env.var("SHELL") ?? "/bin/bash",session_id:id.clone() }
     if (try mcpclient.load(workspace,overrides(job.get("mcp") ?? .Null))) is .Ok(mc) {
         if mc.catalog() is .Some(message) {
@@ -293,11 +305,7 @@ priv fn prepare(job: std.json.Value, binary: str) -> Option<(yoke.Session,store.
         }
     }
     let s = yoke.Session {
-        provider:yoke.Provider {
-            name:provider,base_url:url,
-            api_key:key,model,effort:.Some(selected.effort(yoke.opt_str(job,"effort"))),images:selected.images,context_window:selected.context_window,
-            max_tokens:65_536,session_id:id.clone(),max_retries:5,
-        },
+        provider:provider_for(workspace.home,id,provider,model,yoke.opt_str(job,"effort"))?,
         workspace,
         tools:yoke.json_list(tools.definitions),preamble,messages:history,skills,
     }
@@ -329,7 +337,7 @@ priv fn jobs(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclie
         let handle = mcpclient.attach(manager.handle())
         let provider=session.provider.name.clone()
         let model=session.provider.model.clone()
-        let effort=session.provider.effort ?? ""
+        let effort=(session.provider.effort ?? "").clone()
         Net.working(1)
         let code=provide { Human(move mode,move handle,move provider,move model,move effort) } { execute(mut session,job,epoch) }
         Net.working(0)

@@ -20,7 +20,7 @@ priv fn session_row(database: str,i: store.SessionInfo,more: store.Summary,exist
         .bool("pinned",i.pinned).raw("archivedAt",opt(i.archived_at)).raw("location",location(dir)).raw("workspace",status)
         .raw("time",time).raw("selection",selection(i)).raw("contextUsage",i.context_usage ?? "null")
         .raw("recovery",recovery_json(more.queue)).raw("activeDelegates","${more.delegates}").raw("parentSessionID",nullable(more.parent)).raw("parentTitle",nullable(more.parent_title))
-        .raw("coldCompaction",yoke.Obj.new().bool("enabled",more.cold.enabled).raw("eligibleAfter",nullable(more.cold.after)).done())
+        .raw("coldCompaction",yoke.Obj.new().bool("enabled",more.cold.enabled).raw("eligibleAfter",nullable(more.cold.after)).raw("defaultSelection",cold_default(i)).done())
         .str("databasePath",database).raw("contextWindowTokens",std.json.encode(i.context_window)).raw("tree",tree).raw("queue",summary).done()
 }
 priv fn list_sessions(mut db: store.Store,r: Request) -> Response needs { Needs } fails { store.Error } {

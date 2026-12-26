@@ -505,9 +505,8 @@ export class AppController {
     if (event.type === "session.context.updated") {
       this.schedule(`summary:${id}`, SUMMARY_REFRESH_MS, () => this.refreshSessionSummary(id));
     }
-    if (event.type === "session.runtime.event" && event.data?.event === "cold_compaction_skipped" &&
-        store.getState().ui.selectedSessionID === id) {
-      this.notice("Cold compaction was skipped. Continuing with the session model.");
+    if (event.type === "session.notice" && event.data?.message && store.getState().ui.selectedSessionID === id) {
+      this.notice(event.data.message);
     }
     if (event.type.startsWith("session.prompt.") || ["session.queue.updated", "session.queue.held", "session.input.changed"].includes(event.type)) {
       this.schedule(`queue:${id}`, SUMMARY_REFRESH_MS, () => this.refreshQueue(id));

@@ -100,7 +100,9 @@ Use the authenticated `/api/v1/session/{id}` routes below.
   prices and is null when none are known. `unknownCostRequests` counts
   requests missing a price or usage data.
 - `PATCH cold` stores a boolean `enabled`. A prompt may set `coldCompaction: false`
-  for one submission.
+  for one submission, or an object with `provider`, `model` and optional
+  `reasoningEffort` to choose who writes the summary. A choice applies even if the
+  session opted out. Sessions report `coldCompaction.defaultSelection`.
 - `POST task` accepts `task`, plus optional `directory`, `role`, `title` and
   `target` with `provider`, `model` and `reasoning_effort`. Use `GET task` to list,
   `GET task/{task_id}` for details and `POST task/{task_id}/cancel` to stop.

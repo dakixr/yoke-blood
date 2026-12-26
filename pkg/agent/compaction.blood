@@ -68,13 +68,16 @@ pub fn compact(mut s: Session, reason: str = "manual") needs { Model, Extensions
     s.last_usage = Usage {}
 }
 
+/// Whether the current context fits the current provider's input budget.
+pub fn fits(s: Session) -> bool { estimate(s.context(),s.provider.model)<budget(s.provider.context_window).input }
+
 /// Run before adding the new prompt. Preserve the previous epoch on any unusable reply.
 pub fn cold_compact(mut s: Session) -> bool needs { Model, Extensions } {
     if s.messages.len()==0 { return false }
     let previous=s.last_usage
     let count=s.checkpoints.len()
     if (try compact(mut s,"cold")).is_err() { return false }
-    if estimate(s.context(),s.provider.model)>=budget(s.provider.context_window).input {
+    if !fits(s) {
         s.checkpoints.truncate(count)
         s.last_usage=previous
         return false

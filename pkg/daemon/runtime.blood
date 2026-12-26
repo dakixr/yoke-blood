@@ -76,6 +76,7 @@ priv fn schedule(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
         s.ready = s.ready.slice(1,s.ready.len())
         let t = runtime(s,id)
         let skip_cold=false
+        let compactor: str=""
         let internal=false
         let continuation = false
         let prompt: str = ""
@@ -84,6 +85,7 @@ priv fn schedule(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
         if t.operation=="" {
             let input = db.input(id,t.input)? ?? continue
             skip_cold=input.skill==.Some("yoke:skip-cold")
+            compactor=cold_model(input.skill)
             internal=input.skill==.Some("yoke:coordination")
             continuation=input.continuation
             prompt=input.prompt.clone()
@@ -108,8 +110,10 @@ priv fn schedule(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
         let epoch = std.json.encode(active_epoch(mut db,mut session,s.home)?)
         let messages = session.tree.context()?.map({ m => yoke.Obj.new().str("message",m.message).str("projection",m.projected).done() })
         let info = session.info
-        let cold=t.operation=="" && !skip_cold && !internal && !continuation && messages.len()>0 && db.cold(id)?.due
-        let common = yoke.Obj.new().str("epoch",epoch).bool("cold",cold).bool("internal",internal).str("id",id).raw("turn","${t.turn}").str("root",info.workspace ?? "").str("prompt",prompt)
+        let clock=db.cold(id)?
+        // Choosing a model for this message is also a yes to compacting.
+        let cold=t.operation=="" && !skip_cold && !internal && !continuation && messages.len()>0 && (if compactor=="" { clock.due } else { clock.idle })
+        let common = yoke.Obj.new().str("epoch",epoch).bool("cold",cold).str("compactor",compactor).bool("internal",internal).str("id",id).raw("turn","${t.turn}").str("root",info.workspace ?? "").str("prompt",prompt)
             .raw("mcp",yoke.json_list(s.mcp.lookup(id) ?? [])).raw("skills",info.active_skills).raw("policy",std.json.encode(s.policies.lookup(id) ?? Map.new()))
             .raw("attachments",attachments).bool("continuation",continuation)
             .bool("attached",interactive).str("mode",approval).raw("provider",opt(info.provider)).raw("model",opt(info.model)).raw("effort",opt(info.effort))

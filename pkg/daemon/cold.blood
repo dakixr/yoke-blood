@@ -1,0 +1,79 @@
+/// Which model summarizes an idle conversation. A choice covers one message and never changes
+/// the session's own model.
+namespace daemon
+
+priv const COLD: str = "yoke:cold:"
+priv const SUMMARIZER: str = "gpt-6.1-terra"
+
+/// A cheaper model of the same provider when it has one, otherwise the session's own.
+priv fn cold_default(i: store.SessionInfo) -> str {
+    let provider=i.provider ?? "opencode-go"
+    if (try upstream.find_model(models(provider),provider,SUMMARIZER)) is .Ok(m) {
+        return yoke.Obj.new().str("provider",provider).str("model",m.id).str("reasoningEffort",m.effort(.Some("high"))).done()
+    }
+    // A session without a stored choice runs on its provider's default.
+    if i.model.is_some() { return selection(i) }
+    let m=upstream.find_model(models(provider),provider,default_model(provider)) ?? return "null"
+    yoke.Obj.new().str("provider",provider).str("model",m.id).str("reasoningEffort",m.effort(i.effort)).done()
+}
+
+/// The marker that keeps a prompt's choice with it in the queue, or what is wrong with the choice.
+priv fn cold_choice(home: str,v: std.json.Value) -> Result<Option<str>,Response> needs { std.sys.Fs } {
+    if v.is_null() { return .Ok(.None) }
+    if v.as_bool() is .Some(on) { return .Ok(if on { .None } else { .Some("yoke:skip-cold") }) }
+    let provider=field(v,"provider")
+    let id=field(v,"model")
+    if !v.is_object() || provider=="" || id=="" { return .Err(problem(422,"invalid_cold_compaction","Choose a provider and a model for compaction.")) }
+    let m=upstream.find_model(available_models(home,provider),provider,id) ?? return .Err(problem(400,"invalid_cold_compaction","$provider:$id is not available for compaction."))
+    let effort=yoke.opt_str(v,"reasoningEffort")
+    if effort is .Some(e) { if !m.efforts.contains(e) { return .Err(problem(400,"invalid_cold_compaction","$id does not support $e effort.")) } }
+    .Ok(.Some("$COLD${yoke.Obj.new().str("provider",provider).str("model",m.id).str("effort",m.effort(effort)).done()}"))
+}
+
+/// The chosen model as JSON, or nothing.
+priv fn cold_model(skill: Option<str>) -> str {
+    let mark=skill ?? return ""
+    if mark.starts_with(COLD) { mark[COLD.len()..].clone() } else { "" }
+}
+
+/// Usage belongs to the model that wrote the summary, not to the session's model.
+priv layer Summarizer(move provider: str,move model: str,move effort: str): yoke.Extensions needs { Net } {
+    fn observed(kind: str,messages: Vec<yoke.Message>,tools: str,reply: yoke.Reply) { observe(provider,model,effort,kind,messages,tools,reply) }
+    fn invoke(call: yoke.ToolCall) -> yoke.ToolResult { yoke.ToolResult.of(yoke.failure("'${call.name}' is unavailable here").done()) }
+    fn drain() -> Vec<yoke.Message> { [] }
+}
+
+/// Compacts with another model. Any failure leaves the conversation as it was.
+priv fn cold_compact_with(mut s: yoke.Session,choice: std.json.Value) -> bool
+    needs { Net,yoke.TurnNeeds,std.sys.Random,std.sys.Env } {
+    let other=provider_for(s.workspace.home,s.workspace.session_id,field(choice,"provider"),field(choice,"model"),.Some(field(choice,"effort"))) ?? return false
+    let count=s.checkpoints.len()
+    let usage=s.last_usage
+    let own=std.mem.replace(mut s.provider,other)
+    let done=yoke.fits(s) && ((try summarize(mut s)).ok() ?? false)
+    s.provider=move own
+    if done && yoke.fits(s) { return true }
+    s.checkpoints.truncate(count)
+    s.last_usage=usage
+    false
+}
+
+priv fn summarize(mut s: yoke.Session) -> bool needs { Net,yoke.TurnNeeds,std.sys.Random,std.sys.Env } fails { yoke.ProviderError } {
+    let p=s.provider.clone()
+    let effort: str=(p.effort ?? "").clone()
+    if p.name=="codex" {
+        let config=codex.Config.from_env("${s.workspace.home}/.byoke",.Some(p.model.clone()),p.effort,{ key => std.sys.Env.var(key) })?
+        config.session_id=.Some(p.session_id.clone())
+        let client=codex.open(config)?
+        let state=std.sync.Mutex.new<codex.Client>(move client)
+        return provide { codex.Model(move state),Summarizer(p.name.clone(),p.model.clone(),effort) } { yoke.cold_compact(mut s) }
+    }
+    if p.name=="zai" {
+        let config=zai.Config.new(p.api_key,.Some(p.model.clone()),p.effort)?
+        config.base_url=p.base_url.clone()
+        return provide { zai.Model(move config),Summarizer(p.name.clone(),p.model.clone(),effort) } { yoke.cold_compact(mut s) }
+    }
+    let name=p.name.clone()
+    let model=p.model.clone()
+    provide { yoke.Chat(move p),Summarizer(move name,move model,effort) } { yoke.cold_compact(mut s) }
+}

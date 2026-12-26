@@ -22,6 +22,8 @@ def fixture(binary, replies, workspace=None):
                 assert code == status, (path, code, payload)
                 return payload.get("data")
 
+            api.fake_url = record["fake_url"]
+
             def requests():
                 rows = (home / "requests").read_text().splitlines()
                 return [
@@ -60,8 +62,12 @@ def cold(binary):
             )
             db.commit()
 
+        model = lambda name, effort: dict(provider="opencode-go", model=name, reasoningEffort=effort)
+        # This provider has no cheaper summarizer, so the session's own model is offered.
         assert api("session/root")["coldCompaction"] == dict(
-            enabled=True, eligibleAfter=None
+            enabled=True,
+            eligibleAfter=None,
+            defaultSelection=model("deepseek-v4.1-flash", "high"),
         )
         turn(api, "one")
         assert api("session/root")["coldCompaction"]["eligibleAfter"]
@@ -91,6 +97,57 @@ def cold(binary):
         assert reqs[-1]["messages"][-1]["content"] == "five"
         assert sum(m["type"] == "user" for m in api(base + "message?order=asc")) == 5
         print("cold boundary, opt-out, title isolation, checkpoint and fallback passed")
+
+
+def cold_model(binary):
+    """A chosen model writes the summary, for one message, and the session keeps its own."""
+    replies = [{"text": x} for x in ["first", "handoff", "second", "third", "fourth", "fifth"]]
+    with fixture(binary, replies) as (api, db, requests):
+        # A configured endpoint, so this also covers another provider than the session's.
+        config = Path(api("session/root")["databasePath"]).with_name("config.json")
+        config.write_text(json.dumps({"providers": {"local": dict(base_url=api.fake_url, model="summarizer", context_window=400000, efforts=["low", "high"])}}))
+        choice = dict(provider="local", model="summarizer", reasoningEffort="low")
+
+        def send(text, cold, status=200, **extra):
+            out = api(base + "prompt", dict(prompt=dict(text=text), coldCompaction=cold, **extra), status=status)
+            api(base + "wait?timeoutMs=5000", {})
+            return out
+
+        def idle():
+            db.execute("UPDATE model_clock SET completed='2001-01-01T00:00:00Z'")
+            db.commit()
+
+        selection = api("session/root")["selection"]
+        turn(api, "one")
+        for bad in (dict(choice, model="missing"), dict(choice, reasoningEffort="huge"), dict(choice, provider="nobody")):
+            send("bad", bad, status=400)
+        send("bad", dict(model="x"), status=422)
+        send("bad", "yes", status=422)
+        assert len(requests()) == 1
+        # An explicit choice counts even if the session opted out of doing this by itself.
+        api(base + "cold", {"enabled": False}, "PATCH")
+        idle()
+        send("two", choice, id="two")
+        first, summary, second = requests()
+        assert (summary["model"], summary["reasoning_effort"]) == (choice["model"], "low")
+        assert "CONTEXT CHECKPOINT COMPACTION" in summary["messages"][-1]["content"]
+        assert second["model"] == first["model"] == "deepseek-v4.1-flash"
+        assert [m["content"] for m in second["messages"][-2:]] == ["handoff", "two"]
+        assert api("session/root")["selection"] == selection
+        # The same prompt again is the same request, and another choice is not.
+        api(base + "prompt", dict(id="two", prompt=dict(text="two"), coldCompaction=choice))
+        api(base + "prompt", dict(id="two", prompt=dict(text="two")), status=409)
+        usage = {(m["model"], m["requests"]) for m in api(base + "usage")["models"]}
+        assert (choice["model"], 1) in usage and ("deepseek-v4.1-flash", 2) in usage, usage
+        # A warm cache is left alone.
+        send("three", choice)
+        assert len(requests()) == 4
+        # A provider that is not set up changes nothing. The message still gets its answer.
+        idle()
+        send("four", dict(provider="zai", model="glm-5.4", reasoningEffort=None))
+        assert len(requests()) == 5
+        assert requests()[-1]["messages"][:-2] == requests()[-2]["messages"]
+        print("chosen compaction model, validation, usage and fallback passed")
 
 
 def tasks(binary):
@@ -359,6 +416,7 @@ def delegate_tool(binary):
 if __name__ == "__main__":
     for case in (
         cold,
+        cold_model,
         tasks,
         paging,
         upgrade,

@@ -64,14 +64,16 @@ pub fn Store.set_cold(mut s: Store,id: str,on: bool) needs { std.sys.Fs } fails 
     let _=run(mut s.db,"INSERT INTO model_clock(session,enabled) VALUES (?,?) ON CONFLICT(session) DO UPDATE SET enabled=excluded.enabled",[text(id),flag(on)])?
 }
 
-pub struct Cold { enabled: bool = true, after: str = "", due: bool = false }
+/// `idle` means that the cache has probably expired. It is `due` unless the session opted out.
+pub struct Cold { enabled: bool = true, after: str = "", idle: bool = false, due: bool = false }
 
 priv fn cold_at(completed: str,enabled: bool) -> Cold needs { std.sys.Clock } {
     let c=Cold {enabled}
     let at=parse_time(completed) ?? return c
     let after=std.time.Timestamp {ns:at.ns+1_800_000_000_000}
     c.after=format_time(after)
-    c.due=c.enabled && std.sys.Clock.wall().ns>=after.ns
+    c.idle=std.sys.Clock.wall().ns>=after.ns
+    c.due=c.enabled && c.idle
     c
 }
 
