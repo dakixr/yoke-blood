@@ -84,17 +84,20 @@ run in read-only plan mode.
 
 ## Cold compaction
 
-After 30 minutes from the last completed model request, the next prompt first
-asks the session model to summarize the previous context. There is no timer
-request while idle. The extra request can incur provider charges. The original
-transcript stays available. A failed or unusable summary leaves the old context
-in place. Title generation does not reset the clock.
+After 30 minutes from the last completed model request, the provider's cache has
+probably expired. The next prompt first asks a model to summarize the previous
+context. There is no timer request while idle. The extra request can incur
+provider charges. The original transcript stays available. A failed or unusable
+summary leaves the old context in place. Title generation does not reset the clock.
 
-Use `/cold off` to opt out for this session, `/cold on` to restore the default,
-or `/cold` to check. The web composer shows a checkbox when eligible, with the
-model and effort that write the summary. It starts on GPT-6.1 Terra for Codex
-sessions and on the session's own model elsewhere. The choice covers one message,
-and the session keeps its model. The terminal uses the session model.
+GPT-6.1 Terra writes the summary for Codex sessions, with the session's own model
+behind it if that fails. Other sessions use their own model. The web composer and
+the terminal toolbar name the model once the cache has expired. Choose another
+model and effort beside the web checkbox, or with `/cold` in the terminal. The
+choice covers one prompt, the session keeps its model, and a chosen model has no
+substitute. Another provider receives the conversation, so the terminal asks first.
+
+Use `/cold off` to opt out for this session and `/cold on` to restore the default.
 Normal context-limit compaction still applies. The web ring measures the
 threshold for automatic compaction and shows the full window in its tooltip.
 

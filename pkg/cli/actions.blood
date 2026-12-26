@@ -23,6 +23,11 @@ pub fn Ui.run_line(mut u: Ui, line: str, queue: bool, now: u64) needs { Backend,
         u.submit(line, true, now)
     } else {
         if c.id==.Coordinate {
+            if c.name=="/cold" && rest.len()==0 && !u.setup.basic && u.is_cold(now) {
+                u.load(.ColdModels, .Models)
+                return
+            }
+            if c.name=="/cold" && rest=="off" { u.cold = .None }
             if c.name=="/open" { Backend.send(.OpenSession {id:rest.clone()}) }
             else { Backend.send(.Coordinate {command:c.name.clone(),argument:rest.clone()}) }
         } else { run_slash(mut u, c.id, rest) }
@@ -86,6 +91,9 @@ priv fn close_menu(mut u: Ui, keys: Option<Vec<str>>) needs { Backend } {
             let i = std.num.parse_u64(key) ?? 0
             if i < u.models.len() { Backend.send(.SwitchModel { provider: u.models[i].provider.clone(), model: u.models[i].id.clone() }) }
         },
+        .ColdModel => cold_model_picked(mut u, std.num.parse_u64(key) ?? u.models.len()),
+        .ColdEffort { provider, model } => cold_picked(mut u, ColdChoice { provider: provider.clone(), model: model.clone(), effort: key }),
+        .ColdConsent { choice } => { if key == "allow" { cold_chosen(mut u, choice) } },
         .PickTools => {
             let on: Vec<str> = []
             let off: Vec<str> = []
@@ -136,7 +144,7 @@ priv fn menu_cancelled(mut u: Ui, purpose: Purpose) needs { Backend } {
         .BranchSummary { entry } => u.load(.Tree { at: entry.clone() }, .Tree),
         .Permission { id } => Backend.send(.ReplyPermission { id: id.clone(), allow: false }),
         .Question { id, .. } => Backend.send(.RejectQuestion { id: id.clone() }),
-        .None | .SwitchModel | .PickTools | .ToolScope { .. } | .McpServer => {},
+        .None | .SwitchModel | .ColdModel | .ColdEffort { .. } | .ColdConsent { .. } | .PickTools | .ToolScope { .. } | .McpServer => {},
     }
 }
 

@@ -95,6 +95,9 @@ priv fn run_screen(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
         until = earlier(until, tick_at)
         if u.flash_until > 0 { until = earlier(until, u.flash_until) }
         if u.chord.len() > 0 { until = earlier(until, u.chord_until) }
+        // The toolbar says so as soon as the cache expires.
+        let expiry = u.session.cold.idle_at
+        if expiry > now { until = earlier(until, expiry) }
         if watching { until = earlier(until, list_at) }
         if u.closing is .WhenIdle { until: end } { until = earlier(until, end) }
         let ready = wake.wait_host(mut host, -1, wait_ns(until))
@@ -125,6 +128,7 @@ priv fn run_screen(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
             u.flash_until = 0
             dirty = true
         }
+        if expiry > now && then >= expiry { dirty = true }
         u.expire(then)
         for s in signals {
             match s {

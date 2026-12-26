@@ -93,7 +93,7 @@ priv fn policies(s: Session,scope: cli.Scope,on: Vec<str>,off: Vec<str>) needs {
     std.sys.Fs.write_atomic(path,object(config)) ?? fail err
 }
 
-priv fn switch_model(mut s: Session,provider: str,model: str) needs { Socket } fails { Error } {
+priv fn switch_model(mut s: Session,provider: str,model: str) needs { Socket, std.sys.Clock } fails { Error } {
     let chosen = cli.Model { provider: provider.clone(), id: model.clone() }
     for m in models(s)? { if m.id == model && m.provider == provider { chosen = m.clone() } }
     let effort = if chosen.efforts.contains(s.info.effort) { s.info.effort.clone() } else { "" }
@@ -139,7 +139,7 @@ priv fn handle(mut s: Session,r: cli.Request) needs { Needs } fails { Error } {
         .NewSession => return replace_session(mut s,"",.New)?,
         .ForkSession => return replace_session(mut s,"",.Forked)?,
         .OpenSession { id } => return replace_session(mut s,id,.Resumed)?,
-        .Submit { id,text,images,delivery } => return submit(mut s,id,text,images,delivery)?,
+        .Submit { id,text,images,delivery,cold } => return submit(mut s,id,text,images,delivery,cold)?,
         .Stop { input } => {
             if (try request(s.ep,"POST","$b/input/${escape(input)}/cancel")) is .Err(e) {
                 if e.code != "input_settled" && e.code != "input_not_found" { fail e }
@@ -175,7 +175,9 @@ priv fn handle(mut s: Session,r: cli.Request) needs { Needs } fails { Error } {
                 let info=if argument=="" { get_data(s.ep,b)? }
                     else { get(request(s.ep,"PATCH","$b/cold",yoke.Obj.new().bool("enabled",argument=="on").done())?,"data") }
                 let cold=info.get("coldCompaction") ?? .Null
-                s.out.push(.Notice(if yoke.flag(cold,"enabled") { "Cold compaction on after 30 minutes." } else { "Cold compaction off." }))
+                let who = get(cold,"defaultSelection")
+                let name = cli.ColdChoice { provider: field(who,"provider"), model: field(who,"model"), effort: field(who,"reasoningEffort") }.label()
+                s.out.push(.Notice(if yoke.flag(cold,"enabled") { "Cold compaction on. After 30 minutes idle, $name summarizes older context before the next prompt. Use /cold then to choose another model." } else { "Cold compaction off." }))
             } else {
                 let body=yoke.Obj.new().str("command",command).str("argument",argument).str("clientID",s.owner).done()
                 let result=get(request(s.ep,"POST","$b/coordinate",body)?,"data")

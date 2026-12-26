@@ -1,0 +1,68 @@
+/// Choosing who summarizes an idle session before its next prompt.
+namespace cli
+
+pub fn ColdChoice.label(c: ColdChoice) -> str {
+    let name = "${c.provider}:${c.model}"
+    if c.effort.len() > 0 { "$name:${c.effort}" } else { name }
+}
+
+/// Whether the next prompt finds an expired cache.
+pub fn Ui.is_cold(u: Ui, now: u64) -> bool {
+    let at = u.session.cold.idle_at
+    u.open && at > 0 && now >= at && !u.busy()
+}
+
+/// The model that will summarize before the next prompt, or nothing.
+pub fn Ui.summarizer(u: Ui, now: u64) -> str {
+    if !u.is_cold(now) { return "" }
+    if u.cold is .Some(c) { return c.label() }
+    if u.session.cold.on && u.session.cold.offer.model.len() > 0 { u.session.cold.offer.label() } else { "" }
+}
+
+priv fn cold_now(u: Ui) -> ColdChoice { u.cold.clone() ?? u.session.cold.offer.clone() }
+
+pub fn cold_model_menu(models: Vec<Model>, now: ColdChoice) -> Menu {
+    let m = model_menu(models, SessionInfo { id: "", provider: now.provider.clone(), model: now.model.clone() })
+    m.purpose = .ColdModel
+    m.title = "Summarize older context before the next prompt with:"
+    m.subtitle = "The offered model is marked with `*`. This session keeps its own model."
+    m.footer = "$MOVE_KEYS, PgUp/PgDn, Home/End, Enter to choose, q to cancel."
+    for i in 0..models.len() {
+        if models[i].provider == now.provider && models[i].id == now.model { m.cursor.select(i, models.len()) }
+    }
+    m
+}
+
+pub fn cold_effort_menu(m: Model, effort: str) -> Menu {
+    let menu = list_menu(.ColdEffort { provider: m.provider.clone(), model: m.id.clone() }, "Thinking effort for ${m.id}:", "",
+        m.efforts.map({ e => (e.clone(), e.clone(), "") }), "$MOVE_KEYS, Enter to choose, q to cancel.")
+    for i in 0..m.efforts.len() { if m.efforts[i] == effort { menu.cursor.select(i, m.efforts.len()) } }
+    menu
+}
+
+priv fn cold_consent_menu(c: ColdChoice, own: str) -> Menu {
+    list_menu(.ColdConsent { choice: c.clone() }, "Send this conversation to ${c.provider}?",
+        "Its context goes to ${c.provider} instead of $own to be summarized.", [("cancel", "Cancel", ""), ("allow", "Allow for the next prompt", "")],
+        "$MOVE_KEYS, Enter to choose, q to cancel.")
+}
+
+priv fn cold_model_picked(mut u: Ui, index: u64) {
+    if index >= u.models.len() { return }
+    let m = u.models[index].clone()
+    if m.efforts.len() > 1 {
+        let now = cold_now(u)
+        let wanted: str = if m.efforts.contains(now.effort) { now.effort.clone() } else { "high" }
+        u.open_menu(cold_effort_menu(m, wanted))
+    } else {
+        cold_picked(mut u, ColdChoice { provider: m.provider.clone(), model: m.id.clone(), effort: m.efforts.get_cloned(0) ?? "" })
+    }
+}
+
+priv fn cold_picked(mut u: Ui, c: ColdChoice) {
+    if c.provider != u.session.provider && u.session.provider.len() > 0 { u.open_menu(cold_consent_menu(c, u.session.provider)) } else { cold_chosen(mut u, c) }
+}
+
+priv fn cold_chosen(mut u: Ui, c: ColdChoice) {
+    u.cold = .Some(c.clone())
+    u.note("The next prompt is summarized by ${c.label()} first. /cold changes the model, /cold off sends without it.")
+}

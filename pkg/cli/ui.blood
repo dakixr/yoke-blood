@@ -28,7 +28,7 @@ pub struct SessionSearch { text: str = "", all: bool = false }
 @derive(Copy, Eq) pub enum Closing { No, WhenIdle { until: u64 }, Now }
 
 /// Data the user is waiting for, and what it is for.
-@derive(Eq) pub enum Ask { None, Models, Tools, Mcp { open: str }, McpTools { server: str }, Tree { at: str }, Info, Calls, Processes, Agents, Sessions }
+@derive(Eq) pub enum Ask { None, Models, ColdModels, Tools, Mcp { open: str }, McpTools { server: str }, Tree { at: str }, Info, Calls, Processes, Agents, Sessions }
 
 @derive(Eq) pub enum LineUse { Label { entry: str }, Summary { entry: str }, QueueItem, Session, Answer { id: str } }
 
@@ -78,6 +78,8 @@ pub struct Ui {
     waiting: Vec<Waiting> = []
     servers: Vec<McpServer> = []
     models: Vec<Model> = []
+    /// Chosen with `/cold` for the next prompt.
+    cold: Option<ColdChoice> = .None
     sessions: Vec<SessionInfo> = []
     tools: Vec<Tool> = []
     calls: Vec<ToolCall> = []

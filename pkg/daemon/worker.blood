@@ -157,9 +157,7 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value,epoch: store.ProviderEpo
         let token=std.tasks.scope_token()
         let watcher=fork { watch_cancel(turn,token) }
         if yoke.flag(job,"cold") {
-            let choice=std.json.Value.parse(field(job,"compactor")) ?? .Null
-            let own=!choice.is_object() || (field(choice,"provider")==s.provider.name && field(choice,"model")==s.provider.model && field(choice,"effort")==(s.provider.effort ?? ""))
-            if (if own { yoke.cold_compact(mut s) } else { cold_compact_with(mut s,choice) }) {
+            if cold_start(mut s,job) {
                 emit(yoke.Obj.new().str("event","session.context.compacted").str("reason","cold").done())
             } else {
                 emit(yoke.Obj.new().str("event","session.notice").str("message","Cold compaction skipped. Continuing with the original context.").done())

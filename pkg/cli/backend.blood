@@ -25,8 +25,9 @@ pub service Backend {
     /// Admits a prompt. The UI picks `id`; events about the prompt carry it as `input`.
     /// `Steer` stops the running turn and runs this first; `Queue` waits its turn. Either one
     /// resumes a held queue. `images` are paths, and are no longer drafts after this.
-    /// A queued `/skill name` activates the skill when its turn comes.
-    Submit { id: str, text: str, images: Vec<str>, delivery: Delivery },
+    /// A queued `/skill name` activates the skill when its turn comes. `cold` writes the summary of
+    /// an idle session, for this prompt only.
+    Submit { id: str, text: str, images: Vec<str>, delivery: Delivery, cold: Option<ColdChoice> = .None },
     /// Stops the input `input`, or does nothing when it has already ended.
     Stop { input: str },
     /// Lets a held queue run again.
@@ -205,8 +206,20 @@ pub fn View.busy(v: View) -> bool { v.state != .Idle && v.state != .Error }
     /// Efforts the model takes, in the order Shift+Tab goes through them.
     efforts: Vec<str> = []
     usage: Option<ContextUse> = .None
+    cold: Cold = Cold {}
     /// Where a search found its text, with `<mark>` around each match.
     snippet: str = ""
+}
+
+@derive(Eq, Show) pub struct ColdChoice { provider: str = "", model: str = "", effort: str = "" }
+
+/// After some idle time the provider's cache is gone, and the next prompt summarizes older context first.
+@derive(Eq, Show) pub struct Cold {
+    on: bool = false
+    /// When that time is over, on the UI's clock. 0 before the first answer.
+    idle_at: u64 = 0
+    /// Who writes the summary unless someone chooses another model.
+    offer: ColdChoice = ColdChoice {}
 }
 
 @derive(Eq, Show) pub struct Message {

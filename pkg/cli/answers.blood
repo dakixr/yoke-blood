@@ -24,6 +24,12 @@ priv fn asked(mut u: Ui, what: Ask) -> bool {
 priv fn on_answer(mut u: Ui, e: Event, now: u64) needs { Backend } {
     match e {
         .Models(list) => {
+            if u.ask == .ColdModels {
+                u.ask = .None
+                u.models = list.clone()
+                if list.len() == 0 { u.note("No models advertised by providers.") } else { u.open_menu(cold_model_menu(list, cold_now(u))) }
+                return
+            }
             if !asked(mut u, .Models) { return }
             u.models = list.clone()
             if list.len() == 0 { u.note("No models advertised by providers.") } else { u.open_menu(model_menu(list, u.session)) }

@@ -24,3 +24,10 @@ human-input case uses a second attachment to request approval and ask a
 question because full-access CLI attachments do not generate those prompts.
 The idle sample reads the Blood terminal's Linux process counters over
 three seconds.
+
+`cold.py` drives the byoke terminal itself through the cold compaction picker. It
+starts its own daemon and scripted model, and needs only `pyte`:
+
+```sh
+python tests/attach/cold.py build/byoke
+```

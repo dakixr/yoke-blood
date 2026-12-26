@@ -43,10 +43,22 @@ priv layer Summarizer(move provider: str,move model: str,move effort: str): yoke
     fn drain() -> Vec<yoke.Message> { [] }
 }
 
+/// Runs the chosen model, or else the suggested one with the session's own model behind it.
+priv fn cold_start(mut s: yoke.Session,job: std.json.Value) -> bool
+    needs { Net,yoke.TurnNeeds,yoke.Extensions,yoke.Model,std.sys.Random,std.sys.Env } {
+    let chosen=std.json.Value.parse(field(job,"compactor")) ?? .Null
+    let choice=if chosen.is_object() { chosen.clone() } else { job.get("suggested") ?? .Null }
+    let effort=yoke.opt_str(choice,"effort") ?? field(choice,"reasoningEffort")
+    let own=field(choice,"provider")==s.provider.name && field(choice,"model")==s.provider.model && (effort=="" || effort==(s.provider.effort ?? ""))
+    if !choice.is_object() || own { return yoke.cold_compact(mut s) }
+    if cold_compact_with(mut s,field(choice,"provider"),field(choice,"model"),effort) { return true }
+    !chosen.is_object() && !std.tasks.scope_cancelled() && yoke.cold_compact(mut s)
+}
+
 /// Compacts with another model. Any failure leaves the conversation as it was.
-priv fn cold_compact_with(mut s: yoke.Session,choice: std.json.Value) -> bool
+priv fn cold_compact_with(mut s: yoke.Session,provider: str,model: str,effort: str) -> bool
     needs { Net,yoke.TurnNeeds,std.sys.Random,std.sys.Env } {
-    let other=provider_for(s.workspace.home,s.workspace.session_id,field(choice,"provider"),field(choice,"model"),.Some(field(choice,"effort"))) ?? return false
+    let other=provider_for(s.workspace.home,s.workspace.session_id,provider,model,if effort=="" { .None } else { .Some(effort.clone()) }) ?? return false
     let count=s.checkpoints.len()
     let usage=s.last_usage
     let own=std.mem.replace(mut s.provider,other)

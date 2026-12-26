@@ -150,7 +150,7 @@ priv fn one(o: Options,text: str,images: Vec<str>) -> u8 needs { Needs,std.sys.S
             .Err(message) => fail Error { text: message },
         }
     }
-    submit(mut s,input,text,files,.Queue)?
+    submit(mut s,input,text,files,.Queue,.None)?
     let retries: u64 = 0
     while true {
         if Socket.signal(0) != 0 {

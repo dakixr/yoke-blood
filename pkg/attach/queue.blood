@@ -34,12 +34,15 @@ priv fn prompt(text: str,attachments: str,continuation: bool,interactive: bool) 
     obj.done()
 }
 
-priv fn submit(mut s: Session,id: str,text: str,images: Vec<str>,delivery: cli.Delivery) needs { Needs } fails { Error } {
+priv fn submit(mut s: Session,id: str,text: str,images: Vec<str>,delivery: cli.Delivery,cold: Option<cli.ColdChoice>) needs { Needs } fails { Error } {
     let files: Vec<str> = []
     for path in images { files.push(upload(s,path)?) }
     let content = prompt(text,yoke.json_list(files),false,!s.headless)
-    let body = yoke.Obj.new().str("id",id).str("clientID",s.owner).str("delivery",if delivery == .Steer { "steer" } else { "queue" })
-        .bool("resume",true).raw("prompt",content).done()
+    let fields = yoke.Obj.new().str("id",id).str("clientID",s.owner).str("delivery",if delivery == .Steer { "steer" } else { "queue" })
+        .bool("resume",true).raw("prompt",content)
+    // Python Yoke's daemon rejects fields it does not know.
+    if cold is .Some(c) { fields = fields.raw("coldCompaction",selection(c.provider,c.model,c.effort)) }
+    let body = fields.done()
     // Install the upload references and consume this draft at one revision.
     // Steering still uses /prompt so the daemon interrupts its predecessor.
     if images.len() > 0 && !s.headless && delivery == .Queue {

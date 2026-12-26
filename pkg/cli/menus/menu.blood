@@ -5,6 +5,9 @@ namespace cli
 @derive(Eq, Show) pub enum Purpose {
     None,
     SwitchModel,
+    ColdModel,
+    ColdEffort { provider: str, model: str },
+    ColdConsent { choice: ColdChoice },
     PickTools,
     ToolScope { on: Vec<str>, off: Vec<str> },
     McpServer,

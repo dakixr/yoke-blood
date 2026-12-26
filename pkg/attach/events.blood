@@ -131,6 +131,8 @@ priv fn changed(mut s: Session,p: std.json.Value,id: str) needs { Needs } fails 
             s.view.prompt = ""
         }
         let _ = s.prompts.remove(id)
+        // The answer moved the time at which the cache expires.
+        if phase == "settled" && !s.headless { refresh(mut s)? }
         let outcome = field(p,"outcome")
         if outcome != "failed" && (phase != "removed" || s.headless) {
             let done = outcome == "completed"

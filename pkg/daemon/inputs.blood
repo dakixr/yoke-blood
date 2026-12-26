@@ -176,7 +176,8 @@ priv fn edit(mut s: Server,mut db: store.Store,id: str,b: std.json.Value) -> Res
             }
             let validation = check_prompt(mut db,id,p,text,files)?
             if validation.status!=200 { return validation }
-            admissions.push(store.NewInput {id:.Some(key),prompt:text,delivery,client_id:owner,attachments:files,continuation:yoke.flag(p,"continuation")})
+            let cold=match cold_choice(s.home,item.get("coldCompaction") ?? .Null) { .Ok(mark) => mark, .Err(response) => return response }
+            admissions.push(store.NewInput {id:.Some(key),prompt:text,delivery,skill:cold,client_id:owner,attachments:files,continuation:yoke.flag(p,"continuation")})
         }
     }
     let changes: Vec<store.QueueEdit> = []

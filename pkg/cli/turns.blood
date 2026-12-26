@@ -71,6 +71,7 @@ priv fn on_opened(mut u: Ui, session: SessionInfo, messages: Vec<Message>, image
     u.view = View {}
     u.turn = Turn { number: u.turn.number }
     u.calls = []
+    u.cold = .None
     u.flash_until = 0
     u.compacting = false
     u.navigating = false
@@ -200,7 +201,9 @@ pub fn Ui.submit(mut u: Ui, text: str, queue: bool, now: u64) needs { Backend } 
         u.local.push(id.clone())
         u.say(.User(text.clone()))
     }
-    Backend.send(.Submit { id, text: text.clone(), images, delivery: if steer { .Steer } else { .Queue } })
+    // A running turn warms the cache again, so a choice only counts for an idle session.
+    let cold: Option<ColdChoice> = if busy { .None } else { std.mem.replace(mut u.cold, .None) }
+    Backend.send(.Submit { id, text: text.clone(), images, delivery: if steer { .Steer } else { .Queue }, cold })
 }
 
 priv fn close_request(mut u: Ui, id: str) {

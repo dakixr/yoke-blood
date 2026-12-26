@@ -65,6 +65,16 @@ priv fn usage(v: std.json.Value) -> cli.ContextUse {
         output: number(v,"output_tokens"), reasoning: number(v,"reasoning_tokens"), limit: yoke.opt_u64(v,"max_total_tokens") ?? number(v,"max_tokens") }
 }
 
+priv fn cold(v: std.json.Value) -> cli.Cold needs { std.sys.Clock } {
+    let sel = get(v,"defaultSelection")
+    let out = cli.Cold { on: yoke.flag(v,"enabled"), offer: cli.ColdChoice { provider: field(sel,"provider"), model: field(sel,"model"), effort: field(sel,"reasoningEffort") } }
+    let at = (try std.time.parse_rfc3339(field(v,"eligibleAfter"))).ok() ?? return out
+    // The UI counts on a clock that never goes back. Keep the moment, not the time left.
+    let wait = at.ns-std.sys.Clock.wall().ns
+    out.idle_at = if wait > 0 { std.perf.now_ns()+wait.to_u64() } else { 1 }
+    out
+}
+
 priv fn metadata(v: std.json.Value) -> cli.SessionInfo {
     let sel = get(v,"selection")
     let ctx = get(v,"contextUsage")
@@ -74,8 +84,10 @@ priv fn metadata(v: std.json.Value) -> cli.SessionInfo {
         usage: if ctx.is_object() { .Some(usage(ctx)) } else { .None } }
 }
 
-priv fn refresh(mut s: Session) needs { Socket } fails { Error } {
-    let info = metadata(get_data(s.ep,s.base)?)
+priv fn refresh(mut s: Session) needs { Socket, std.sys.Clock } fails { Error } {
+    let v = get_data(s.ep,s.base)?
+    let info = metadata(v)
+    info.cold = cold(get(v,"coldCompaction"))
     if info.id != s.info.id { fail invalid() }
     if info.provider != s.info.provider || info.model != s.info.model {
         let catalog = models(s) ?? []
@@ -142,6 +154,7 @@ priv fn open_session(mut s: Session,o: Options,reason: cli.Opening) needs { Need
     if id != "" { body = body.str("id",id) }
     let page = request(s.ep,"POST","/session",body.done())?
     s.info = metadata(get(page,"data"))
+    s.info.cold = cold(get(get(page,"data"),"coldCompaction"))
     if s.info.id == "" || (id != "" && s.info.id != id) { fail invalid() }
     s.base = "/session/${escape(s.info.id)}"
     let catalog = models(s) ?? []

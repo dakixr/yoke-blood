@@ -64,6 +64,7 @@ priv fn toolbar(u: Ui, width: u64, now: u64) -> Vec<Text> {
         status: if u.view.queue.recovery!="" { "Review interrupted work with /queue" } else if u.view.held.len() > 0 { "Queue held: ${u.view.held} · Ctrl+R to resume" } else { u.view.activity.clone() },
         queue: u.view.queue.items.clone(),
         images: u.images.clone(),
+        cold: u.summarizer(now),
         usage: s.usage,
         model: if s.provider.len() > 0 && s.model.len() > 0 { "${s.provider}:${s.model}" } else { s.model.clone() },
         root: root_label(s.root, u.setup.home),

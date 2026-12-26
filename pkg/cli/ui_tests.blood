@@ -225,3 +225,47 @@ test "the frame fits any size" {
     }
     Shared.release_mutex(move fake)
 }
+
+test "an idle session names its summarizer, and /cold changes it for one prompt" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = started()
+        let s = info()
+        s.cold = Cold { on: true, idle_at: 10 * SECOND, offer: ColdChoice { provider: "codex", model: "terra", effort: "high" } }
+        u.on(.Session(s.clone()), SECOND)
+        assert !screen(mut u, 9 * SECOND).contains("cache expired")
+        assert screen(mut u, 11 * SECOND).contains(" cache expired: codex:terra:high summarizes first · /cold")
+        // Nothing to choose while the cache is warm. The backend explains instead.
+        write(mut u, "/cold", "enter", 9 * SECOND)
+        write(mut u, "/cold", "enter", 11 * SECOND)
+        let models: Vec<Model> = [Model { provider: "codex", id: "gpt", efforts: ["low"] }, Model { provider: "codex", id: "terra", efforts: ["low", "high"] }, Model { provider: "zai", id: "glm", efforts: ["low", "max"] }]
+        u.on(.Models(models.clone()), 11 * SECOND)
+        assert screen(mut u, 11 * SECOND).contains(">*  codex")
+        keys(mut u, "down enter", 11 * SECOND)
+        assert screen(mut u, 11 * SECOND).contains("Thinking effort for glm:")
+        keys(mut u, "down enter", 11 * SECOND)
+        // Another provider needs a yes, and the first answer is no.
+        assert screen(mut u, 11 * SECOND).contains("Send this conversation to zai?")
+        keys(mut u, "enter", 11 * SECOND)
+        assert u.cold.is_none() && u.mode == .Prompt
+        write(mut u, "/cold", "enter", 11 * SECOND)
+        u.on(.Models(models.clone()), 11 * SECOND)
+        keys(mut u, "down enter down enter down enter", 11 * SECOND)
+        assert screen(mut u, 11 * SECOND).contains(" cache expired: zai:glm:max summarizes first")
+        let _ = output(mut u)
+        write(mut u, "go", "enter", 12 * SECOND)
+        assert !screen(mut u, 12 * SECOND).contains("cache expired")
+        write(mut u, "more", "enter", 12 * SECOND)
+        let sent = Shared.with_mutex(fake, { mut f => f.take_requests() })
+        assert sent[1] == .Coordinate { command: "/cold", argument: "" }
+        assert sent[2] == .Load(.Models) && sent[3] == .Load(.Models)
+        assert sent[4] is .Submit { cold: .Some(c), .. } && c.label() == "zai:glm:max"
+        assert sent[5] is .Submit { cold: .None, .. }
+        // Turned off, the toolbar has nothing to say, but a model can still be chosen.
+        let quiet = started()
+        s.cold.on = false
+        quiet.on(.Session(s.clone()), SECOND)
+        assert quiet.is_cold(11 * SECOND) && !screen(mut quiet, 11 * SECOND).contains("cache expired")
+    }
+    Shared.release_mutex(move fake)
+}

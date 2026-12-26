@@ -28,6 +28,8 @@ pub struct Bar {
     notice: str = ""
     queue: Vec<QueueItem> = []
     images: Vec<str> = []
+    /// The model that summarizes older context before the next prompt.
+    cold: str = ""
     usage: Option<ContextUse> = .None
     model: str = ""
     root: str = ""
@@ -93,6 +95,7 @@ pub fn Bar.view(b: Bar, width: u64) -> Vec<Text> {
         n += 1
         out.push(styled(" image $n: ${file_name(path)} ", BASE).fit(width))
     }
+    if b.cold.len() > 0 { out.push(styled(" cache expired: ${b.cold} summarizes first · /cold ", Style { fg: AMBER }).fit(width)) }
     let line = Text {}
     if b.active && b.stopping {
         let what: str = if b.status.starts_with("Cancelling ") { b.status.clone() } else { "Cancelling model request" }

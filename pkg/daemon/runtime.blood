@@ -113,7 +113,7 @@ priv fn schedule(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
         let clock=db.cold(id)?
         // Choosing a model for this message is also a yes to compacting.
         let cold=t.operation=="" && !skip_cold && !internal && !continuation && messages.len()>0 && (if compactor=="" { clock.due } else { clock.idle })
-        let common = yoke.Obj.new().str("epoch",epoch).bool("cold",cold).str("compactor",compactor).bool("internal",internal).str("id",id).raw("turn","${t.turn}").str("root",info.workspace ?? "").str("prompt",prompt)
+        let common = yoke.Obj.new().str("epoch",epoch).bool("cold",cold).str("compactor",compactor).raw("suggested",if cold && compactor=="" { cold_default(info) } else { "null" }).bool("internal",internal).str("id",id).raw("turn","${t.turn}").str("root",info.workspace ?? "").str("prompt",prompt)
             .raw("mcp",yoke.json_list(s.mcp.lookup(id) ?? [])).raw("skills",info.active_skills).raw("policy",std.json.encode(s.policies.lookup(id) ?? Map.new()))
             .raw("attachments",attachments).bool("continuation",continuation)
             .bool("attached",interactive).str("mode",approval).raw("provider",opt(info.provider)).raw("model",opt(info.model)).raw("effort",opt(info.effort))
