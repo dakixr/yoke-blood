@@ -77,6 +77,8 @@ priv fn attach(mut s: Server,id: str,b: std.json.Value) -> Response {
     data(yoke.Obj.new().str("mode",mode).raw("plan",s.plans.lookup("$id:$owner") ?? "null").raw("owners",std.json.encode(owners)).done())
 }
 
+priv const STARTUP: str = "{\"warnings\":[],\"activeSkills\":[],\"toolReport\":{},\"modelSource\":null}"
+
 priv fn create(mut s: Server,mut db: store.Store,b: std.json.Value) -> Response needs { Needs } fails { store.Error } {
     let loc = b.get_view("location") ?? return bad()
     let dir = yoke.opt_str(loc,"directory") ?? return bad()
@@ -101,17 +103,21 @@ priv fn create(mut s: Server,mut db: store.Store,b: std.json.Value) -> Response 
     }
     let info = db.info(id)?
     if yoke.flag(b,"startup") {
-        if occupied(runtime(s,id)) { return problem(409,"session_busy") }
         let sel = b.get("selection") ?? .Null
+        let names = yoke.str_list(b,"skills")
+        if occupied(runtime(s,id)) {
+            // Watching a running session is fine. Changing what it runs with is not.
+            if names.len()>0 || ["provider","model","reasoningEffort"].any({ k => yoke.opt_str(sel,k).is_some() }) { return problem(409,"session_busy") }
+            return Response {body:yoke.Obj.new().raw("data",session_json(mut db,info)?).raw("startup",STARTUP).done()}
+        }
         let provider = yoke.opt_str(sel,"provider") ?? info.provider ?? "opencode-go"
         let model = yoke.opt_str(sel,"model") ?? info.model ?? default_model(provider)
         let m = upstream.find_model(available_models(s.home,provider),provider,model) ?? return problem(400,"session_startup_failed")
         let effort = m.effort(.Some(yoke.opt_str(sel,"reasoningEffort") ?? info.effort ?? m.default_effort.clone()))
         info = db.set_model(id,.Some(provider),.Some(model),.Some(effort),.Some(m.context_window))?
-        let names = yoke.str_list(b,"skills")
         if names.len()>0 { info=db.set_skills(id,std.json.encode(names),"[]")? }
     }
-    let startup = if yoke.flag(b,"startup") { "{\"warnings\":[],\"activeSkills\":[],\"toolReport\":{},\"modelSource\":null}" } else { "null" }
+    let startup = if yoke.flag(b,"startup") { STARTUP } else { "null" }
     Response {body:yoke.Obj.new().raw("data",session_json(mut db,info)?).raw("startup",startup).done()}
 }
 
@@ -160,6 +166,8 @@ priv fn session_route(mut s: Server,mut db: store.Store,r: Request) -> Response 
         "POST create" => return coordinate(mut s,mut db,id,"session_create",b,field(b,"clientID"),false)?,
         "GET mailbox" => return data(db.mail(id,param(r,"peer"),std.num.parse_u64(param(r,"before")) ?? 0,false)?),
         "POST mailbox" => return coordinate(mut s,mut db,id,"thread_send",b,"",false)?,
+        "POST shell" => return start_shell(mut s,mut db,id,b)?,
+        "POST shell/cancel" => return stop_shell(mut s,mut db,id)?,
         "PATCH cold" => {
             let enabled=b.get_view("enabled") ?? return bad()
             db.set_cold(id,enabled.as_bool() ?? return bad())?

@@ -81,7 +81,8 @@ priv fn schedule(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
         let continuation = false
         let prompt: str = ""
         let attachments: str = "[]"
-        let owner = (s.owners.lookup(id) ?? []).get_cloned(0) ?? ""
+        let owner = if t.owner!="" { t.owner.clone() } else { (s.owners.lookup(id) ?? []).get_cloned(0) ?? "" }
+        if running_shell(t) { prompt=t.command.clone() }
         if t.operation=="" {
             let input = db.input(id,t.input)? ?? continue
             skip_cold=input.skill==.Some("yoke:skip-cold")
@@ -118,7 +119,7 @@ priv fn schedule(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
             .raw("attachments",attachments).bool("continuation",continuation)
             .bool("attached",interactive).str("mode",approval).raw("provider",opt(info.provider)).raw("model",opt(info.model)).raw("effort",opt(info.effort))
             .raw("messages",yoke.json_list(messages)).done()
-        let operation = if t.operation.starts_with("title_") { "title" } else if t.operation!="" { "compaction" } else { "" }
+        let operation = if t.operation.starts_with("title_") { "title" } else if running_shell(t) { "shell" } else if t.operation!="" { "compaction" } else { "" }
         let job = "${common[0..common.len()-1]},\"operation\":\"$operation\"}"
         let profile = "${info.workspace ?? ""}\0$env"
         let fd = s.parked.remove(id) ?? -1
@@ -137,7 +138,7 @@ priv fn schedule(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
         }
         s.profiles.insert(fd,profile)
         t.worker = fd
-        t.activity = if t.operation.starts_with("title_") { "Generating title" } else if t.operation=="" { "Thinking" } else { "Compacting" }
+        t.activity = if t.operation.starts_with("title_") { "Generating title" } else if running_shell(t) { "Running command" } else if t.operation=="" { "Thinking" } else { "Compacting" }
         s.workers.insert(fd,id.clone())
         let unnamed=t.operation=="" && !internal && info.title.is_none()
         transition(mut s,mut db,id,move t)?
@@ -163,6 +164,7 @@ priv fn finish_turn(mut s: Server,mut db: store.Store,id: str,result: std.json.V
         wake(mut s,mut db,id)?
         return
     }
+    if running_shell(t) { return finish_shell(mut s,mut db,id,t,result)? }
     if t.operation!="" {
         let summary=field(result,"summary")
         if summary!="" && session.tree.len()>0 {

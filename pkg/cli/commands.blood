@@ -2,7 +2,7 @@
 namespace cli
 
 @derive(Copy, Eq, Show) pub enum Slash {
-    Coordinate, Compact, Shortcuts, New, Pin, Info, Fork, Title, RegenerateTitle, Tree, Model, Tools, Mcp, Queue, Ps, Agents, Image, Skill, Help,
+    Coordinate, Compact, Shortcuts, New, Pin, Info, Fork, Title, RegenerateTitle, Tree, Rewind, Model, Tools, Mcp, Queue, Ps, Agents, Image, Skill, Help,
 }
 
 pub struct SlashCommand {
@@ -42,6 +42,7 @@ pub fn slash_commands() -> Vec<SlashCommand> {
         SlashCommand { id: .Fork, name: "/fork", about: "Copy this session and continue in the fork.", changes_session: true, rejects_args: true },
         SlashCommand { id: .Title, name: "/title", about: "Rename the active session.", usage: "<new-title>", takes_args: true, needs_arg: true },
         SlashCommand { id: .RegenerateTitle, name: "/regenerate-title", about: "Generate a new title from this conversation.", rejects_args: true },
+        SlashCommand { id: .Rewind, name: "/rewind", about: "Go back to an earlier message.", rejects_args: true, in_basic: false },
         SlashCommand { id: .Tree, name: "/tree", about: "Navigate the current session tree.", in_basic: false },
         SlashCommand { id: .Model, name: "/model", about: "Open the model switcher.", takes_args: true },
         SlashCommand { id: .Tools, name: "/tools", about: "Toggle available tools for this run only." },

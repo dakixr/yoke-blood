@@ -1,0 +1,52 @@
+/// The delegates that run for the session on screen.
+namespace attach
+
+/// The daemon announces when a delegate starts or ends, not each step it takes.
+priv const TASKS_MS: i32 = 2000
+
+priv struct Tasks {
+    list: Vec<cli.Delegate> = []
+    /// Python Yoke's daemon has no delegates.
+    none: bool = false
+    dirty: bool = true
+    at: u64 = 0
+}
+
+/// How long the event stream may stay quiet before the rows need another look. -1 is forever.
+priv fn tasks_patience(t: Tasks) -> i32 { if t.list.len() > 0 { TASKS_MS } else { -1 } }
+
+priv fn tasks_due(t: Tasks) -> bool { !t.none && (t.dirty || (t.list.len() > 0 && std.perf.now_ns() >= t.at)) }
+
+priv fn delegate(v: std.json.Value,known: Vec<cli.Delegate>) -> cli.Delegate needs { std.sys.Clock } {
+    let step = get(v,"step")
+    let d = cli.Delegate { id: field(v,"childSessionID"), title: field(v,"title"), tool: field(step,"name"), arguments: field(step,"arguments"),
+        activity: field(v,"progress"), waiting: yoke.flag(v,"hasPendingQuestion") || yoke.flag(v,"hasPendingPermission") }
+    // Times on the UI's clock are worked out once, so they do not jump about.
+    for old in known { if old.id == d.id { d.started = old.started } }
+    if d.started == 0 {
+        let now = std.sys.Clock.wall().ns
+        let from = std.time.parse_rfc3339(field(v,"startedAt")) ?? std.time.Timestamp { ns: now }
+        let ago = if now > from.ns { (now-from.ns).to_u64() } else { 0 }
+        d.started = std.perf.now_ns().saturating_sub(ago)
+    }
+    d
+}
+
+priv fn reload_tasks(mut s: Session) needs { Socket,std.sys.Clock } fails { Error } {
+    s.tasks.dirty = false
+    s.tasks.at = std.perf.now_ns()+TASKS_MS.to_u64()*1_000_000
+    let page = match (try get_data(s.ep,"${s.base}/task?view=panel&status=active&limit=20")) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.lost { fail e }
+            s.tasks.none = true
+            return
+        },
+    }
+    let list: Vec<cli.Delegate> = []
+    for v in rows(get(page,"tasks")) { list.push(delegate(v,s.tasks.list)) }
+    if list != s.tasks.list {
+        s.tasks.list = list.clone()
+        s.out.push(.Delegates(list))
+    }
+}

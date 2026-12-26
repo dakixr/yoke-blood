@@ -2,6 +2,7 @@ import { html, useEffect, useRef, useState } from "../../vendor/htm-preact.js";
 import { api } from "../api/client.js";
 import { trapFocus } from "../lib/focus.js";
 import { useModalFocus } from "../lib/modal-focus.js";
+import { Icon } from "../components/icons.js";
 import { controller } from "../state/controller.js";
 import { useStore } from "../state/hooks.js";
 import { store } from "../state/store.js";
@@ -11,7 +12,7 @@ export function DelegatesButton({ sessionID }) {
   const [open, setOpen] = useState(false);
   const entry = useStore((state) => state.delegation[sessionID]);
   const count = activeDelegates(entry).length;
-  return html`<button class="header-action" aria-label=${count ? `Delegates, ${count} active` : "Delegates"} aria-haspopup="dialog" aria-expanded=${open} onClick=${() => setOpen(true)}>Delegates${count ? html`<span class="delegates-count" aria-hidden="true">${count}</span>` : null}</button>
+  return html`<button class="header-action" aria-label=${count ? `Delegates, ${count} active` : "Delegates"} title="Delegates" aria-haspopup="dialog" aria-expanded=${open} onClick=${() => setOpen(true)}><${Icon} name="robot" />${count ? html`<span class="delegates-count" aria-hidden="true">${count}</span>` : null}</button>
     ${open ? html`<${DelegatesModal} key=${sessionID} sessionID=${sessionID} onClose=${() => setOpen(false)} />` : null}`;
 }
 

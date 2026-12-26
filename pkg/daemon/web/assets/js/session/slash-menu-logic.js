@@ -26,7 +26,7 @@ export function skillMentionCompletionContext(text, cursorPosition = null) {
 }
 
 export function captureCompletionKeyWhileLoading(key, contextKind) {
-  return key !== "Enter" || contextKind !== "skillMention";
+  return key !== "Enter" || !["skillMention", "file"].includes(contextKind);
 }
 
 function skillNamePrefix(token) {

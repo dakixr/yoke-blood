@@ -1,3 +1,4 @@
+import { Icon } from "./icons.js";
 import { html, useEffect, useMemo, useRef, useState } from "../../vendor/htm-preact.js";
 import { formatDateTime, workingDuration, shortAge } from "../lib/duration.js";
 import { currentRoute, draftPath, navigate } from "../router/router.js";
@@ -276,7 +277,7 @@ function SessionRow({ session, active, attention, selected, done, location, pinn
   const working = active?.state === "running" && attentionCount === 0;
   const status = sessionStatusDescriptor({ runtime: active, attention, done, queue: session.queue, age, delegation, sessions });
   const delegateCount = activeDelegates(delegation).length;
-  const delegateBadge = delegateCount ? html`<span class="session-delegate-count" title="Active delegates">${delegateCount} ${delegateCount === 1 ? "delegate" : "delegates"}</span>` : null;
+  const delegateBadge = delegateCount ? html`<span class="session-delegate-count" title=${`${delegateCount} active ${delegateCount === 1 ? "delegate" : "delegates"}`} aria-label=${`${delegateCount} active ${delegateCount === 1 ? "delegate" : "delegates"}`}><${Icon} name="robot" size=${13} />${delegateCount}</span>` : null;
   const quickSettle = Boolean(settleSupported && canSettleSession(session, active, delegation));
   const ageKind = isSettled ? "Settled" : session.time?.lastUserMessage ? "Last message" : "Session created";
   const ageTitle = ageTime ? `${ageKind}: ${formatDateTime(ageTime)}` : "";

@@ -1,8 +1,8 @@
 // @ts-check
 
+/** One Escape closes what is open, or stops the turn. Two while idle go back to an earlier prompt. */
 export function installKeybindings(actions) {
   let lastEscapeAt = 0;
-  let lastEscapeTarget = null;
   const handler = (event) => {
     const command = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
@@ -13,16 +13,12 @@ export function installKeybindings(actions) {
       return invoke(event, actions.toggleSidebar);
     }
     if (event.key === "Escape") {
+      // A menu or picker that closed on this key already used it.
+      if (event.defaultPrevented || event.isComposing || event.repeat) { lastEscapeAt = 0; return; }
       const now = performance.now();
-      if (lastEscapeAt > 0 && now - lastEscapeAt <= 650 && actions.interrupt?.(lastEscapeTarget)) {
-        lastEscapeAt = 0;
-        lastEscapeTarget = null;
-        event.preventDefault();
-        return;
-      }
-      const handled = actions.escape?.(event);
+      const twice = lastEscapeAt > 0 && now - lastEscapeAt <= 650;
+      const handled = actions.escape?.(event) || actions.interrupt?.() || (twice && actions.rewind?.());
       lastEscapeAt = handled ? 0 : now;
-      lastEscapeTarget = handled ? null : actions.interruptTarget?.() ?? null;
       if (handled) event.preventDefault();
       return;
     }

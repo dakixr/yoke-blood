@@ -1,0 +1,201 @@
+/// Going back: the conversation itself, with one message marked. What comes after it fades, and
+/// dissolves once the choice is made.
+namespace cli
+
+priv const LEAVE_NS: u64 = 280_000_000
+priv const STEP_NS: u64 = 8_000_000
+/// The two rows at the bottom.
+priv const HINT_ROWS: u64 = 2
+priv const GUTTER: u64 = 2
+priv const WHEEL_NS: u64 = 60_000_000
+
+priv struct Span { priv from: u64 = 0, priv to: u64 = 0 }
+
+pub struct Rewinder {
+    priv parts: Vec<HistoryPart> = []
+    /// Indexes of the parts that can be chosen.
+    priv stops: Vec<u64> = []
+    priv at: u64 = 0
+    priv rows: Vec<Text> = []
+    priv spans: Vec<Span> = []
+    priv width: u64 = 0
+    priv body: u64 = 1
+    /// Where things are drawn now. They follow where they should be a little behind.
+    priv top: f64 = 0.0
+    priv bar_from: f64 = 0.0
+    priv bar_to: f64 = 0.0
+    priv drawn: u64 = 0
+    priv still: bool = false
+    priv left: Option<u64> = .None
+    priv settled: bool = false
+    priv wheeled: u64 = 0
+}
+
+pub enum RewindAnswer { Open, Closed, Picked(str) }
+
+pub fn Rewinder.new(move parts: Vec<HistoryPart>) -> Rewinder {
+    let r = Rewinder {}
+    for i in 0..parts.len() {
+        // The conversation already ends after the last answer.
+        if parts[i].stop && (parts[i].user || i + 1 < parts.len()) { r.stops.push(i) }
+    }
+    r.parts = parts
+    r.at = r.stops.len().saturating_sub(1)
+    r
+}
+
+pub fn Rewinder.is_empty(r: Rewinder) -> bool { r.stops.len() == 0 }
+
+/// The daemon has moved. The animation may end.
+pub fn Rewinder.settle(mut r: Rewinder) { r.settled = true }
+
+pub fn Rewinder.moving(r: Rewinder) -> bool { !r.still || r.left.is_some() }
+
+pub fn Rewinder.finished(r: Rewinder, now: u64) -> bool { match r.left { .Some(t) => r.settled && now >= t + LEAVE_NS, .None => false } }
+
+priv fn choose(mut r: Rewinder, at: u64) {
+    r.at = std.num.min(at, r.stops.len().saturating_sub(1))
+    r.still = false
+}
+
+pub fn Rewinder.press(mut r: Rewinder, key: str, now: u64) -> RewindAnswer {
+    if r.left.is_some() { return .Open }
+    let k: view str = key[0..key.len()]
+    match k {
+        "up" | "k" | "c-p" => choose(mut r, r.at.saturating_sub(1)),
+        "down" | "j" | "c-n" => choose(mut r, r.at + 1),
+        "home" | "g" => choose(mut r, 0),
+        "end" | "G" => choose(mut r, r.stops.len()),
+        "pageup" | "c-u" => choose(mut r, r.at.saturating_sub(5)),
+        "pagedown" | "c-d" => choose(mut r, r.at + 5),
+        "enter" => return pick(mut r, now),
+        "escape" | "escape escape" | "q" | "c-c" => return .Closed,
+        _ => {},
+    }
+    .Open
+}
+
+priv fn pick(mut r: Rewinder, now: u64) -> RewindAnswer {
+    r.left = .Some(now)
+    .Picked(r.parts[r.stops[r.at]].id.clone())
+}
+
+/// A click marks a message, and one on the marked message chooses it. The wheel moves the mark.
+pub fn Rewinder.point(mut r: Rewinder, m: Mouse, now: u64) -> RewindAnswer {
+    if r.left.is_some() { return .Open }
+    match m {
+        .Click { row } => {
+            if row >= r.body { return .Open }
+            let at = offset(r) + row
+            for i in 0..r.stops.len() {
+                let s = r.spans[r.stops[i]]
+                if at < s.from || at >= s.to { continue }
+                if i == r.at { return pick(mut r, now) }
+                choose(mut r, i)
+            }
+        },
+        .WheelUp | .WheelDown => {
+            // One notch arrives as several events.
+            if now < r.wheeled + WHEEL_NS { return .Open }
+            r.wheeled = now
+            choose(mut r, if m == .WheelUp { r.at.saturating_sub(1) } else { r.at + 1 })
+        },
+    }
+    .Open
+}
+
+priv fn offset(r: Rewinder) -> u64 { std.num.max(r.top + 0.5, 0.0).to_u64() }
+
+priv fn lay_rows(mut r: Rewinder, width: u64, diagrams: bool) {
+    r.width = width
+    r.rows = []
+    r.spans = []
+    for p in r.parts {
+        let from = r.rows.len()
+        for b in p.blocks { r.rows.append_move(b.rows(std.num.max(width.saturating_sub(GUTTER), 1), diagrams)) }
+        // Blank rows around an answer are not part of it.
+        let to = r.rows.len()
+        while p.stop && !p.user && to > from + 1 && r.rows[to - 1].is_empty() { to -= 1 }
+        while p.stop && !p.user && from + 1 < to && r.rows[from].is_empty() { from += 1 }
+        r.spans.push(Span { from, to })
+    }
+}
+
+/// Moves `x` towards `to`, most of the way in a tenth of a second.
+priv fn ease(x: f64, to: f64, steps: u64) -> f64 {
+    let out = x
+    for _i in 0..steps { out += (to - out) * 0.17 }
+    if out - to < 0.4 && to - out < 0.4 { to } else { out }
+}
+
+pub fn Rewinder.view(mut r: Rewinder, width: u64, height: u64, now: u64, diagrams: bool) -> Vec<Text> {
+    if r.stops.len() == 0 { return [] }
+    let body = std.num.max(height.saturating_sub(HINT_ROWS), 1)
+    let first = r.width == 0
+    let again = r.width != width || r.body != body
+    r.body = body
+    if again { lay_rows(mut r, width, diagrams) }
+    let span = r.spans[r.stops[r.at]]
+    let end = r.rows.len().saturating_sub(body).to_f64()
+    // The marked message sits in the upper part, with what led to it above.
+    let want = std.num.min(span.from.saturating_sub(body / 3).to_f64(), end)
+    if first {
+        // Start from what was on screen, with the mark below it.
+        r.top = end
+        r.bar_from = r.rows.len().to_f64()
+        r.bar_to = r.bar_from
+    } else if again {
+        r.top = want
+        r.bar_from = span.from.to_f64()
+        r.bar_to = span.to.to_f64()
+    } else {
+        let steps = std.num.min(now.saturating_sub(r.drawn) / STEP_NS, 40)
+        r.top = ease(r.top, want, steps)
+        r.bar_from = ease(r.bar_from, span.from.to_f64(), steps)
+        r.bar_to = ease(r.bar_to, span.to.to_f64(), steps)
+        // Less than a step is not lost: it counts towards the next frame.
+        if steps > 0 { r.drawn = now }
+    }
+    if first || again { r.drawn = now }
+    r.still = r.top == want && r.bar_from == span.from.to_f64() && r.bar_to == span.to.to_f64()
+    draw(r, width, now)
+}
+
+priv fn draw(r: Rewinder, width: u64, now: u64) -> Vec<Text> {
+    let part = r.parts[r.stops[r.at]]
+    let top = offset(r)
+    let from = (r.bar_from + 0.5).to_u64()
+    let to = (r.bar_to + 0.5).to_u64()
+    // A prompt goes back to the editor. An answer stays.
+    let cut = if part.user { from } else { to }
+    let gone = std.u64.MAX
+    if r.left is .Some(t) {
+        let left = std.num.max(1.0 - now.saturating_sub(t).to_f64() / LEAVE_NS.to_f64(), 0.0)
+        let below = (top + r.body).saturating_sub(cut).to_f64()
+        gone = cut + (below * left * left).to_u64()
+    }
+    let out: Vec<Text> = []
+    for i in top..top + r.body {
+        if i >= r.rows.len() || i >= gone {
+            out.push(Text {})
+            continue
+        }
+        let marked = i >= from && i < to
+        let row = styled(if marked { "▌ " } else { "  " }, Style { fg: ACCENT })
+        let dim = if r.left.is_some() { i >= cut } else { i >= to }
+        row.join(if dim { r.rows[i].clone().under(FAINT) } else { r.rows[i].clone() })
+        out.push(row.fit(width))
+    }
+    out.push(styled("─".repeat(width), FAINT))
+    out.push(hint(r, part.user).fit(width))
+    out
+}
+
+priv fn hint(r: Rewinder, user: bool) -> Text {
+    let later: u64 = 0
+    for i in r.stops[r.at] + 1..r.parts.len() { if r.parts[i].stop { later += 1 } }
+    let t = styled(" ${if user { "Edit this prompt" } else { "Continue from this answer" }}", Style { fg: ACCENT, attrs: BOLD })
+    if later > 0 { t.push(" · $later later ${if later == 1 { "message goes" } else { "messages go" }}", Style { fg: AMBER }) }
+    t.push("   ↑↓ or j k move · g G ends · Enter go back · Esc cancel", Style { fg: GREY })
+    t
+}

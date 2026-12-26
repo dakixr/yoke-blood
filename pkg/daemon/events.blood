@@ -16,6 +16,8 @@ priv struct Runtime {
     request: str = ""
     details: str = ""
     operation: str = ""
+    /// What a `shell_` operation runs.
+    command: str = ""
     worker: i32 = -1
     input: str = ""
     turn: u64 = 0
@@ -66,8 +68,8 @@ priv fn snapshot(t: Runtime,live: bool = false) -> str {
     let state = if t.reason != "" { "stopping" } else if t.pending!="" { "waiting_input" } else if busy { "running" } else if t.error != "" { "error" } else { "idle" }
     let phase = if t.reason != "" { "retiring" } else if t.operation!="" { "operation_active" } else if busy { "turn_active" } else { "idle" }
     let obj = yoke.Obj.new().str("state",state).str("phase",phase).raw("revision","${t.revision}")
-        .raw("inputID",nullable(t.input)).raw("executionID",nullable(t.input)).raw("turnID",if t.input!="" { "${t.turn}" } else { "null" })
-        .raw("startedAt",nullable(t.started)).raw("activity",nullable(t.activity)).raw("operation",if t.operation=="" { "null" } else { yoke.Obj.new().str("id",t.operation).str("kind",if t.operation.starts_with("title_") { "title" } else { "compaction" }).done() })
+        .raw("inputID",nullable(t.input)).raw("executionID",nullable(if running_shell(t) { t.operation.clone() } else { t.input.clone() })).raw("turnID",if t.input!="" { "${t.turn}" } else { "null" })
+        .raw("startedAt",nullable(t.started)).raw("activity",nullable(t.activity)).raw("operation",if t.operation=="" { "null" } else { yoke.Obj.new().str("id",t.operation).str("kind",if t.operation.starts_with("title_") { "title" } else if running_shell(t) { "shell" } else { "compaction" }).done() })
         .raw("error",nullable(t.error))
     if live { return obj.done() }
     obj.raw("lastError",nullable(t.error)).done()

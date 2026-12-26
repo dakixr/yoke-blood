@@ -1,14 +1,16 @@
 import { html, useRef, useState } from "../../vendor/htm-preact.js";
 import { copyRichText, copyText } from "../lib/clipboard.js";
+import { Icon } from "../components/icons.js";
 import { controller } from "../state/controller.js";
 import { useStore } from "../state/hooks.js";
 import { markdownHTML } from "./markdown.js";
 
-export function MessageActions({ text, renderedHTML, sessionID, entryID }) {
+export function MessageActions({ text, renderedHTML, sessionID, entryID, prompt = false }) {
   const [open, setOpen] = useState(false);
   const [forking, setForking] = useState(false);
   const trigger = useRef(null);
   const canFork = useStore((state) => Boolean(state.capabilities?.features?.sessionTree)) && sessionID && entryID;
+  const idle = useStore((state) => state.connection.current && ["idle", "error", undefined].includes(state.active[sessionID]?.state));
   const canCopy = Boolean(text.trim());
   if (!canCopy && !canFork) return null;
 
@@ -53,8 +55,9 @@ export function MessageActions({ text, renderedHTML, sessionID, entryID }) {
       }
     }}
   >
-    ${canCopy ? html`<button type="button" class="quiet-button" ref=${trigger} aria-label="Copy message" aria-expanded=${open} onClick=${() => setOpen(!open)}>Copy</button>` : null}
-    ${canFork ? html`<button type="button" class="quiet-button" disabled=${forking} onClick=${fork}>Fork from here</button>` : null}
+    ${canCopy ? html`<button type="button" class="quiet-button" ref=${trigger} title="Copy" aria-label="Copy message" aria-expanded=${open} onClick=${() => setOpen(!open)}><${Icon} name="copy" /></button>` : null}
+    ${canFork ? html`<button type="button" class="quiet-button" title="Fork from here" aria-label="Fork from here" disabled=${forking} onClick=${fork}><${Icon} name="fork" /></button>` : null}
+    ${canFork && prompt ? html`<button type="button" class="quiet-button" title="Go back to before this prompt" aria-label="Rewind" disabled=${!idle} onClick=${() => void controller.openRewind(sessionID, entryID)}><${Icon} name="rewind" /></button>` : null}
     ${open ? html`
       <button type="button" class="quiet-button" onClick=${() => copy("Markdown")}>Markdown</button>
       <button type="button" class="quiet-button" onClick=${() => copy("HTML")}>HTML</button>

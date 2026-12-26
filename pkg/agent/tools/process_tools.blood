@@ -146,6 +146,29 @@ pub fn command_exec(w: Workspace, mut t: ProcessTable, args: std.json.Value) -> 
     execute(mut t, Launch { argv, cwd, env: env.items, tty: flag(args, "tty") }, command, options)
 }
 
+/// How a command the user ran ended. `status` is empty after a plain success.
+pub struct ShellRun { output: str, status: str }
+
+/// Runs a command for the user and waits for its end, or stops it when the scope is cancelled.
+pub fn run_shell(w: Workspace, mut t: ProcessTable, command: str) -> ShellRun needs { ProcessNeeds } {
+    let env = base_env(w)
+    try {
+        if !is_dir(w.root) { fail ProcessError { message: "The workspace folder is not available." } }
+        let id = start_process(mut t, Launch { argv: [w.shell.clone(), "-lc", command.clone()], cwd: w.root.clone(), env: env.items, tty: false }, command)?
+        let (page, r) = read_one(mut t, Wanted { id, cursor: .None }, SHELL_WAIT_MS, .Some(SHELL_TOKENS))?
+        let handle = any_handle(t, id)?
+        if !page.state.finished { let _ = Processes.terminate(handle) }
+        retire(mut t, id)
+        mark_seen(mut t, id)
+        let output = if page.more { "${page.output}\n[output cut]" } else { page.output.clone() }
+        let status: str = if r.cancelled { "Stopped" } else if !page.state.finished { "Timed out" } else if page.state.exit_code != 0 { "Exit ${page.state.exit_code}" } else { "" }
+        ShellRun { output, status }
+    } catch { ProcessError { message } => ShellRun { output: "", status: message } }
+}
+
+priv const SHELL_WAIT_MS: u64 = 1_800_000
+priv const SHELL_TOKENS: u64 = 8_000
+
 pub fn python_exec(w: Workspace, mut t: ProcessTable, args: std.json.Value) -> ToolResult needs { ProcessNeeds } fails { BadArgs } {
     only_keys(args, ["code", "python_executable", "timeout", "mode", "max_output_tokens"])?
     let code = filled_arg(args, "code")?

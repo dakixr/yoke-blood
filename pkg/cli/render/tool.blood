@@ -1,0 +1,167 @@
+/// What a tool call shows in the transcript: the action, not its payload. The web UI's
+/// `tool-presentation.js` makes the same choices. The tool inspector has the rest.
+namespace cli
+
+@derive(Eq, Show) pub struct ToolView { name: str, target: str = "" }
+
+priv const TARGET_CHARS: u64 = 1024
+
+pub fn tool_view(name: str, arguments: str) -> ToolView {
+    let kind = tool_kind(name)
+    let args = (try std.json.Value.parse(arguments)).ok() ?? .Null
+    ToolView { name: tool_title(kind), target: shorten(tool_target(kind, args), TARGET_CHARS) }
+}
+
+/// `web.fetch` and `functions:web_fetch` are both `web_fetch`-like names: only the last part counts.
+priv fn tool_kind(name: str) -> str {
+    let out: str = ""
+    for part in name.replace(":", "/").replace(".", "/").split("/") { if part.len() > 0 { out = part.lower() } }
+    if out.len() == 0 { "tool" } else { out }
+}
+
+priv fn tool_title(kind: str) -> str {
+    let words: Vec<str> = []
+    for w in words_of(kind.replace("_", " ").replace("-", " ")) {
+        let first = first_chars(w, 1)
+        words.push("${first.upper()}${w[first.len()..]}")
+    }
+    std.text.join(words, " ")
+}
+
+priv fn arg(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" } }
+priv fn whole(v: std.json.Value, key: str) -> Option<u64> { match v.get_view(key) { .Some(x) => x.as_u64(), .None => .None } }
+
+priv fn count_of(v: std.json.Value, key: str, unit: str) -> str { match whole(v, key) { .Some(n) => "$n $unit", .None => "" } }
+
+priv fn first_of(v: std.json.Value, keys: [str]) -> str {
+    for k in keys {
+        let s = arg(v, k)
+        if s.len() > 0 { return s }
+    }
+    ""
+}
+
+priv fn list_text(v: std.json.Value, key: str) -> str {
+    let .Some(list) = v.get_view(key) else { return "" }
+    let out: Vec<str> = []
+    for i in 0..std.num.min(list.len(), 6) {
+        if list.at_view(i) is .Some(x) { if x.as_str() is .Some(s) { out.push(s.clone()) } }
+    }
+    std.text.join(out, " · ")
+}
+
+/// The parts that say something, each once.
+priv fn details(parts: [str]) -> str {
+    let out: Vec<str> = []
+    for p in parts { if trim_text(p).len() > 0 && !out.contains(p) { out.push(p.clone()) } }
+    std.text.join(out, " · ")
+}
+
+priv fn model_name(v: std.json.Value) -> str {
+    let .Some(t) = v.get_view("target") else { return "" }
+    let out: Vec<str> = []
+    for k in ["provider", "model", "reasoning_effort"] {
+        let s = arg(t, k)
+        if s.len() > 0 { out.push(s) }
+    }
+    std.text.join(out, ":")
+}
+
+priv fn patched_files(v: std.json.Value) -> str {
+    let files: Vec<str> = []
+    for line in arg(v, "input").split("\n") {
+        for mark in ["*** Add File: ", "*** Update File: ", "*** Delete File: "] {
+            if line.starts_with(mark) {
+                let path = trim_text(line[mark.len()..].clone())
+                if !files.contains(path) { files.push(path) }
+            }
+        }
+    }
+    let shown = std.text.join(files.slice(0, std.num.min(files.len(), 3)), " · ")
+    if files.len() > 3 { "$shown · +${files.len() - 3} files" } else { shown }
+}
+
+priv fn read_range(v: std.json.Value) -> str {
+    let from = whole(v, "offset")
+    if whole(v, "limit") is .Some(n) {
+        let at = from ?? 1
+        return "lines $at-${at.saturating_add(n).saturating_sub(1)}"
+    }
+    match from { .Some(n) => "from line $n", .None => "" }
+}
+
+priv fn processes_named(v: std.json.Value) -> str {
+    let ids: Vec<str> = []
+    if v.get_view("sessions") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) { if whole(x, "session_id") is .Some(n) { ids.push("$n") } } }
+    }
+    if whole(v, "session_id") is .Some(n) { ids.push("$n") }
+    if ids.len() == 0 { "" } else if ids.len() == 1 { "Process ${ids[0]}" } else { "Processes ${std.text.join(ids, ", ")}" }
+}
+
+priv fn first_lines(code: str) -> str {
+    let out: Vec<str> = []
+    for line in lines_of(code) { if trim_text(line).len() > 0 && out.len() < 3 { out.push(line.clone()) } }
+    std.text.join(out, "; ")
+}
+
+priv fn inside(dir: str) -> str { if dir.len() > 0 { "in $dir" } else { "" } }
+
+priv fn tool_target(kind: str, v: std.json.Value) -> str {
+    let k: view str = kind[0..kind.len()]
+    match k {
+        "apply_patch" => patched_files(v),
+        "process_read" | "process_input" | "process_cancel" => details([processes_named(v), if kind == "process_input" { arg(v, "chars") } else { "" }, arg(v, "until"), count_of(v, "wait_ms", "ms wait")]),
+        "command_exec" => {
+            let argv = list_text(v, "argv").replace(" · ", " ")
+            details([if arg(v, "cmd").len() > 0 { arg(v, "cmd") } else if arg(v, "command").len() > 0 { arg(v, "command") } else { argv }, inside(arg(v, "workdir")), arg(v, "mode")])
+        },
+        "python_exec" => details([first_lines(arg(v, "code")), arg(v, "mode")]),
+        "read" | "extract_file_context" => details([arg(v, "path"), read_range(v), count_of(v, "max_chars", "chars")]),
+        "html_render" => details([arg(v, "title"), "open in byoke Web"]),
+        "html_preview" => details([arg(v, "title"), arg(v, "appearance"), count_of(v, "width", "px")]),
+        "image_generation" => details([arg(v, "prompt"), arg(v, "path")]),
+        "rg" | "fd" => {
+            let paths = details([arg(v, "root_dir"), list_text(v, "paths")])
+            let query = first_of(v, ["query", "pattern"])
+            details([if query.len() > 0 { query } else { list_text(v, "patterns") }, inside(paths), arg(v, "mode"), list_text(v, "globs"), list_text(v, "types"), count_of(v, "limit", "results")])
+        },
+        "skill" => list_text(v, "load"),
+        "thread_read" => if arg(v, "session_id").len() > 0 { "Conversation" } else { "Inbox" },
+        "thread_send" => details([if arg(v, "session_id").len() > 0 { "To a session" } else { "" }, arg(v, "text")]),
+        "thread_list" | "session_create" => {
+            let what = first_of(v, ["title", "prompt", "search"])
+            details([if what.len() > 0 { what } else { "Sessions" }, arg(v, "directory"), model_name(v)])
+        },
+        "task_status" | "task_cancel" | "task_question" => details([if arg(v, "task_id").len() > 0 { "Delegated task" } else { "Recent tasks" }, arg(v, "reason"), list_text(v, "answers")]),
+        "delegate_task" => details([arg(v, "title"), arg(v, "task"), arg(v, "role"), model_name(v), arg(v, "directory")]),
+        "orchestrator_capabilities" => {
+            let p = arg(v, "provider")
+            details([if p.len() > 0 { p } else { "Available models" }, arg(v, "search")])
+        },
+        "mcp_inspect" => {
+            let s = arg(v, "server")
+            details([if s.len() > 0 { s } else { "Configured servers" }, arg(v, "query")])
+        },
+        "mcp_call" => {
+            let input = match v.get_view("arguments") { .Some(x) => x.to_owned(), .None => std.json.Value.Null }
+            if input.as_str() is .Some(s) { input = (try std.json.Value.parse(s)).ok() ?? .Null }
+            let server = arg(v, "server")
+            details([if server.len() > 0 { "$server / ${arg(v, "tool")}" } else { arg(v, "tool") }, first_of(input, ["path", "query", "url", "name"])])
+        },
+        _ => details([first_of(v, ["path", "query", "url", "title", "question", "task", "text", "name"]), arg(v, "caption"), arg(v, "directory"), arg(v, "mode")]),
+    }
+}
+
+/// Why a tool failed, in a few words.
+pub fn tool_failure(result: str) -> str {
+    let v = (try std.json.Value.parse(result)).ok() ?? .Null
+    if match v.get_view("timed_out") { .Some(x) => x.as_bool() ?? false, .None => false } { return "Timed out" }
+    if v.get_view("error") is .Some(e) {
+        let s = if e.is_object() { arg(e, "message") } else { e.as_str() ?? "" }
+        if trim_text(s).len() > 0 { return shorten(s, 120) }
+    }
+    let message = arg(v, "message")
+    if trim_text(message).len() > 0 { return shorten(message, 120) }
+    match v.get_view("exit_code") { .Some(x) => match x.as_i64() { .Some(n) => "Exit $n", .None => "Failed" }, .None => "Failed" }
+}

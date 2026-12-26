@@ -53,11 +53,22 @@ priv fn on_answer(mut u: Ui, e: Event, now: u64) needs { Backend } {
                 u.mode = .Tree
             }
         },
+        .Transcript(messages) => {
+            if !asked(mut u, .Rewind) { return }
+            let r = Rewinder.new(history_parts(messages))
+            if r.is_empty() { u.note("There is no earlier message to go back to.") } else {
+                u.rewind = r
+                u.mode = .Rewind
+            }
+        },
         .Navigated { messages, editor, summarized } => {
             u.navigating = false
+            u.rewind.settle()
+            // What is on screen may be from the branch that was left.
+            u.wipe = true
+            u.blocks = history_blocks(messages)
             if summarized { u.note("Navigated to selected point with branch summary.") }
-            u.blocks.append_move(history_blocks(messages))
-            if editor is .Some(s) { u.editor.set(s) }
+            if editor is .Some(s) { u.editor.set(u.pastes.fold(s)) }
         },
         .Info(lines) => {
             if !asked(mut u, .Info) { return }
@@ -191,17 +202,23 @@ priv fn on_failed(mut u: Ui, r: Request, text: str, now: u64) {
         },
         .Navigate { .. } => {
             u.navigating = false
+            if u.mode == .Rewind { u.mode = .Prompt }
             u.say(.Error(text.clone()))
         },
         .OpenSession { .. } => {
             u.say(.Rows([error_line(text)]))
-            u.closing = .Now
+            if !u.open { u.closing = .Now }
+        },
+        .Load(.Files) => {},
+        .Shell { .. } => {
+            u.shell = ""
+            u.say(.Error(text.clone()))
         },
         .Load(_) => {
             u.ask = .None
             u.say(.Error(text.clone()))
         },
-        .Stop { .. } | .Detach => {},
+        .Stop { .. } | .StopShell | .Detach => {},
         _ => u.say(.Error(text.clone())),
     }
 }

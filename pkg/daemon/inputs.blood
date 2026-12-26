@@ -272,6 +272,10 @@ priv fn inputs(mut s: Server,mut db: store.Store,id: str,r: Request,route: str,p
         },
         "POST interrupt" => {
             let t = runtime(s,id)
+            if running_shell(t) && (field(r.body,"executionID")=="" || field(r.body,"executionID")==t.operation) {
+                let _=stop_shell(mut s,mut db,id)?
+                return data("{\"interrupted\":true,\"turnID\":null,\"reason\":null}")
+            }
             if t.operation!="" { return data("{\"interrupted\":false,\"turnID\":null,\"reason\":\"operation_not_interruptible\"}") }
             // A click that arrives late must not stop the turn after the one it was meant for.
             if field(r.body,"executionID")!="" && field(r.body,"executionID")!=t.input { return data("{\"interrupted\":false,\"turnID\":null,\"reason\":\"execution_changed\"}") }

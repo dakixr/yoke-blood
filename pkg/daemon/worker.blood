@@ -54,6 +54,10 @@ priv fn work() -> u8 needs { Net, yoke.TurnNeeds, std.sys.Env, std.sys.Stdio, st
         emit(yoke.Obj.new().raw("status","${result.status}").str("body",result.body).done())
         return 0
     }
+    if field(job,"operation")=="files" {
+        emit(list_files(job,std.os.self_path() ?? ""))
+        return 0
+    }
     let (s,epoch) = prepare(job, std.os.self_path() ?? "") ?? return 1
     let hold = std.sys.Signals.open([.Int, .Term, .Hup]) ?? return 1
     let code = scope {
@@ -131,6 +135,10 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value,epoch: store.ProviderEpo
     needs { Net, yoke.TurnNeeds, yoke.Extensions, yoke.Model, std.sys.Random, std.sys.Env } {
     let before = s.messages.len()
     let prompt = field(job,"prompt")
+    if field(job,"operation")=="shell" {
+        shell_job(mut s,job)
+        return 0
+    }
     if field(job,"operation")=="compaction" {
         yoke.compact(mut s) ?? return 1
         let c = s.checkpoints.pop() ?? return 1

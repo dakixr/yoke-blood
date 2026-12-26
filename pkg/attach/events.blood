@@ -104,7 +104,6 @@ priv fn progress(kind: str,p: std.json.Value) -> Option<cli.TurnEvent> {
     match kind {
         "session.model.started" => .Some(.ModelStarted),
         "session.model.ended" => .Some(.ModelEnded),
-        "session.message.updated" if field(p,"phase") == "commentary" => .Some(.Commentary(field(p,"content"))),
         "session.tool.started" => .Some(.ToolStarted { id: call, name: field(p,"tool_name"), arguments: raw(p,"tool_arguments") }),
         "session.tool.delta" => .Some(.ToolOutput { id: call, stream: field(p,"stream"), text: field(p,"delta") }),
         "session.tool.ended" => {
@@ -121,6 +120,18 @@ priv fn progress(kind: str,p: std.json.Value) -> Option<cli.TurnEvent> {
     }
 }
 
+/// What the model said before calling tools. Only Codex labels it, and a daemon may announce it when
+/// the model answers, when the turn ends, or both times.
+priv fn commentary(mut s: Session,kind: str,p: std.json.Value) -> str {
+    let phase = field(p,"phase")
+    let calls = number(p,"tool_calls") > 0 || rows(get(p,"tool_calls")).len() > 0
+    let is = phase == "commentary" || (kind == "session.model.ended" && phase == "" && calls)
+    let text = field(p,"content")
+    if !is || text.trim() == "" || s.said.contains(text) { return "" }
+    s.said.push(text.clone())
+    text
+}
+
 priv fn changed(mut s: Session,p: std.json.Value,id: str) needs { Needs } fails { Error } {
     let phase = field(p,"phase")
     if phase == "settled" || phase == "removed" {
@@ -131,6 +142,7 @@ priv fn changed(mut s: Session,p: std.json.Value,id: str) needs { Needs } fails 
             s.view.prompt = ""
         }
         let _ = s.prompts.remove(id)
+        if phase == "settled" { s.said = [] }
         // The answer moved the time at which the cache expires.
         if phase == "settled" && !s.headless { refresh(mut s)? }
         let outcome = field(p,"outcome")
@@ -163,6 +175,8 @@ priv fn consume(mut s: Session,e: std.json.Value) needs { Needs } fails { Error 
             }
         },
         "session.input.changed" => changed(mut s,p,id)?,
+        "session.task.updated" => { s.tasks.dirty = true },
+        "session.shell.ended" => s.out.push(.ShellEnded { command: field(p,"command"), output: field(p,"output"), status: field(p,"status") }),
         "session.queue.updated" | "session.queue.held" => { s.queue_dirty = true },
         "session.selection.changed" | "session.updated" => refresh(mut s)?,
         "session.runtime.failed" => {
@@ -188,6 +202,11 @@ priv fn consume(mut s: Session,e: std.json.Value) needs { Needs } fails { Error 
         "session.notice" => s.out.push(.Notice(field(p,"message"))),
         "session.warning" | "session.error" => s.out.push(.Warning(field(p,"message"))),
         _ => {
+            if kind == "session.model.ended" || kind == "session.message.updated" {
+                let text = commentary(mut s,kind,p)
+                let input = if id == "" { s.view.input.clone() } else { id.clone() }
+                if text != "" && input != "" { s.out.push(.Turn { input, event: .Commentary(text) }) }
+            }
             if progress(kind,p) is .Some(event) {
                 let input = if id == "" { s.view.input.clone() } else { id }
                 if event is .ContextUsed(ctx) { s.info.usage = .Some(ctx) }

@@ -59,8 +59,8 @@ export function App() {
       },
       toggleSidebar: () => controller.toggleSidebar(),
       escape: () => controller.escape(),
-      interruptTarget: () => controller.selectedStopTarget(),
-      interrupt: (target) => controller.interruptSelectedSession(target),
+      interrupt: () => controller.interruptSelectedSession(),
+      rewind: () => controller.openRewind(),
       switchSession: (delta) => controller.switchSession(delta),
     });
   }, []);

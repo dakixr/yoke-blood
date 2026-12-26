@@ -23,9 +23,20 @@ priv fn task_row(s: Server,mut db: store.Store,t: store.TaskView,full: bool = fa
         .str("role",t.role).str("status",if waiting { "running" } else { r.state.clone() })
         .str("workState",if done { "result_available" } else if waiting { "waiting_for_children" } else { "working" })
         .raw("model",selection(child)).str("startedAt",r.created).raw("completedAt",nullable(t.completed))
+        .raw("step",if done { "null" } else { task_step(s,r.child) })
         .raw("progress",nullable(if done { "" } else { live.activity.clone() })).str("deliveryState",if r.delivered { "delivered" } else { "pending" })
         .bool("hasPendingQuestion",live.pending=="question").bool("hasPendingPermission",live.pending=="permission")
     if full { row } else { row.str("summary",clip(r.summary)) }
+}
+
+/// The tool a delegate runs now, for a one-line description.
+priv fn task_step(s: Server,child: str) -> str {
+    let calls=s.live.lookup(child) ?? return "null"
+    let now=calls.pop() ?? return "null"
+    if now.status!="running" { return "null" }
+    // A whole file may be among the arguments, and a cut one is no longer JSON.
+    let args=if now.call.arguments.len()>8192 { "{}" } else { now.call.arguments.clone() }
+    yoke.Obj.new().str("name",now.call.name).str("arguments",args).done()
 }
 
 /// One line of at most 180 bytes.

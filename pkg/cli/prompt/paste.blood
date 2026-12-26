@@ -1,0 +1,53 @@
+/// Long pastes, shown in the prompt and the output as one short label.
+namespace cli
+
+priv struct Paste { label: str, text: str }
+
+pub struct Pastes { priv list: Vec<Paste> = [] }
+
+priv const FOLD_LINES: u64 = 10
+priv const FOLD_BYTES: u64 = 2000
+
+/// What to put in the prompt for `text`: itself, or a label when it is long.
+pub fn Pastes.fold(mut p: Pastes, text: str) -> str {
+    let lines = text.trim_end().split("\n").len()
+    if lines <= FOLD_LINES && text.len() <= FOLD_BYTES { return text.clone() }
+    for x in p.list { if x.text == text { return x.label.clone() } }
+    let size: str = if lines > 1 { "$lines lines" } else { "${count_text(char_len(text))} characters" }
+    let label = "[Pasted #${p.list.len() + 1} · $size]"
+    p.list.push(Paste { label: label.clone(), text: text.clone() })
+    label
+}
+
+/// `s` with each label replaced by what was pasted.
+pub fn Pastes.expand(p: Pastes, s: str) -> str {
+    // Pasted text may itself look like a label, so what was put in is not read again.
+    let out: str = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let hit: Option<u64> = .None
+        for i in 0..p.list.len() { if s[at..].starts_with(p.list[i].label) { hit = .Some(i) } }
+        if hit is .Some(i) {
+            out.push(p.list[i].text)
+            at += p.list[i].label.len()
+        } else {
+            let end = std.text.next_grapheme(s, at)
+            out.push(s[at..end])
+            at = end
+        }
+    }
+    out
+}
+
+/// The opposite: a prompt that comes back from the daemon, with its pastes as labels.
+pub fn Pastes.collapse(p: Pastes, s: str) -> str {
+    let out = s.clone()
+    for x in p.list { out = out.replace(x.text, x.label) }
+    out
+}
+
+/// How many bytes the label at the end of `before` takes, so it is erased as one character. 0 without one.
+pub fn Pastes.label_before(p: Pastes, before: str) -> u64 {
+    for x in p.list { if before.ends_with(x.label) { return x.label.len() } }
+    0
+}

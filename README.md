@@ -67,6 +67,35 @@ for the next turn. Mail can wake an idle recipient and use provider tokens.
 Independent sessions have no callback. Cancelling a task stops its descendants.
 Permission decisions stay with the user.
 
+## Writing prompts
+
+These work in the terminal and the web UI.
+
+- `@` finds a file of the workspace by any part of its path. Files that Git ignores
+  are left out. The model gets the path and reads the file itself.
+- `!command` runs a shell command at once, outside a turn. The model sees the command
+  and its output with your next prompt. `Esc` stops it.
+- `/` lists the commands you used last first, then matches loosely: `/rgt` finds
+  `/regenerate-title`.
+- A paste of more than 10 lines or 2,000 characters shows as one label, such as
+  `[Pasted #1 · 240 lines]`. The model gets all of it. Backspace removes it whole.
+- `Ctrl+G` in the terminal opens the prompt in `$VISUAL` or `$EDITOR`.
+
+One `Esc` stops the running turn. Press it twice while idle, or use `/rewind`, to go
+back to an earlier message. The conversation itself becomes the picker: a mark moves
+between your prompts and the final answers, and everything after it fades. Use the
+arrow keys, `j` and `k`, `g` and `G`, the wheel or a click, then `Enter`. A prompt goes
+back to the editor, and an answer stays as the last message. Rewinding changes only the
+conversation, never files, and `/tree` keeps the branch you left.
+
+Running delegates each have a row with their current step above the prompt. Press
+`Down` below the prompt and `Enter`, or click the row, to open one.
+
+When the terminal changes width, byoke prints the conversation again so it wraps
+correctly. This clears the terminal's scrollback, including what was there before byoke
+started, because a terminal does not let a program change only its own lines. Rewinding
+does the same.
+
 ## After an interruption
 
 Use `/queue` to see the review ID, even when the queue is empty. Check the

@@ -336,7 +336,7 @@ pub fn Sim.handle(mut s: Sim, r: cli.Request, now: u64) {
             s.out.push(.Done(r.clone()))
         },
         .Load(q) => load(mut s, q, now),
-        .RecoverQueue { .. } | .Coordinate { .. } | .SetImages { .. } | .ReplyPermission { .. } | .ReplyQuestion { .. } | .RejectQuestion { .. } | .Detach => return,
+        .Shell { .. } | .StopShell | .RecoverQueue { .. } | .Coordinate { .. } | .SetImages { .. } | .ReplyPermission { .. } | .ReplyQuestion { .. } | .RejectQuestion { .. } | .Detach => return,
     }
     if !(r is .Load(_)) { send_view(mut s, now) }
 }
@@ -379,6 +379,8 @@ priv fn navigate(mut s: Sim, entry: str, summarized: bool) {
 priv fn load(mut s: Sim, q: cli.Query, now: u64) {
     let e: cli.Event = match q {
         .Models => .Models(models()),
+        .Files => .Files([]),
+        .Transcript => .Transcript(s.messages.clone()),
         .Skills => .Skills([cli.Skill { name: "demo", description: "demo skill" }, cli.Skill { name: "review", description: "review skill" }]),
         .Tools => .Tools(s.tools.clone()),
         .Mcp { .. } => .Mcp(s.servers.clone()),

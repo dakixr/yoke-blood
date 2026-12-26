@@ -30,6 +30,7 @@ priv fn mode_frame(mut u: Ui, width: u64, height: u64, room: u64, now: u64) -> F
         .Panes => full_frame(u.panes.view(width, height), height),
         .Tree => full_frame(u.tree.view(width, height), height),
         .Queue => full_frame(u.queue.view(width, height), height),
+        .Rewind => full_frame(u.rewind.view(width, height, now, u.setup.diagrams), height),
     }
 }
 
@@ -64,6 +65,8 @@ priv fn toolbar(u: Ui, width: u64, now: u64) -> Vec<Text> {
         status: if u.view.queue.recovery!="" { "Review interrupted work with /queue" } else if u.view.held.len() > 0 { "Queue held: ${u.view.held} · Ctrl+R to resume" } else { u.view.activity.clone() },
         queue: u.view.queue.items.clone(),
         images: u.images.clone(),
+        delegates: u.delegates.clone(),
+        now,
         cold: u.summarizer(now),
         usage: s.usage,
         model: if s.provider.len() > 0 && s.model.len() > 0 { "${s.provider}:${s.model}" } else { s.model.clone() },

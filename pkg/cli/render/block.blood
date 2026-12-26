@@ -5,7 +5,8 @@ pub enum Block {
     User(str),
     /// An answer or a comment from the assistant, as Markdown.
     Agent(str),
-    Tool { text: str, failed: bool },
+    /// A tool call, or a failure or other line without a `name`.
+    Tool { text: str, failed: bool, name: str = "" },
     Error(str),
     Notice(str),
     Warning(str),
@@ -13,6 +14,8 @@ pub enum Block {
     Remark(str),
     Divider,
     Rows(Vec<Text>),
+    /// Like `Rows`, but long ones wrap.
+    Lines(Vec<Text>),
     Bell,
 }
 
@@ -27,7 +30,16 @@ pub fn Block.rows(b: Block, width: u64, diagrams: bool) -> Vec<Text> {
             out.push(Text {})
             out
         },
-        .Tool { text, failed } => styled(text, if failed { RED } else { FAINT }).wrap(room),
+        .Tool { text, failed, name } => {
+            if name.len() == 0 { return styled(text, if failed { RED } else { FAINT }).wrap(room) }
+            let row = styled(name, Style { fg: ACCENT })
+            if text.len() > 0 { row.push("  $text", FAINT) }
+            if row.width() > room {
+                row = row.fit(room - 1)
+                row.push("…", FAINT)
+            }
+            [row]
+        },
         .Error(s) => {
             let out: Vec<Text> = [Text {}, rule("error", RED, room)]
             out.append_move(labelled("error", Style { fg: .Ansi(1), attrs: BOLD }, s, room))
@@ -38,6 +50,11 @@ pub fn Block.rows(b: Block, width: u64, diagrams: bool) -> Vec<Text> {
         .Remark(s) => styled(s, FAINT).wrap(room),
         .Divider => [styled("─".repeat(room), FAINT)],
         .Rows(rows) => rows.map({ r => r.fit(room) }),
+        .Lines(rows) => {
+            let out: Vec<Text> = []
+            for r in rows { out.append_move(r.wrap(room)) }
+            out
+        },
         .Bell => [],
     }
 }
@@ -71,13 +88,13 @@ pub fn Block.plain_text(b: Block) -> str {
     match b {
         .User(s) => "---\nuser:\n${s.trim_end()}\n---\n",
         .Agent(s) => "\n${s.trim_end()}\n\n",
-        .Tool { text, .. } => "$text\n",
+        .Tool { text, name, .. } => if name.len() > 0 && text.len() > 0 { "$name  $text\n" } else { "$name$text\n" },
         .Error(s) => "Error: $s\n",
         .Notice(s) => "note $s\n",
         .Warning(s) => " warn $s\n",
         .Remark(s) => "$s\n",
         .Divider => "---\n",
-        .Rows(rows) => {
+        .Rows(rows) | .Lines(rows) => {
             let out: str = ""
             for r in rows {
                 out.push(r.string().trim_end())
@@ -91,41 +108,15 @@ pub fn Block.plain_text(b: Block) -> str {
 
 // ---------------------------------------------------------------- tool lines
 
-/// `name key="value" ...`, short enough for a line or three.
-pub fn tool_line(name: str, arguments: str) -> str {
-    if name=="html_render" { return "[Inline HTML available in byoke Web]" }
-    if name=="html_preview" { return "html_preview" }
-    let shown = arguments_line(arguments)
-    if shown.len() == 0 { name.clone() } else { "$name $shown" }
+pub fn call_block(name: str, arguments: str) -> Block {
+    let v = tool_view(name, arguments)
+    .Tool { name: v.name, text: v.target, failed: false }
 }
 
-pub fn arguments_line(arguments: str) -> str {
-    let parts: Vec<str> = []
-    if (try std.json.Value.parse(arguments)).ok() is .Some(v) {
-        if v is .Object { keys, values } {
-            for i in 0..keys.len() { parts.push("${keys[i]}=${argument_value(values[i])}") }
-        }
-    }
-    if parts.len() == 0 { shorten(arguments, 160) } else { shorten(std.text.join(parts, " "), 220) }
-}
-
-priv fn argument_value(v: std.json.Value) -> str {
-    if v.as_str() is .Some(s) {
-        let out = std.bytes.Bytes.new()
-        std.json.push_str_with(mut out, shorten(s, 72), std.json.PutStrOptions { escape_non_ascii: true })
-        return std.text.from_utf8_lossy(out.view_of())
-    }
-    shorten(v.encode(), 72)
-}
-
-/// The line that says why a tool failed.
-pub fn tool_error_line(result: str) -> str {
-    if (try std.json.Value.parse(result)).ok() is .Some(v) {
-        if v.get_view("error") is .Some(e) {
-            if e.as_str() is .Some(s) { if s.trim().len() > 0 { return shorten(s, 120) } }
-        }
-    }
-    "The tool returned an error."
+/// Calls can run together, so a failure names its tool.
+pub fn failure_block(name: str, result: str) -> Block {
+    let why = tool_failure(result)
+    .Tool { text: if name.len() > 0 { "✗ ${tool_view(name, "").name} · $why" } else { "✗ $why" }, failed: true }
 }
 
 pub fn compaction_line(c: Compaction) -> str {
@@ -137,47 +128,77 @@ pub fn compaction_line(c: Compaction) -> str {
     if c.before == 0 { what } else { "$what (from ${count_text(c.before)} tokens to ${count_text(c.after)} tokens)" }
 }
 
+/// One message of a saved conversation, as it looks in the output.
+pub struct HistoryPart {
+    id: str
+    user: bool = false
+    /// A prompt or a final answer: somewhere the conversation can go back to.
+    stop: bool = false
+    blocks: Vec<Block> = []
+}
+
 /// A saved conversation as blocks.
 pub fn history_blocks(messages: Vec<Message>) -> Vec<Block> {
     let out: Vec<Block> = []
+    for p in history_parts(messages) { out.append_move(p.blocks.clone()) }
+    out
+}
+
+pub fn history_parts(messages: Vec<Message>) -> Vec<HistoryPart> {
+    let parts: Vec<HistoryPart> = []
     let divide = false
     let in_tools = false
+    // Results come in the order of their calls.
+    let open: Vec<str> = []
     for m in messages {
+        let part = HistoryPart { id: m.id.clone() }
         match m.kind {
             .Interrupted => {
-                out.push(.Remark("Interrupted"))
+                part.blocks.push(.Remark("Interrupted"))
                 divide = false
                 in_tools = false
             },
             .User => {
-                out.push(.User(m.text.clone()))
+                part.user = true
+                if shell_history(m.text) is .Some(blocks) { part.blocks = blocks } else {
+                    part.stop = !m.text.starts_with("[Internal coordination update]")
+                    part.blocks.push(.User(m.text.clone()))
+                }
                 divide = false
                 in_tools = false
             },
             .Assistant | .Commentary => {
                 let comment = m.kind == .Commentary
+                let said = m.text.len() > 0
                 if m.calls.len() > 0 || comment { divide = true }
-                if comment && m.text.len() > 0 { out.push(.Agent(m.text.clone())) }
+                if comment && said { part.blocks.push(.Agent(m.text.clone())) }
                 if m.calls.len() > 0 {
-                    if !in_tools && !comment { out.push(.Tool { text: "", failed: false }) }
-                    for c in m.calls { out.push(.Tool { text: tool_line(c.name, c.arguments), failed: false }) }
+                    if !in_tools && !(comment && said) { part.blocks.push(.Tool { text: "", failed: false }) }
+                    for c in m.calls {
+                        part.blocks.push(call_block(c.name, c.arguments))
+                        open.push(c.name.clone())
+                    }
                     in_tools = true
                 }
-                if m.text.len() > 0 && !comment {
-                    if divide { out.push(.Divider) }
-                    out.push(.Agent(m.text.clone()))
+                if said && !comment {
+                    if divide { part.blocks.push(.Divider) }
+                    part.blocks.push(.Agent(m.text.clone()))
+                    part.stop = m.calls.len() == 0
                     divide = false
                     in_tools = false
                 }
             },
             .ToolResult => {
+                let name: str = if open.len() > 0 { open[0].clone() } else { "" }
+                if open.len() > 0 { open = open.slice(1, open.len()) }
                 if (try std.json.Value.parse(m.text)).ok() is .Some(v) {
                     let ok = match v.get_view("ok") { .Some(x) => x.as_bool() ?? true, .None => true }
-                    if v.is_object() && !ok { out.push(.Tool { text: tool_error_line(m.text), failed: true }) }
+                    if v.is_object() && !ok { part.blocks.push(failure_block(name, m.text)) }
                 }
                 divide = true
             },
         }
+        parts.push(part)
     }
-    out
+    parts
 }

@@ -1,0 +1,24 @@
+/// Ctrl+G: writes the prompt in the user's own editor.
+namespace cli
+
+/// The text after editing, or why that did not work. The editor owns the terminal until it exits.
+pub fn edit_outside(text: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let made = std.sys.Process.run(std.sys.shell_command("umask 077; mktemp -d /tmp/byoke-prompt.XXXXXX")) catch { _ => return .Err("Could not create a file for the editor.") }
+    let dir = trim_text(made.stdout)
+    if !dir.starts_with("/tmp/byoke-prompt.") { return .Err("Could not create a file for the editor.") }
+    let path = "$dir/prompt.md"
+    let answer = edit_file(path, text)
+    let _ = try std.sys.Fs.remove(path)
+    let _ = try std.sys.Fs.remove(dir)
+    answer
+}
+
+priv fn edit_file(path: str, text: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if (try std.sys.write_text(path, text)).is_err() { return .Err("Could not write the prompt for the editor.") }
+    // The UI keeps the terminal in raw mode. The editor gets the usual one, and leaves ours behind.
+    let script = "saved=$$(stty -g </dev/tty) || exit 1; stty sane </dev/tty; $${VISUAL:-$${EDITOR:-vi}} '$path' </dev/tty >/dev/tty 2>/dev/tty; code=$$?; stty \"$$saved\" </dev/tty; exit $$code"
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(std.sys.shell_command(script))
+    if ran.is_none() { return .Err("The editor did not finish normally, so the prompt is unchanged. Set $$EDITOR to choose another.") }
+    let after = std.sys.Fs.read_text(path) ?? return .Err("Could not read the prompt back from the editor.")
+    .Ok(after.trim_end().clone())
+}

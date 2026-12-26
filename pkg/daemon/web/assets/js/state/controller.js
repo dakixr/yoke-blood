@@ -1,5 +1,7 @@
 // @ts-check
 
+import { expandPastes } from "../lib/pastes.js";
+import { rememberCommand } from "./recent-commands.js";
 import { ApiError, api } from "../api/client.js";
 import { SseClient } from "../api/sse.js";
 import { InspectorStateController } from "../inspector/state/controller.js";
@@ -1866,6 +1868,7 @@ export class AppController {
     const parsed = parseSlashCommand(text);
     if (!parsed) return { handled: false };
     const { name, args } = parsed;
+    if (store.getState().commands.some((command) => command.name === name)) rememberCommand(name);
     if (name === "shortcuts" || name === "?") {
       if (args) return slashUsage(this, name === "?" ? "?" : "/shortcuts");
       this.showShortcutHelp();
@@ -1956,6 +1959,11 @@ export class AppController {
       if (updated) this.notice(`Title updated to “${updated.title}”.`);
       return { handled: true };
     }
+    if (name === "rewind") {
+      if (args) return slashUsage(this, "/rewind");
+      if (!this.openRewind(sessionID)) this.notice("Stop the current turn before going back.");
+      return { handled: true };
+    }
     if (name === "tree") {
       if (args) return slashUsage(this, "/tree");
       await this.openInspector("tree");
@@ -1986,6 +1994,7 @@ export class AppController {
 
   async submitPrompt(sessionID, { text, attachments = [], delivery = "steer", coldCompaction = null }) {
     if (!text.trim() && !attachments.length) return;
+    text = expandPastes(text);
     this.workspace.require(sessionID);
     const lifecycleEpoch = this.lifecycleEpoch;
     const before = store.getState();
@@ -2328,6 +2337,48 @@ export class AppController {
     if (!target || !current || target.sessionID !== current.sessionID || target.executionID !== current.executionID) return false;
     void this.interrupt(target.sessionID, target.executionID).catch((error) => this.notice(errorMessage(error)));
     return true;
+  }
+
+  /** Runs a command for the user. The model reads its output with the next prompt. */
+  async runShell(sessionID, command) {
+    this.workspace.require(sessionID);
+    await api.shell(sessionID, expandPastes(command));
+  }
+
+  async runDraftShell(draftID, command) {
+    const sessionID = await this.createSessionFromDraft(draftID, { titleText: null });
+    if (!sessionID) return;
+    try { await this.runShell(sessionID, command); }
+    finally { await this.finishDraftSession(draftID, sessionID); }
+  }
+
+  /**
+   * Marks an earlier message in the conversation. With `entryID` that message is chosen at once.
+   * Returns whether the conversation on screen can go back now.
+   */
+  openRewind(sessionID = store.getState().ui.selectedSessionID, entryID = null) {
+    const state = store.getState();
+    const data = state.sessionData[sessionID];
+    if (!sessionID || !state.connection.current || !data?.loaded || state.ui.rewind) return false;
+    if (!["idle", "error", undefined].includes(state.active[sessionID]?.state)) return false;
+    const show = () => store.setState((current) => ({ ...current, ui: { ...current.ui, rewind: { sessionID, entryID } } }));
+    if (data.hasNewerMessages && !entryID) void this.loadLatestMessages(sessionID).then(show, (error) => this.notice(errorMessage(error)));
+    else show();
+    return true;
+  }
+
+  closeRewind() {
+    if (store.getState().ui.rewind) store.setState((state) => ({ ...state, ui: { ...state.ui, rewind: null } }));
+  }
+
+  /** Continues after an answer, or before a prompt, which goes back to the editor. */
+  async rewind(sessionID, entryID) {
+    // The tree is otherwise loaded only once its inspector has been open.
+    const lifecycleEpoch = this.lifecycleEpoch;
+    const response = await api.tree(sessionID, { limit: 200 });
+    if (!this.ownsLifecycle(lifecycleEpoch)) return null;
+    this.inspectorState.installLatestTree(sessionID, response.data);
+    return this.navigateTree(sessionID, entryID);
   }
 
   async compact(sessionID) {
@@ -2901,7 +2952,7 @@ export class AppController {
   }
 
   showShortcutHelp() {
-    this.notice("⌘K / Ctrl+K commands · ⇧⌘O / ⇧Ctrl+O new session · ⌘B / Ctrl+B sessions · Alt+↑/↓ switch parent sessions only · ⌘Enter / Ctrl+Enter background new session · Enter send/steer · Tab queue · ⇧Tab effort · Esc Esc stop · ⇧Enter/Ctrl+J/Esc Enter newline · Ctrl+U remove image. In Tree: arrows choose a destination, Enter continues after its preview loads, Escape clears the destination first. Tab stays inside the inspector.");
+    this.notice("⌘K / Ctrl+K commands · ⇧⌘O / ⇧Ctrl+O new session · ⌘B / Ctrl+B sessions · Alt+↑/↓ switch parent sessions only · ⌘Enter / Ctrl+Enter background new session · Enter send/steer · Tab queue · ⇧Tab effort · Esc stop · Esc Esc while idle go back to an earlier prompt · @ mention a file · ! run a shell command · ⇧Enter/Ctrl+J/Esc Enter newline · Ctrl+U remove image. In Tree: arrows choose a destination, Enter continues after its preview loads, Escape clears the destination first. Tab stays inside the inspector.");
     return true;
   }
 
@@ -3041,6 +3092,7 @@ export class AppController {
     if (command.action === "command.list") return this.showShortcutHelp();
     if (!sessionID) return this.notice("Select a session first.");
     const session = state.sessions[sessionID];
+    if (command.name === "rewind") return this.openRewind(sessionID);
     if (command.name === "pin") return this.patchSession(sessionID, { pinned: !session?.pinned });
     if (command.name === "title") {
       const title = window.prompt("Session title", session?.title || "");
@@ -3225,7 +3277,7 @@ function reconcileMessageSnapshot(state, sessionID) {
 
 function eventInvalidatesMessages(event) {
   return (event.type === "session.message.updated" && Boolean(event.durable)) ||
-    ["session.tool.ended", "session.interrupted", "session.runtime.failed", "session.prompt.settled"].includes(event.type) ||
+    ["session.tool.ended", "session.interrupted", "session.runtime.failed", "session.prompt.settled", "session.shell.ended"].includes(event.type) ||
     (event.type === "session.active.changed" && event.data?.state !== "running");
 }
 

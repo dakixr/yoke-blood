@@ -18,6 +18,9 @@ import { formatTurnSummary } from "./turn-summary.js";
 import { formatClock as formatTime } from "../lib/duration.js";
 import { toolPresentation } from "./tool-presentation.js";
 import { projectTimeline } from "./timeline-projection.js";
+import { Icon } from "../components/icons.js";
+import { useRewind } from "./rewind.js";
+import { parseShellRun } from "./shell-run.js";
 import { useVirtualTimeline } from "./virtual-timeline.js";
 
 export function Timeline({ sessionID, data, runtime }) {
@@ -58,6 +61,18 @@ export function Timeline({ sessionID, data, runtime }) {
     sessionID, items: projection.items, viewport, followingRef, savedMessageIDs, hasNewerMessages: data?.hasNewerMessages,
     onAnchor: (id) => {
       if (savedMessageIDs.has(id)) controller.setVisibleMessageAnchor?.(sessionID, followingRef.current && !data?.hasNewerMessages ? null : id);
+    },
+  });
+  const rewind = useRewind({
+    sessionID, items: projection.items, messages, viewport, virtual, followingRef,
+    busy: ["running", "stopping", "waiting_input"].includes(runtime?.state),
+    onDone: () => {
+      void jumpToLatest();
+      requestAnimationFrame(() => {
+        const input = document.querySelector("textarea.composer-input");
+        input?.focus({ preventScroll: true });
+        input?.setSelectionRange(input.value.length, input.value.length);
+      });
     },
   });
   const onMathRendered = useMemo(() => () => {
@@ -127,7 +142,7 @@ export function Timeline({ sessionID, data, runtime }) {
     const node = viewport.current;
     if (!node) return;
     if (suppressScroll.current) { virtual.sync(); return; }
-    const near = !data?.hasNewerMessages && isNearBottom(node);
+    const near = !rewind.active && !data?.hasNewerMessages && isNearBottom(node);
     followingRef.current = near;
     setFollowing(near);
     virtual.sync();
@@ -140,19 +155,21 @@ export function Timeline({ sessionID, data, runtime }) {
   };
 
   return html`
-    <div class="timeline-wrap">
-      <div class="timeline" ref=${viewport} onScroll=${onScroll} onFocusIn=${virtual.focus} onFocusOut=${virtual.blur} aria-label="Conversation timeline">
+    <div class=${`timeline-wrap ${rewind.active ? "is-rewinding" : ""}`}>
+      <div class="timeline" ref=${viewport} onScroll=${onScroll} onFocusIn=${virtual.focus} onFocusOut=${virtual.blur} ...${rewind.handlers} aria-label="Conversation timeline">
         <div class="timeline__inner">
           ${data?.loaded && data.messageCursor ? html`<${OlderTurns} key=${JSON.stringify([sessionID, data.messageCursor])}
             sessionID=${sessionID} viewport=${viewport} loading=${data.loadingOlder} />` : null}
           <div ref=${virtual.list} class=${virtual.virtual ? "timeline-virtual" : ""}>
-            ${projection.items.length ? renderVirtualRows(virtual, projection, sessionID, liveToolsByID, onMathRendered)
+            ${projection.items.length ? renderVirtualRows(virtual, projection, sessionID, liveToolsByID, onMathRendered, rewind)
               : html`<div class="timeline-empty">This session has no messages yet.</div>`}
           </div>
           ${data?.lastError ? html`<div class="timeline-error" role="status">${data.lastError}</div>` : null}
         </div>
+        ${rewind.marker}
       </div>
-      ${!following || data?.hasNewerMessages ? html`<button class="jump-latest" onClick=${jumpToLatest}>Jump to latest ↓</button>` : null}
+      ${rewind.hint}
+      ${!rewind.active && (!following || data?.hasNewerMessages) ? html`<button class="jump-latest" title="Jump to latest" aria-label="Jump to latest" onClick=${jumpToLatest}><${Icon} name="down" /></button>` : null}
     </div>
   `;
 }
@@ -193,14 +210,14 @@ function OlderTurns({ sessionID, viewport, loading }) {
   </div>`;
 }
 
-function renderVirtualRows(virtual, projection, sessionID, liveToolsByID, onMathRendered) {
+function renderVirtualRows(virtual, projection, sessionID, liveToolsByID, onMathRendered, rewind) {
   const rows = [];
   let previous = 0;
   for (const index of virtual.indices) {
     const item = projection.items[index];
     const gap = virtual.offsets[index] - virtual.offsets[previous];
     if (gap > 0) rows.push(html`<div key=${`gap:${item.key}`} class="timeline-spacer" aria-hidden="true" style=${{ height: `${gap}px` }}></div>`);
-    rows.push(html`<div key=${item.key} class="timeline-virtual-row" data-timeline-key=${item.key}>
+    rows.push(html`<div key=${item.key} class=${`timeline-virtual-row ${rewind.rowClass(index)}`} style=${rewind.rowStyle(index)} data-timeline-key=${item.key}>
       <${TimelineEntry} sessionID=${sessionID} item=${item} projection=${projection} liveToolsByID=${liveToolsByID} onMathRendered=${onMathRendered} />
     </div>`);
     previous = index + 1;
@@ -286,6 +303,15 @@ function UserMessage({ sessionID, message, entryID }) {
   if (message.notification === "delegate_completion") {
     return html`<div class="control-line" role="status"><span>Delegates</span><span>Delegate results available</span></div>`;
   }
+  const run = parseShellRun(projectedMessageText(message));
+  if (run) return html`<article class="turn turn--user turn--shell">
+    <div class="turn__rail"><span class="turn__label">You</span><time>${formatTime(message.timeCreated)}</time></div>
+    <div class="shell-run">
+      <code class="shell-run__command">! ${run.command}</code>
+      ${run.output ? html`<pre class="shell-run__output">${run.output}</pre>` : null}
+      ${run.status ? html`<span class="shell-run__status">${run.status}</span>` : null}
+    </div>
+  </article>`;
   return html`<article class="turn turn--user">
     <div class="turn__rail"><span class="turn__label">You</span><time>${formatTime(message.timeCreated)}</time></div>
     <div class="turn__copy-area">
@@ -294,7 +320,7 @@ function UserMessage({ sessionID, message, entryID }) {
           <div key=${index} class="plain-text">${part.text}</div>`)}
         <${MessageImages} images=${(message.content || []).filter((part) => part.type === "image")} sessionID=${sessionID} entryID=${entryID} />
       </div>
-      <${MessageActions} text=${projectedMessageText(message)} sessionID=${sessionID} entryID=${entryID} />
+      <${MessageActions} text=${projectedMessageText(message)} sessionID=${sessionID} entryID=${entryID} prompt />
     </div>
   </article>`;
 }

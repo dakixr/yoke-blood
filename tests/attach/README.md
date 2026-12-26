@@ -31,3 +31,10 @@ starts its own daemon and scripted model, and needs only `pyte`:
 ```sh
 python tests/attach/cold.py build/byoke
 ```
+
+`terminal.py` does the same for mentions, shell commands, tool lines, resizing,
+`Ctrl+G`, stopping, rewinding and delegate rows:
+
+```sh
+python tests/attach/terminal.py build/byoke
+```

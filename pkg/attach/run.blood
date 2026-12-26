@@ -42,6 +42,7 @@ priv fn read_events(mut s: Session,commands: i32,timeout: i32) needs { Needs } f
     // A single admission can deliver several input transitions and queue
     // notifications together. Commit their cursor before fetching the view.
     if s.queue_dirty { reload_queue(mut s)? }
+    if !s.headless && s.base != "" && tasks_due(s.tasks) { reload_tasks(mut s)? }
 }
 
 priv fn worker(o: Options,env: Vec<(str,str)>,owner: str,choose: bool,commands: i32,requests: std.sync.Channel<cli.Request>,state: std.sync.Shared<std.sync.Mutex<Inbox>>,events: std.sync.Channel<Vec<cli.Event>>) -> u8 needs { Needs,terminal.TermWakeSys } {
@@ -75,7 +76,7 @@ priv fn worker(o: Options,env: Vec<(str,str)>,owner: str,choose: bool,commands: 
             .Err(_) => {},
         }
         if connected {
-            if s.stream.fd < 0 || (try read_events(mut s,commands,-1)).is_err() {
+            if s.stream.fd < 0 || (try read_events(mut s,commands,if s.tasks.dirty && !s.tasks.none && s.base != "" { 0 } else { tasks_patience(s.tasks) })).is_err() {
                 connected = false
                 close_stream(mut s.stream)
                 s.out.push(.Connected(false))

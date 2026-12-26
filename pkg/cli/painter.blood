@@ -17,7 +17,13 @@ pub struct Painter {
     priv full: bool = false
     priv saved: Vec<str> = []
     priv title: str = ""
+    /// What was printed, so it can be printed again when the width changes.
+    priv printed: Vec<Block> = []
+    priv rewrap: bool = false
 }
+
+/// Older output than this many blocks is not printed again.
+priv const PRINTED_MAX: u64 = 4000
 
 priv fn csi(mut out: std.bytes.Bytes, n: u64, end: str) {
     out.push_str("\x1b[")
@@ -53,14 +59,16 @@ pub fn Painter.cursor_at(mut p: Painter, row: u64) -> bool {
 
 /// The screen changed size, or another program wrote on it.
 pub fn Painter.reset(mut p: Painter, cols: u64, rows: u64, mut out: std.bytes.Bytes) {
-    p.cols = std.num.max(cols, 1)
+    let wide = std.num.max(cols, 1)
+    if wide != p.cols { p.rewrap = true }
+    p.cols = wide
     p.rows = std.num.max(rows, 1)
     if p.full {
         p.shown = []
         out.push_str("\x1b[H\x1b[2J")
         p.at = 0
         p.saved = []
-    } else {
+    } else if !p.rewrap {
         go_to(mut p, 0, mut out)
         out.push_str("\x1b[J")
         p.shown = []
@@ -69,16 +77,34 @@ pub fn Painter.reset(mut p: Painter, cols: u64, rows: u64, mut out: std.bytes.By
     p.stale = true
 }
 
+/// Prints everything again at the width of the terminal. The terminal wrapped the old rows its own
+/// way, and rows in its history cannot be changed, so the history is cleared first.
+priv fn reprint(mut p: Painter, mut u: Ui, mut out: std.bytes.Bytes) {
+    if u.wipe { p.printed = [] }
+    u.wipe = false
+    p.rewrap = false
+    out.push_str("\x1b[H\x1b[2J\x1b[3J")
+    p.at = 0
+    p.shown = []
+    p.saved = []
+    p.top = .Some(0)
+    p.stale = true
+    print_blocks(mut p, std.mem.replace(mut p.printed, []), u.setup.diagrams, mut out)
+}
+
 /// Draws waiting output, then the frame. True when a position request went out.
 pub fn Painter.paint(mut p: Painter, mut u: Ui, now: u64, mut out: std.bytes.Bytes) -> bool {
     out.push_str("\x1b[?2026h\x1b[?25l")
+    if !p.full && (p.rewrap || u.wipe) { reprint(mut p, mut u, mut out) }
     if !p.full && u.mode == .Prompt { flush_blocks(mut p, mut u, mut out) }
     let room = match p.top { .Some(t) => p.rows.saturating_sub(t), .None => 0 }
     let f = u.frame(p.cols, p.rows, room, now)
     if f.full != p.full {
         switch_screen(mut p, f.full, mut out)
-        if !p.full && u.mode == .Prompt && u.blocks.len() > 0 {
-            flush_blocks(mut p, mut u, mut out)
+        let again = !p.full && (p.rewrap || u.wipe)
+        if again { reprint(mut p, mut u, mut out) }
+        if !p.full && (again || (u.mode == .Prompt && u.blocks.len() > 0)) {
+            if u.mode == .Prompt { flush_blocks(mut p, mut u, mut out) }
             f = u.frame(p.cols, p.rows, match p.top { .Some(t) => p.rows.saturating_sub(t), .None => 0 }, now)
         }
     }
@@ -135,19 +161,26 @@ priv fn switch_screen(mut p: Painter, full: bool, mut out: std.bytes.Bytes) {
 }
 
 priv fn flush_blocks(mut p: Painter, mut u: Ui, mut out: std.bytes.Bytes) {
-    if u.blocks.len() == 0 { return }
+    if u.blocks.len() > 0 { print_blocks(mut p, std.mem.replace(mut u.blocks, []), u.setup.diagrams, mut out) }
+}
+
+priv fn print_blocks(mut p: Painter, move blocks: Vec<Block>, diagrams: bool, mut out: std.bytes.Bytes) {
     go_to(mut p, 0, mut out)
     out.push_str("\x1b[J")
     let n: u64 = 0
-    for b in u.blocks {
-        if b is .Bell { out.push_str("\x07") }
-        for r in b.rows(p.cols, u.setup.diagrams) {
+    for b in blocks {
+        if b is .Bell {
+            out.push_str("\x07")
+            continue
+        }
+        for r in b.rows(p.cols, diagrams) {
             r.draw(mut out)
             out.push_str("\r\n")
             n += 1
         }
+        p.printed.push(b.clone())
     }
-    u.blocks = []
+    if p.printed.len() > PRINTED_MAX { p.printed = p.printed.slice(p.printed.len() - PRINTED_MAX, p.printed.len()) }
     p.shown = []
     if p.top is .Some(t) { p.top = .Some(std.num.min(t.saturating_add(n), p.rows - 1)) }
     if n > 0 { p.stale = true }
@@ -159,6 +192,15 @@ pub fn Painter.finish(mut p: Painter, mut u: Ui, mut out: std.bytes.Bytes) {
     flush_blocks(mut p, mut u, mut out)
     go_to(mut p, 0, mut out)
     out.push_str("\x1b[J")
+}
+
+/// Clears the UI's rows for a program that takes the terminal over.
+pub fn Painter.step_aside(mut p: Painter, mut out: std.bytes.Bytes) {
+    go_to(mut p, 0, mut out)
+    out.push_str("\x1b[J\x1b[?25h")
+    p.shown = []
+    p.top = .None
+    p.stale = true
 }
 
 /// Forgets where the UI was drawn. The next frame starts at the cursor.

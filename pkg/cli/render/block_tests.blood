@@ -1,10 +1,18 @@
 namespace cli
 
-test "tool lines look like Python's" {
-    assert tool_line("command_exec", "{\"command\":\"echo h\u{e9}  x\",\"n\":3,\"list\":[1,2]}") == "command_exec command=\"echo h\\u00e9 x\" n=3 list=[1,2]"
-    assert tool_line("read", "{}") == "read {}"
-    assert tool_line("read", "") == "read"
-    assert tool_line("read", "{bad") == "read {bad"
+priv fn call_text(name: str, arguments: str) -> str { call_block(name, arguments).plain_text().trim_end() }
+
+test "tool lines show the action, not the payload" {
+    assert call_text("read", "{\"path\":\"a.txt\",\"offset\":5,\"limit\":10}") == "Read  a.txt · lines 5-14"
+    assert call_text("command_exec", "{\"cmd\":\"make\\n test\",\"workdir\":\"/w\"}") == "Command Exec  make test · in /w"
+    assert call_text("rg", "{\"pattern\":\"x\",\"paths\":[\"a\",\"b\"],\"limit\":3}") == "Rg  x · in a · b · 3 results"
+    assert call_text("apply_patch", "{\"input\":\"*** Begin Patch\\n*** Update File: a.py\\n+x\\n*** Add File: b.py\\n\"}") == "Apply Patch  a.py · b.py"
+    assert call_text("mcp_call", "{\"server\":\"docs\",\"tool\":\"open\",\"arguments\":{\"url\":\"u\"}}") == "Mcp Call  docs / open · u"
+    assert call_text("read", "{bad") == "Read" && call_text("web.fetch", "") == "Fetch"
+    assert tool_failure("{\"ok\":false,\"exit_code\":2}") == "Exit 2" && tool_failure("{\"timed_out\":true}") == "Timed out"
+    assert tool_failure("{\"error\":{\"message\":\"no\"}}") == "no" && tool_failure("junk") == "Failed"
+    let row = call_block("read", "{\"path\":\"a/very/long/path/to/some/file.txt\"}").rows(20, false)
+    assert row.len() == 1 && row[0].width() == 20 && row[0].string().ends_with("…")
 }
 
 test "history shows calls, failures and a divider before the answer" {
@@ -16,9 +24,32 @@ test "history shows calls, failures and a divider before the answer" {
     ])
     let s: str = ""
     for b in got { s.push(b.plain_text()) }
-    assert s == "---\nuser:\ngo\n---\n\nread path=\"a\"\nno such file\n---\n\nDone\n\n"
+    assert s == "---\nuser:\ngo\n---\n\nRead  a\n✗ Read · no such file\n---\n\nDone\n\n"
 }
 
 test "a rule centers its label" {
     assert rule("error", RED, 20).string() == "────── error ───────"
+}
+
+test "commentary comes before the calls it introduces" {
+    let got = history_blocks([
+        Message { kind: .Commentary, text: "Looking", calls: [ToolRequest { name: "read", arguments: "{\"path\":\"a\"}" }] },
+        Message { kind: .ToolResult, text: "{\"ok\":true}" },
+        Message { kind: .Assistant, text: "Done" },
+    ])
+    let s: str = ""
+    for b in got { s.push(b.plain_text()) }
+    assert s == "\nLooking\n\nRead  a\n---\n\nDone\n\n"
+}
+
+priv fn shown_history(text: str) -> str {
+    let s: str = ""
+    for b in history_blocks([Message { kind: .User, text: text.clone() }]) { s.push(b.plain_text()) }
+    s
+}
+
+test "a saved shell command looks as it did when it ran" {
+    assert shown_history("$SHELL_MARK\n```sh\nls\n```\nOutput:\n````\n```\na\n````\nExit 1") == "---\nuser:\n! ls\n---\n```\na\n✗ Exit 1\n"
+    assert shown_history("$SHELL_MARK\n```sh\ntrue\n```\nIt printed nothing.") == "---\nuser:\n! true\n---\n"
+    assert shown_history("$SHELL_MARK oops") == "---\nuser:\n$SHELL_MARK oops\n---\n"
 }

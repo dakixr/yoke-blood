@@ -6,7 +6,7 @@ priv fn info() -> SessionInfo {
     SessionInfo { id: "s1", root: "/w", provider: "codex", model: "gpt", effort: "high", efforts: ["low", "high", "max"], usage: .Some(ContextUse { percent: 10 }) }
 }
 
-priv fn started() -> Ui needs { Backend } {
+priv fn started() -> Ui needs { Backend, std.sys.Fs } {
     let u = Ui.new(Setup { version: "9", home: "/h", tag: "t" })
     u.on(.Opened { session: info(), messages: [], images: [], reason: .Started }, 0)
     u
@@ -43,7 +43,7 @@ test "a turn runs, is steered, and late events of the old one are dropped" {
         write(mut u, "first", "enter", SECOND)
         u.on(running("inp_t1", []), SECOND)
         u.on(.Turn { input: "inp_t1", event: .ToolStarted { id: "c", name: "read", arguments: "{\"path\":\"a\"}" } }, SECOND)
-        assert output(mut u) == "Version 9\n---\nuser:\nfirst\n---\n\nread path=\"a\"\n"
+        assert output(mut u) == "Version 9\n---\nuser:\nfirst\n---\n\nRead  a\n"
         write(mut u, "second", "enter", 3 * SECOND)
         u.on(.Turn { input: "inp_t1", event: .Commentary("late") }, 3 * SECOND)
         u.on(.Settled { input: "inp_t1", outcome: .Stopped, text: "" }, 3 * SECOND)
@@ -58,7 +58,7 @@ test "a turn runs, is steered, and late events of the old one are dropped" {
     Shared.release_mutex(move fake)
 }
 
-test "Tab queues, Esc Esc stops, and a queued prompt shows when it starts" {
+test "Tab queues, Esc stops, and a queued prompt shows when it starts" {
     let fake = Shared.new_mutex(FakeState {})
     provide { Backend.Fake(fake.share()), std.sys.Host } {
         let u = started()
@@ -69,6 +69,7 @@ test "Tab queues, Esc Esc stops, and a queued prompt shows when it starts" {
         u.on(running("inp_t1", [QueueItem { id: "inp_t2", text: "two" }]), SECOND)
         assert screen(mut u, SECOND).contains(" queued 1: two\n ▰▱▱ Thinking · 1 queued · 0s · 90% left · codex:gpt · /w")
         keys(mut u, "escape escape", 5 * SECOND)
+        assert u.chord == "" && u.mode == .Prompt
         assert output(mut u) == "note Stopped current turn. Send a correction to continue from here.\nWorked for 4s\n"
         u.on(.Settled { input: "inp_t1", outcome: .Stopped, text: "" }, 5 * SECOND)
         assert output(mut u) == ""
@@ -209,7 +210,8 @@ test "the frame fits any size" {
         u.press(Press { name: "/", text: "$$" }, SECOND)
         for w in [1u64, 2, 5, 20, 80, 300] {
             for h in [1u64, 2, 5, 24, 100] {
-                for m in [Mode.Panes, Mode.Queue, Mode.Tree, Mode.Menu] {
+                u.rewind = Rewinder.new(history_parts([Message { id: "a", kind: .User, text: "日本語 one" }, Message { id: "b", kind: .Assistant, text: "two" }]))
+                for m in [Mode.Panes, Mode.Queue, Mode.Tree, Mode.Menu, Mode.Rewind] {
                     u.mode = m
                     let full = u.frame(w, h, h, SECOND)
                     assert full.rows.len() <= h
@@ -266,6 +268,155 @@ test "an idle session names its summarizer, and /cold changes it for one prompt"
         s.cold.on = false
         quiet.on(.Session(s.clone()), SECOND)
         assert quiet.is_cold(11 * SECOND) && !screen(mut quiet, 11 * SECOND).contains("cache expired")
+    }
+    Shared.release_mutex(move fake)
+}
+
+test "mentions, folded pastes and shell commands" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = started()
+        keys(mut u, "@ p a i", SECOND)
+        assert u.completion.is_none()
+        u.on(.Files(["src/main.blood", "src/painter.blood"]), SECOND)
+        assert screen(mut u, SECOND).contains("src/painter.blood")
+        // Enter takes the file and leaves the prompt open.
+        keys(mut u, "enter", SECOND)
+        assert u.editor.text() == "@src/painter.blood "
+        let long = "row\n".repeat(30)
+        write(mut u, long, "x backspace backspace", SECOND)
+        assert u.editor.text() == "@src/painter.blood "
+        let _ = output(mut u)
+        write(mut u, long, "enter", SECOND)
+        assert output(mut u) == "---\nuser:\n@src/painter.blood [Pasted #1 · 30 lines]\n---\n"
+        u.on(running("inp_t1", []), SECOND)
+        write(mut u, "!ls", "enter", SECOND)
+        assert output(mut u).contains("before running a command")
+        u.on(.View(View {}), SECOND)
+        u.on(.Settled { input: "inp_t1", outcome: .Completed, text: "ok" }, SECOND)
+        let _ = output(mut u)
+        write(mut u, "!ls -l", "enter", SECOND)
+        u.on(.ShellEnded { command: "ls -l", output: "a\nb\n", status: "Exit 1" }, SECOND)
+        assert output(mut u) == "---\nuser:\n! ls -l\n---\na\nb\n✗ Exit 1\n"
+        write(mut u, "!sleep 9", "enter", SECOND)
+        keys(mut u, "escape", SECOND)
+        let sent = Shared.with_mutex(fake, { mut f => f.take_requests() })
+        assert sent[1] == .Load(.Files)
+        assert sent[2] is .Submit { text, .. } && text == "@src/painter.blood $long"
+        assert sent[3] == Request.Shell { command: "ls -l" }
+        assert sent[4] == Request.Shell { command: "sleep 9" } && sent[5] == Request.StopShell
+    }
+    Shared.release_mutex(move fake)
+}
+
+test "Esc Esc marks earlier messages in the conversation, and Enter goes back" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = started()
+        let ms: u64 = 1_000_000
+        keys(mut u, "escape escape", SECOND)
+        let list: Vec<Message> = [
+            Message { id: "a", kind: .User, text: "first" },
+            Message { id: "b", kind: .Commentary, text: "looking", calls: [ToolRequest { name: "read", arguments: "{}" }] },
+            Message { id: "c", kind: .ToolResult, text: "{\"ok\":true}" },
+            Message { id: "d", kind: .Assistant, text: "answer one" },
+            Message { id: "s", kind: .User, text: "$SHELL_MARK\n```sh\nls\n```\nIt printed nothing." },
+            Message { id: "e", kind: .User, text: "second" },
+            Message { id: "f", kind: .Assistant, text: "answer two" },
+        ]
+        u.on(.Transcript(list.clone()), SECOND)
+        assert u.mode == .Rewind && u.animating()
+        let _ = screen(mut u, SECOND)
+        let shown = screen(mut u, 2 * SECOND)
+        assert !u.animating()
+        // The latest prompt first. Tool calls, comments and commands are passed over.
+        assert shown.contains("▌ second") && shown.contains("Edit this prompt · 1 later message goes") && shown.contains("  answer two")
+        keys(mut u, "k", 2 * SECOND)
+        assert u.animating()
+        assert screen(mut u, 3 * SECOND).contains("▌ answer one") && screen(mut u, 3 * SECOND).contains("Continue from this answer · 2 later messages go")
+        keys(mut u, "up up up", 3 * SECOND)
+        let top = screen(mut u, 4 * SECOND)
+        assert top.contains("▌ first") && !top.contains("▌ second")
+        keys(mut u, "G", 4 * SECOND)
+        let _ = screen(mut u, 5 * SECOND)
+        // A click marks. The next one chooses.
+        let row: u64 = 0
+        let lines = screen(mut u, 5 * SECOND).split("\n")
+        for i in 0..lines.len() { if lines[i].contains("answer one") { row = i } }
+        u.mouse(.Click { row }, 5 * SECOND)
+        assert screen(mut u, 6 * SECOND).contains("▌ answer one")
+        u.mouse(.WheelDown, 6 * SECOND)
+        assert screen(mut u, 7 * SECOND).contains("▌ second")
+        keys(mut u, "enter", 7 * SECOND)
+        let half = screen(mut u, 7 * SECOND + 100 * ms)
+        assert half.contains("answer one")
+        u.on(.Navigated { messages: list.slice(0, 5), editor: .Some("second"), summarized: false }, 7 * SECOND + 120 * ms)
+        u.advance(7 * SECOND + 120 * ms)
+        assert u.mode == .Rewind
+        let empty = screen(mut u, 7 * SECOND + 279 * ms)
+        assert empty.contains("answer one") && !empty.contains("answer two") && !empty.contains("▌ second")
+        u.advance(8 * SECOND)
+        assert u.mode == .Prompt && u.wipe && u.editor.text() == "second"
+        let sent = Shared.with_mutex(fake, { mut f => f.take_requests() })
+        assert sent[1] == .Load(.Transcript) && sent[2] == Request.Navigate { entry: "e", summarize: false, instructions: "" }
+        // Esc leaves everything as it was.
+        u.on(.Transcript(list.clone()), SECOND)
+        assert u.mode == .Prompt
+        write(mut u, "", "escape escape", 9 * SECOND)
+        u.on(.Transcript(list), 9 * SECOND)
+        keys(mut u, "escape", 9 * SECOND)
+        assert u.mode == .Prompt
+    }
+    Shared.release_mutex(move fake)
+}
+
+test "running delegates have rows, and Down then Enter opens one" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = started()
+        u.on(.Delegates([
+            Delegate { id: "c1", title: "Review", tool: "read", arguments: "{\"path\":\"a.txt\"}", started: SECOND },
+            Delegate { id: "c2", title: "Test", activity: "Thinking", waiting: true, started: SECOND },
+        ]), SECOND)
+        let shown = screen(mut u, 4 * SECOND)
+        assert shown.contains(" ↳ Review · Read a.txt 3s") && shown.contains(" ↳ Test · needs an answer 3s")
+        keys(mut u, "down down", SECOND)
+        assert screen(mut u, 4 * SECOND).contains(" › Test")
+        keys(mut u, "up up x", SECOND)
+        assert u.editor.text() == "x"
+        keys(mut u, "down down enter", SECOND)
+        let sent = Shared.with_mutex(fake, { mut f => f.take_requests() })
+        assert sent[1] == Request.OpenSession { id: "c2" }
+    }
+    Shared.release_mutex(move fake)
+}
+
+priv fn paint(mut p: Painter, mut u: Ui) -> str {
+    let out = std.bytes.Bytes.new()
+    let _ = p.paint(mut u, SECOND, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "a new width prints the output again, and a rewind starts it over" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = started()
+        let _ = output(mut u)
+        let p = Painter { cols: 80, rows: 24 }
+        u.say(.Remark("one two three four"))
+        assert paint(mut p, mut u).contains("one two three four")
+        assert !paint(mut p, mut u).contains("one two")
+        let out = std.bytes.Bytes.new()
+        p.reset(80, 20, mut out)
+        assert !paint(mut p, mut u).contains("one two")
+        p.reset(10, 20, mut out)
+        let narrow = paint(mut p, mut u)
+        assert narrow.contains("\x1b[3J") && narrow.contains("one two") && !narrow.contains("one two three")
+        u.wipe = true
+        u.say(.Remark("other"))
+        let after = paint(mut p, mut u)
+        assert after.contains("\x1b[3J") && after.contains("other") && !after.contains("one two")
+        assert !paint(mut p, mut u).contains("\x1b[3J")
     }
     Shared.release_mutex(move fake)
 }

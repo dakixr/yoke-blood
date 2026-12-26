@@ -1,0 +1,83 @@
+/// Commands the user runs with `!`. They happen outside a turn, and their output joins the
+/// conversation for the next prompt.
+namespace daemon
+
+/// The terminal and web clients know such a message by its first line.
+priv fn shell_message(command: str,output: str,status: str) -> str {
+    // A fence longer than any in the output keeps it one block.
+    let fence: str = "```"
+    while output.contains(fence) { fence.push("`") }
+    let text: str = "I ran a shell command:\n```sh\n$command\n```\n"
+    text.push(if output.trim()=="" { "It printed nothing." } else { "Output:\n$fence\n${output.trim_end()}\n$fence" })
+    if status!="" { text.push("\n$status") }
+    text
+}
+
+priv fn running_shell(t: Runtime) -> bool { t.operation.starts_with("shell_") }
+
+priv fn start_shell(mut s: Server,mut db: store.Store,id: str,body: std.json.Value) -> Response needs { Needs } fails { store.Error } {
+    let command=field(body,"command").trim().clone()
+    if command=="" || command.len()>65_536 || command.contains("\0") { return bad() }
+    if occupied(runtime(s,id)) { return problem(409,"session_busy","Finish or stop the active turn before running a command.") }
+    let info=db.info(id)?
+    if Net.directory(info.workspace ?? "")==0 { return problem(400,"workspace_unavailable") }
+    let operation="shell_${store.new_entry_id()?}"
+    // Workers are stopped by turn number, and an operation has none of its own.
+    transition(mut s,mut db,id,Runtime {operation:operation.clone(),command,owner:field(body,"clientID"),turn:std.u64.saturating_add(1_000_000_000,tick()),started:store.now(),activity:"Running command"})?
+    s.ready.push(id.clone())
+    schedule(mut s,mut db)?
+    Response {status:202,body:data(yoke.Obj.new().bool("accepted",true).str("operationID",operation).done()).body}
+}
+
+priv fn stop_shell(mut s: Server,mut db: store.Store,id: str) -> Response needs { Needs } fails { store.Error } {
+    let t=runtime(s,id)
+    if !running_shell(t) { return problem(409,"shell_not_running") }
+    if t.reason=="" {
+        t.reason="user"
+        t.deadline=tick()+5000
+        let queued=t.worker<0
+        Net.cancel(t.worker,t.turn)
+        transition(mut s,mut db,id,move t)?
+        if queued {
+            s.ready.retain({ x => x!=id })
+            finish_turn(mut s,mut db,id,.Null)?
+        }
+    }
+    data(yoke.ok().done())
+}
+
+priv fn finish_shell(mut s: Server,mut db: store.Store,id: str,t: Runtime,result: std.json.Value) needs { Needs } fails { store.Error } {
+    let done=field(result,"event")=="done"
+    let output=field(result,"output")
+    let status=if done { field(result,"status") } else if t.reason!="" { "Stopped" } else { "The command could not be run." }
+    let session=db.load(id)?
+    let _=session.tree.append_json(.User,store.message_json(yoke.Message.user(shell_message(t.command,output,status))),"{\"shell\":true}")?
+    db.save(mut session)?
+    let ended=yoke.Obj.new().str("operationID",t.operation).str("command",t.command).str("output",output).str("status",status).done()
+    let _=publish(s,mut db,id,"session.shell.ended",ended,false)?
+    let tree=yoke.Obj.new().raw("revision","${session.info.tree_rev}").raw("leafID",opt(session.tree.leaf_id())).done()
+    let _=publish(s,mut db,id,"session.tree.updated",tree)?
+    transition(mut s,mut db,id,Runtime {})?
+    let _=deliver_results(mut s,mut db,id)?
+    wake(mut s,mut db,id)?
+}
+
+/// In the worker.
+priv fn shell_job(mut s: yoke.Session,job: std.json.Value) needs { Net, yoke.TurnNeeds } {
+    let turn=yoke.opt_u64(job,"turn") ?? 0
+    let run=scope {
+        let token=std.tasks.scope_token()
+        let watcher=fork { watch_cancel(turn,token) }
+        let w=s.workspace.clone()
+        let r=yoke.run_shell(w,mut s.processes,field(job,"prompt"))
+        token.cancel()
+        std.tasks.Task.join_ok(move watcher)
+        r
+    }
+    emit(yoke.Obj.new().str("event","done").str("output",run.output).str("status",run.status).done())
+}
+
+test "a command's message keeps output with fences whole" {
+    assert shell_message("ls","","")=="I ran a shell command:\n```sh\nls\n```\nIt printed nothing."
+    assert shell_message("x","```\na\n","Exit 1").ends_with("Output:\n````\n```\na\n````\nExit 1")
+}

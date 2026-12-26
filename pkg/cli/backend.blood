@@ -42,6 +42,9 @@ pub service Backend {
     /// Answered by `ModelSwitched`.
     SwitchModel { provider: str, model: str },
     Coordinate { command: str, argument: str },
+    /// Runs a command for the user and adds it, with its output, to the conversation. Answered by `ShellEnded`.
+    Shell { command: str },
+    StopShell,
     /// Answered by `Compacted`.
     Compact,
     /// These three are answered by `Opened`.
@@ -72,10 +75,14 @@ pub service Backend {
 @derive(Eq, Show) pub enum Query {
     Models,
     Skills,
+    /// The workspace's files, for mentions. A failure is not worth telling.
+    Files,
     Tools,
     /// With `tools`, also what each server offers, which may have to start it.
     Mcp { tools: bool },
     Tree,
+    /// The conversation on the current branch.
+    Transcript,
     Info,
     ToolCalls,
     Processes,
@@ -111,9 +118,15 @@ pub service Backend {
     RequestClosed { id: str },
     Models(Vec<Model>),
     Skills(Vec<Skill>),
+    Files(Vec<str>),
+    /// The delegates that run now.
+    Delegates(Vec<Delegate>),
+    /// `status` says how the command ended when that was not a plain success.
+    ShellEnded { command: str, output: str, status: str },
     Tools(Vec<Tool>),
     Mcp(Vec<McpServer>),
     Tree(Vec<TreeEntry>),
+    Transcript(Vec<Message>),
     Info(Vec<InfoLine>),
     ToolCalls(Vec<ToolCall>),
     Processes(Vec<Process>),
@@ -223,6 +236,8 @@ pub fn View.busy(v: View) -> bool { v.state != .Idle && v.state != .Error }
 }
 
 @derive(Eq, Show) pub struct Message {
+    /// Its entry in the session tree.
+    id: str = ""
     kind: MessageKind
     /// Text of a message, or the JSON result of a tool.
     text: str = ""

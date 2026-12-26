@@ -1,6 +1,8 @@
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from "../../vendor/htm-preact.js";
 import { controller } from "../state/controller.js";
 import { useStore } from "../state/hooks.js";
+import { recentCommands } from "../state/recent-commands.js";
+import { fileCompletionItems, fileMentionContext, workspaceFiles } from "./file-mentions.js";
 import {
   captureCompletionKeyWhileLoading,
   skillMentionCompletionContext,
@@ -22,7 +24,7 @@ export function useSlashCompletions({ text, cursorPosition = null, enabled = tru
   const kind = visibleContext?.kind || "";
   // Mention text filters the same workspace catalog locally. It must not
   // cancel a pending catalog response and start another GET on every key.
-  const token = kind === "skillMention" ? "" : visibleContext?.token || "";
+  const token = kind === "skillMention" || kind === "file" ? "" : visibleContext?.token || "";
   const requestKey = kind && kind !== "command"
     ? JSON.stringify([kind, token, directory, sessionID]) : "";
   const [result, setResult] = useState({ key: "", data: [], loading: false });
@@ -30,6 +32,7 @@ export function useSlashCompletions({ text, cursorPosition = null, enabled = tru
   const items = useMemo(() => {
     if (!visibleContext) return [];
     if (kind === "command") return commandCompletionItems(commands, visibleContext, { hasSession });
+    if (kind === "file") return result.key === requestKey ? fileCompletionItems(result.data, visibleContext) : [];
     return result.key === requestKey
       ? argumentCompletionItems(result.data, visibleContext, kind) : [];
   }, [commands, hasSession, kind, requestKey, result, visibleContext]);
@@ -50,7 +53,7 @@ export function useSlashCompletions({ text, cursorPosition = null, enabled = tru
     const timeout = isSkill
       ? setTimeout(() => abort.abort(), SKILL_COMPLETION_TIMEOUT_MS) : null;
     setResult({ key: requestKey, data: [], loading: true });
-    const request = isSkill
+    const request = kind === "file" ? workspaceFiles(directory) : isSkill
       ? controller.slashSkillCompletions(directory, token, { signal: abort.signal })
       : controller.slashMcpCompletions(sessionID, directory, token);
     void request
@@ -115,6 +118,8 @@ export function promptCompletionContext(text, cursorPosition = null, { allowComm
   if (mention) return mention;
   const value = String(text || "");
   const cursor = Math.max(0, Math.min(value.length, cursorPosition ?? value.length));
+  const file = fileMentionContext(value, cursor);
+  if (file) return file;
   if (!allowCommands || cursor !== value.length) return null;
   return slashCompletionContext(value);
 }
@@ -122,10 +127,12 @@ export function promptCompletionContext(text, cursorPosition = null, { allowComm
 export function commandCompletionItems(commands, context, { hasSession = true } = {}) {
   if (context?.kind !== "command") return [];
   const query = context.token.slice(1).toLowerCase();
+  const recent = query ? [] : recentCommands();
+  const age = (name) => { const at = recent.indexOf(name); return at < 0 ? recent.length : at; };
   return commands
     .map((command, index) => ({ command, index, score: commandScore(command, query) }))
     .filter((entry) => entry.score < 99)
-    .sort((left, right) => left.score - right.score || left.index - right.index)
+    .sort((left, right) => left.score - right.score || age(left.command.name) - age(right.command.name) || left.index - right.index)
     .map(({ command }) => {
       const name = `/${command.name}`;
       const requiresArgument = command.name === "skill" || command.name === "title";
@@ -206,7 +213,7 @@ export function SlashCompletionMenu({ items, activeIndex, loading = false, onCho
   if (!items.length && !loading) return null;
   return html`<div id=${id} class="slash-menu" role="listbox" aria-label="Prompt completions">
     <div class="slash-menu__header">
-      <span>${items[0]?.kind === "skill" || items[0]?.kind === "skillMention" ? "Skills" : items[0]?.kind === "mcp" ? "MCP servers" : "Commands"}</span>
+      <span>${items[0]?.kind === "skill" || items[0]?.kind === "skillMention" ? "Skills" : items[0]?.kind === "mcp" ? "MCP servers" : items[0]?.kind === "file" ? "Files" : "Commands"}</span>
       <span class="slash-menu__keys slash-menu__keys--desktop">↑↓ navigate · Tab complete · Enter choose · Esc close</span>
       <span class="slash-menu__keys slash-menu__keys--mobile">↑↓ Navigate · Tab Complete · Enter Choose · Esc Close</span>
     </div>
@@ -227,7 +234,7 @@ export function SlashCompletionMenu({ items, activeIndex, loading = false, onCho
         </button>
       `)}
     </div>
-    ${hasOverflow ? html`<div class="slash-menu__more" aria-hidden="true">${moreBelow ? "↓ More commands" : "End of commands"}</div>` : null}
+    ${hasOverflow ? html`<div class="slash-menu__more" aria-hidden="true">${moreBelow ? "↓ More" : "End of list"}</div>` : null}
   </div>`;
 }
 

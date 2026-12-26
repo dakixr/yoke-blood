@@ -47,3 +47,38 @@ priv fn files(s: Server,r: Request) -> Response needs { Net } {
     }
     Response {body:yoke.Obj.new().raw("location",location(dir)).raw("data",yoke.json_list(entries)).done()}
 }
+
+priv const FILES_MAX: str = "20000"
+
+/// Every file of a workspace that Git does not ignore, for `@` mentions. A large tree takes a
+/// moment to walk, so a worker does it and the listener goes on.
+priv fn start_listing(mut s: Server,r: Request) -> Response needs { Net,std.sys.Clock } {
+    let dir=param(r,"directory")
+    if !dir.starts_with("/") || Net.directory(dir)==0 { return problem(400,"workspace_unavailable") }
+    if s.menus.len()>=16 { return problem(503,"server_busy") }
+    let fd=Net.spawn("")
+    if fd<0 || Net.send(fd,"${yoke.Obj.new().str("operation","files").str("root",dir).done()}\n",0)!=0 {
+        Net.close(fd)
+        return problem(503,"server_busy")
+    }
+    s.menus.insert(fd,Menu {client:r.fd,id:"",changed:false,until:tick()+25000})
+    Response {status:0}
+}
+
+/// In the worker. The answer is the packet `menu_bytes` expects.
+priv fn list_files(job: std.json.Value,binary: str) -> str needs { std.sys.Process } {
+    let cmd=std.sys.command(binary)
+    cmd.args=["daemon-search","fd","--type","f","--hidden","--exclude",".git","--color","never","--max-results",FILES_MAX.clone()]
+    cmd.cwd=field(job,"root")
+    cmd.timeout_ns=20_000_000_000
+    let files: Vec<str> = []
+    let runs=std.sys.run_capture_batch([cmd],1) ?? []
+    if runs.len()>0 {
+        for line in std.text.from_utf8_lossy(runs[0].stdout.view_of()).split("\n") {
+            let path=if line.starts_with("./") { line[2..].clone() } else { line.clone() }
+            if path!="" { files.push(path) }
+        }
+    }
+    files.sort()
+    yoke.Obj.new().raw("status","200").str("body",data(yoke.Obj.new().raw("files",std.json.encode(files)).done()).body).done()
+}

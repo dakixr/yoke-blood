@@ -1,12 +1,13 @@
-/// Completion of slash commands, skill names and image paths, and the menu that shows them.
+/// Completion of slash commands, skill names, `@file` mentions and image paths, and the menu that shows them.
 namespace cli
 
 pub struct Choice {
     insert: str
     label: str
     about: str = ""
-    /// A `$skill` name: choosing it does not send the prompt.
+    /// A `$skill` name or `@file`: choosing it does not send the prompt.
     mention: bool = false
+    file: bool = false
 }
 
 pub struct Completion {
@@ -34,7 +35,10 @@ priv fn has_space(s: str) -> bool {
 }
 
 /// What the text before the cursor can be completed to.
-pub fn complete_text(before: str, skills: Vec<Skill>, root: str) -> Option<Completion> needs { std.sys.Fs } {
+pub fn complete_text(before: str, from: Sources) -> Option<Completion> needs { std.sys.Fs } {
+    if file_token(before) is .Some(at) { return completion(file_choices(before[at + 1..].clone(), from.files), at, before[at..].clone()) }
+    let skills = from.skills
+    let root = from.root
     if (try before.rfind("$")).ok() is .Some(at) {
         let token = before[at + 1..].clone()
         if all_name_chars(token) { return completion(skill_choices(token, skills, true), at + 1, token) }
@@ -51,11 +55,49 @@ pub fn complete_text(before: str, skills: Vec<Skill>, root: str) -> Option<Compl
         return completion(path_choices(token, root), before.len() - token.len(), token)
     }
     if has_space(line) { return .None }
-    let items: Vec<Choice> = []
-    for c in slash_commands() {
-        if c.name.starts_with(line) { items.push(Choice { insert: c.name.clone(), label: c.with_usage(), about: c.about.clone() }) }
+    completion(command_choices(line, from.recent), before.len() - line.len(), line)
+}
+
+/// What completion chooses from.
+pub struct Sources { skills: Vec<Skill> = [], root: str = "", files: Vec<str> = [], recent: Vec<str> = [] }
+
+/// Commands that start with `token` come first. From two letters on, fuzzy matches follow.
+priv fn command_choices(token: str, recent: Vec<str>) -> Vec<Choice> {
+    let all = slash_commands()
+    let names: Vec<str> = []
+    if token == "/" { for r in recent { names.push(r.clone()) } }
+    let exact = all.any({ c => c.name == token.lower() })
+    for c in all { if c.name.starts_with(token.lower()) && !names.contains(c.name) { names.push(c.name.clone()) } }
+    if token.len() > 2 && !exact {
+        let lines = all.map({ c => c.name[1..].clone() })
+        let matcher = fuzzy.Matcher.new(.Insensitive)
+        for hit in matcher.rank_lines(token[1..].clone(), lines.view_of(), 0, .Fuzzy) {
+            if !names.contains(all[hit.index].name) { names.push(all[hit.index].name.clone()) }
+        }
     }
-    completion(items, before.len() - line.len(), line)
+    let out: Vec<Choice> = []
+    for n in names { for c in all { if c.name == n { out.push(Choice { insert: c.name.clone(), label: c.with_usage(), about: c.about.clone() }) } } }
+    out
+}
+
+/// Where the `@` of the file mention being typed is. An address such as `a@b` is not one.
+pub fn file_token(before: str) -> Option<u64> {
+    let at = (try before.rfind("@")).ok()?
+    if has_space(before[at..].clone()) { return .None }
+    if at > 0 && !has_space(before[std.text.char_start_before(before, at)..at].clone()) { return .None }
+    .Some(at)
+}
+
+priv const FILES_SHOWN: u64 = 50
+
+priv fn file_choices(token: str, files: Vec<str>) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let matcher = fuzzy.Matcher.new(.Smart)
+    for hit in matcher.rank_lines(token, files.view_of(), FILES_SHOWN, .Fuzzy) {
+        let path = files[hit.index].clone()
+        out.push(Choice { insert: if has_space(path) { "@\"$path\"" } else { "@$path" }, label: path, mention: true, file: true })
+    }
+    out
 }
 
 /// No menu when there is nothing left to complete.
@@ -105,11 +147,11 @@ pub fn Completion.step(mut c: Completion, down: bool) {
     c.index = if down { (c.index + 1) % n } else { (c.index + n - 1) % n }
 }
 
-/// Puts the selected choice in the prompt. True for a skill mention, which is not sent yet.
+/// Puts the selected choice in the prompt. True for a mention, which is not sent yet.
 pub fn Completion.apply(c: Completion, mut e: Editor) -> bool {
     let item = c.items[c.index].clone()
     let beyond: u64 = 0
-    if item.mention {
+    if item.mention && !item.file {
         for ch in e.after().chars() {
             if !is_name_char(ch) { break }
             beyond += std.text.from_scalar(ch).len()

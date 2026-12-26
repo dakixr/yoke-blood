@@ -1,0 +1,43 @@
+/// Commands the user runs with `!`, live and in a saved conversation.
+namespace cli
+
+/// How the daemon starts the message that records one.
+pub const SHELL_MARK: str = "I ran a shell command:"
+
+priv const SHELL_ROWS: u64 = 40
+
+/// What a command printed, and how it ended when that was not a plain success.
+priv fn output_blocks(output: str, status: str) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let text = output.trim_end()
+    if text.len() > 0 {
+        let lines = lines_of(text)
+        let rows = lines.slice(0, std.num.min(lines.len(), SHELL_ROWS)).map({ l => styled(l, FAINT) })
+        if lines.len() > SHELL_ROWS { rows.push(styled("… ${lines.len() - SHELL_ROWS} more lines", FAINT)) }
+        out.push(.Lines(rows))
+    }
+    if status.len() > 0 { out.push(.Tool { text: "✗ $status", failed: true }) }
+    out
+}
+
+/// The saved message as it looked when the command ran, or None for any other prompt.
+pub fn shell_history(text: str) -> Option<Vec<Block>> {
+    let head = "$SHELL_MARK\n```sh\n"
+    if !text.starts_with(head) { return .None }
+    let rest = text[head.len()..].clone()
+    let end = (try rest.find("\n```\n")).ok()?
+    let out: Vec<Block> = [.User("! ${rest[0..end]}")]
+    let tail = rest[end + 5..].clone()
+    if tail.starts_with("Output:\n") {
+        let body = tail[8..].clone()
+        let open = (try body.find("\n")).ok()?
+        let fence = body[0..open].clone()
+        let close = (try body.rfind("\n$fence")).ok()?
+        if close < open { return .None }
+        out.append_move(output_blocks(if close > open { body[open + 1..close].clone() } else { "" }, body[close + 1 + fence.len()..].trim().clone()))
+    } else {
+        let line = (try tail.find("\n")).ok()
+        out.append_move(output_blocks("", match line { .Some(i) => tail[i..].trim().clone(), .None => "" }))
+    }
+    .Some(out)
+}

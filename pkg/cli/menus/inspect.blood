@@ -41,7 +41,7 @@ priv fn call_item(c: ToolCall) -> PaneItem {
     for o in c.output { output.push(o.text) }
     PaneItem {
         key: c.id.clone(),
-        row: "${status_icon(c.status)} ${c.name} $took ${arguments_line(c.arguments)}",
+        row: "${status_icon(c.status)} ${c.name} $took ${tool_view(c.name, c.arguments).target}",
         ink,
         detail: call_detail(c, took),
         raw: raw_call(c),

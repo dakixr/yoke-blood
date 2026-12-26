@@ -23,12 +23,12 @@ pub struct Setup {
 
 pub struct SessionSearch { text: str = "", all: bool = false }
 
-@derive(Copy, Eq) pub enum Mode { Prompt, Menu, Panes, Tree, Queue, Line }
+@derive(Copy, Eq) pub enum Mode { Prompt, Menu, Panes, Tree, Queue, Line, Rewind }
 
 @derive(Copy, Eq) pub enum Closing { No, WhenIdle { until: u64 }, Now }
 
 /// Data the user is waiting for, and what it is for.
-@derive(Eq) pub enum Ask { None, Models, ColdModels, Tools, Mcp { open: str }, McpTools { server: str }, Tree { at: str }, Info, Calls, Processes, Agents, Sessions }
+@derive(Eq) pub enum Ask { None, Models, ColdModels, Tools, Mcp { open: str }, McpTools { server: str }, Tree { at: str }, Info, Calls, Processes, Agents, Sessions, Rewind }
 
 @derive(Eq) pub enum LineUse { Label { entry: str }, Summary { entry: str }, QueueItem, Session, Answer { id: str } }
 
@@ -61,6 +61,15 @@ pub struct Ui {
     editor: Editor = Editor {}
     completion: Option<Completion> = .None
     skills: Vec<Skill> = []
+    /// Paths for `@`, and when they were asked for.
+    files: Vec<str> = []
+    files_at: u64 = 0
+    /// Slash commands used so far, latest first.
+    recent: Vec<str> = []
+    pastes: Pastes = Pastes {}
+    delegates: DelegateRows = DelegateRows {}
+    /// A command sent with `!` whose end has not arrived.
+    shell: str = ""
     images: Vec<str> = []
     search: Option<HistorySearch> = .None
     chord: str = ""
@@ -72,6 +81,7 @@ pub struct Ui {
     menu: Menu = Menu {}
     panes: Panes = Panes {}
     tree: TreePicker = TreePicker {}
+    rewind: Rewinder = Rewinder {}
     queue: QueueManager = QueueManager {}
     line: LineInput = LineInput {}
     ask: Ask = .None
@@ -91,6 +101,10 @@ pub struct Ui {
     after_skill: str = ""
     tool_note: str = ""
     blocks: Vec<Block> = []
+    /// Everything printed so far belongs to another branch. The next frame starts over.
+    wipe: bool = false
+    /// The prompt goes to `$$EDITOR`. `run` does it and clears this.
+    outside: bool = false
     /// Text to put on the system clipboard, taken by `run`.
     copied: str = ""
     height: u64 = 24
@@ -105,6 +119,10 @@ priv const CLOSE_NS: u64 = 3_000_000_000
 pub fn Ui.new(setup: Setup) -> Ui { Ui { setup: setup.clone() } }
 
 pub fn Ui.busy(u: Ui) -> bool { u.view.busy() || u.turn.running }
+
+/// Whether Esc has something to stop. A turn that is already stopping counts, so that a second
+/// Esc does not do something else.
+pub fn Ui.stoppable(u: Ui) -> bool { u.busy() || u.shell.len() > 0 }
 
 pub fn Ui.say(mut u: Ui, b: Block) { u.blocks.push(b.clone()) }
 /// Puts rows above output that is still waiting to be drawn.
@@ -174,23 +192,57 @@ pub fn Ui.press(mut u: Ui, p: Press, now: u64) needs { Backend, std.sys.Fs, std.
             }
         },
         .Line => line_key(mut u, p),
+        .Rewind => rewind_answer(mut u, u.rewind.press(p.name, now)),
     }
     next_request(mut u)
 }
+
+priv fn rewind_answer(mut u: Ui, a: RewindAnswer) needs { Backend } {
+    match a {
+        .Open => {},
+        .Closed => { u.mode = .Prompt },
+        .Picked(id) => navigate(mut u, id, false, ""),
+    }
+}
+
+pub fn Ui.mouse(mut u: Ui, m: Mouse, now: u64) needs { Backend } { if u.mode == .Rewind { rewind_answer(mut u, u.rewind.point(m, now)) } }
+
+/// Whether the next frame differs without any key or event.
+pub fn Ui.animating(u: Ui) -> bool { u.mode == .Rewind && u.rewind.moving() }
+
+/// Ends what an animation was waiting for.
+pub fn Ui.advance(mut u: Ui, now: u64) { if u.mode == .Rewind && u.rewind.finished(now) { u.mode = .Prompt } }
 
 /// Called when `chord_until` passes: the first key of a sequence stood alone, and means nothing.
 pub fn Ui.expire(mut u: Ui, now: u64) { if u.chord.len() > 0 && now >= u.chord_until { u.chord = "" } }
 
 priv fn prompt_key(mut u: Ui, p: Press, now: u64) needs { Backend, std.sys.Fs, std.sys.Env, std.sys.Process } {
     if u.search.is_some() && search_key(mut u, p) { return }
+    match u.delegates.press(if p.pasted { "" } else { p.name }) {
+        .Unused => {},
+        .Used => return,
+        .Open(id) => {
+            Backend.send(.OpenSession { id })
+            show_briefly(mut u, "Use /parent to go back.", now)
+            return
+        },
+    }
     if p.pasted {
         u.chord = ""
-        u.editor.insert(p.text)
-        complete(mut u)
+        u.editor.insert(u.pastes.fold(p.text))
+        complete(mut u, now)
         return
     }
     let first = u.chord.clone()
     u.chord = ""
+    if p.name == "escape" && u.completion.is_some() {
+        u.completion = .None
+        return
+    }
+    if p.name.starts_with("escape") && (p.name == "escape" || p.name == "escape escape") && u.stoppable() {
+        let _ = u.stop_turn(now)
+        return
+    }
     if first.len() > 0 {
         if run_sequence(mut u, "$first ${p.name}", now) { return }
     }
@@ -202,7 +254,7 @@ priv fn prompt_key(mut u: Ui, p: Press, now: u64) needs { Backend, std.sys.Fs, s
     if run_sequence(mut u, p.name, now) { return }
     if p.text.len() > 0 {
         u.editor.insert_char(p.text)
-        complete(mut u)
+        complete(mut u, now)
     }
 }
 
@@ -222,6 +274,17 @@ priv fn run_sequence(mut u: Ui, keys: str, now: u64) -> bool needs { Backend, st
         }
     }
     u.completion = .None
+    if e == .LineDown && u.editor.at_bottom() && u.delegates.list.len() > 0 {
+        u.delegates.enter()
+        return true
+    }
+    if e == .Delete(.Back) {
+        let label = u.pastes.label_before(u.editor.before().to_owned())
+        if label > 0 {
+            u.editor.replace(u.editor.cursor() - label, 0, "")
+            return true
+        }
+    }
     match e {
         .Go(m) => u.editor.move_to(m),
         .Delete(what) => u.editor.erase(what),
@@ -246,7 +309,7 @@ priv fn act(mut u: Ui, a: Action, now: u64) needs { Backend, std.sys.Fs, std.sys
                 let mention = c.apply(mut u.editor)
                 u.completion = .None
                 if mention || a == .QueuePrompt {
-                    if !mention { complete(mut u) }
+                    if !mention { complete(mut u, now) }
                     return
                 }
             }
@@ -279,6 +342,8 @@ priv fn act(mut u: Ui, a: Action, now: u64) needs { Backend, std.sys.Fs, std.sys
         .QueueManager => u.open_queue(),
         .ModelMenu => u.load(.Models, .Models),
         .SessionTree => u.load(.Tree { at: "" }, .Tree),
+        .Rewind => { if u.busy() { u.note("Stop the current turn before going back.") } else { u.load(.Rewind, .Transcript) } },
+        .OutsideEditor => { u.outside = true },
     }
 }
 
@@ -314,7 +379,16 @@ pub fn next_effort(now: str, levels: Vec<str>) -> str {
     match at { .Some(i) => all[(i + 1) % all.len()].clone(), .None => all[0].clone() }
 }
 
-priv fn complete(mut u: Ui) needs { std.sys.Fs } { u.completion = complete_text(u.editor.before(), u.skills, u.session.root) }
+priv const FILES_NS: u64 = 10_000_000_000
+
+priv fn complete(mut u: Ui, now: u64) needs { Backend, std.sys.Fs } {
+    let before = u.editor.before().to_owned()
+    if file_token(before).is_some() && (u.files_at == 0 || now > u.files_at + FILES_NS) {
+        u.files_at = std.num.max(now, 1)
+        Backend.send(.Load(.Files))
+    }
+    u.completion = complete_text(before, Sources { skills: u.skills.clone(), root: u.session.root.clone(), files: u.files.clone(), recent: u.recent.clone() })
+}
 
 // ---------------------------------------------------------------- one-line questions
 

@@ -103,6 +103,10 @@ Use the authenticated `/api/v1/session/{id}` routes below.
   for one submission, or an object with `provider`, `model` and optional
   `reasoningEffort` to choose who writes the summary. A choice applies even if the
   session opted out. Sessions report `coldCompaction.defaultSelection`.
+- `POST shell` with `command` runs a command for the user outside a turn, and
+  `POST shell/cancel` stops it. A `session.shell.ended` event carries `command`,
+  `output` and `status`. The daemon stores a user message that starts with
+  `I ran a shell command:`, by which clients recognize it. `POST interrupt` also stops one.
 - `POST task` accepts `task`, plus optional `directory`, `role`, `title` and
   `target` with `provider`, `model` and `reasoning_effort`. Use `GET task` to list,
   `GET task/{task_id}` for details and `POST task/{task_id}/cancel` to stop.
@@ -110,7 +114,7 @@ Use the authenticated `/api/v1/session/{id}` routes below.
   with `active`, `finished` and `total` counts, the session's own `parent` task,
   `hasMore` and `nextCursor`. `status` is `active` (default), `finished` or `all`.
   Other views return the latest 50 `tasks` and all `activeTasks`. Rows carry the
-  role, model, times, live `progress` and a 180-byte `summary`. Without `view`,
+  role, model, times, live `progress`, the running tool as `step` and a 180-byte `summary`. Without `view`,
   the result is the smaller list that the model's `task_status` tool reads.
 - `POST create` starts an independent session with an optional `prompt`.
 - `POST mailbox` accepts `session_id` and `text`. `GET mailbox` supports
@@ -134,7 +138,8 @@ Mermaid runs in a sandboxed frame, and the page shows only the resulting SVG as
 an image. The color palettes come from GitHub Primer, Nord, Dracula, Tokyo Night
 and Catppuccin.
 
-Web-only routes: `GET` and `PUT settings/global` edit `~/.byoke/config.json`. A
+`GET fs/files?directory=` lists the files of a workspace that Git does not ignore, at most
+20,000. A worker walks the tree. Web-only routes: `GET` and `PUT settings/global` edit `~/.byoke/config.json`. A
 `PUT` needs the `revision` it read, keeps `providers`, and never returns them.
 `GET fs/reference` resolves a file named in chat, and `POST fs/open` opens
 documents, but no other file types, in their default app. `GET
@@ -168,6 +173,8 @@ python3 -B tests/daemon/clients.py build/daemonprobe
 python3 -B tests/daemon/uploads.py build/daemonprobe
 # Chrome, Node.js and the html_preview dependency are needed for these browser tests.
 python3 -B tests/daemon/artifacts.py build/daemonprobe
+python3 -B tests/daemon/prompting.py build/daemonprobe chrome
+python3 -B tests/daemon/prompting.py build/daemonprobe firefox
 python3 -B tests/daemon/switching.py build/daemonprobe
 python3 -B tests/daemon/web.py build/daemonprobe
 python3 -B tests/daemon/idle.py build/daemonprobe

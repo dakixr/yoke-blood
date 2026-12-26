@@ -149,6 +149,14 @@ priv fn handle(mut s: Session,r: cli.Request) needs { Needs } fails { Error } {
             let _=request(s.ep,"POST","$b/recovery",yoke.Obj.new().str("id",id).done())?
             reload_queue(mut s)?
         },
+        .Shell { command } => {
+            let _ = request(s.ep,"POST","$b/shell",yoke.Obj.new().str("command",command).str("clientID",s.owner).done())?
+            return
+        },
+        .StopShell => {
+            if (try request(s.ep,"POST","$b/shell/cancel")) is .Err(e) { if e.code != "shell_not_running" { fail e } }
+            return
+        },
         .ResumeQueue => { let _ = request(s.ep,"POST","$b/queue/resume")? },
         .SetImages { images } => save_images(s,images)?,
         .SaveQueue { items,revision } => {

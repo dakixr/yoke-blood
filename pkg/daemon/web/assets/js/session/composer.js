@@ -17,6 +17,9 @@ import { findSelectedModel } from "./model-picker-logic.js";
 import { useTypeToFocus } from "./composer/type-to-focus.js";
 import { ComposerImages, isImageFile, useImageUploads } from "./composer/image-uploads.js";
 import { imageUploadEntries } from "../state/image-uploads.js";
+import { Icon } from "../components/icons.js";
+import { shellCommand } from "./shell-run.js";
+import { foldPaste, pasteLabelLength } from "../lib/pastes.js";
 import {
   applySlashCompletion,
   handleSlashMenuKey,
@@ -28,7 +31,7 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
   const capabilities = useStore((state) => state.capabilities);
   const connected = useStore((state) => state.connection.current);
   const unavailable = Boolean(workspaceUnavailable(session, runtime));
-  const overlayOpen = useStore((state) => Boolean(state.ui.inspector || state.ui.commandPaletteOpen || state.ui.settingsOpen));
+  const overlayOpen = useStore((state) => Boolean(state.ui.inspector || state.ui.commandPaletteOpen || state.ui.settingsOpen || state.ui.rewind));
   const draft = useSessionComposerDraft(sessionID);
   const text = draft.text || "";
   const attachments = draft.attachments || [];
@@ -153,6 +156,12 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
     let handedOff = false;
     setBusy(true);
     try {
+      const command = attachments.length ? null : shellCommand(text);
+      if (command) {
+        await controller.runShell(sessionID, command);
+        clearSessionComposerDraft(sessionID);
+        return;
+      }
       if (!attachments.length && await executeSlash(text)) {
         setColdChoice(null);
         setCustomColdSelection(null);
@@ -187,11 +196,14 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
   const onKeyDown = (event) => {
     if (event.isComposing) return;
     if (busy) return;
+    if (erasePaste(event, setText)) return;
     if (handleSlashMenuKey(event, slashMenu, chooseSlash)) return;
     const key = event.key.toLowerCase();
     if (event.key === "Escape") {
       if (overlayOpen) return;
-      escapePrefixAt.current = performance.now();
+      // Esc then Enter is a newline, unless Esc stopped something or was the second of two.
+      const now = performance.now();
+      escapePrefixAt.current = running || now - escapePrefixAt.current <= 650 ? 0 : now;
       return;
     }
     if (event.ctrlKey && !event.metaKey && key === "j") {
@@ -270,7 +282,7 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
       setExpanded((value) => !value);
       requestAnimationFrame(() => promptInput.current?.focus());
     }}
-  ><span aria-hidden="true">${expanded ? "↙" : "↗"}</span><span>${expanded ? "Compact" : "Expand"}</span></button>`;
+  ><${Icon} name=${expanded ? "shrink" : "expand"} size=${14} /></button>`;
 
   return html`<div class="composer-region">
     ${selectionControls}
@@ -308,7 +320,7 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
         }}
         onSelect=${(event) => setCursorPosition(event.currentTarget.selectionStart ?? event.currentTarget.value.length)}
         onKeyDown=${onKeyDown}
-        onPaste=${imageInput.onPaste}
+        onPaste=${(event) => pasteText(event, imageInput.onPaste, setText)}
       ></textarea>
       <div class="composer-footer">
         <div class="composer-footer__left">
@@ -321,7 +333,7 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
               type="button"
               class="composer-icon-action composer-stop-button"
               aria-label=${stopping ? "Stopping current turn" : "Stop current turn"}
-              title=${stopping ? "Stopping current turn" : "Stop current turn · Esc Esc"}
+              title=${stopping ? "Stopping current turn" : "Stop current turn · Esc"}
               disabled=${!connected || stopping || !runtime?.executionID}
               onClick=${() => controller.interrupt(sessionID, runtime?.executionID).catch((error) => controller.notice(error?.message || String(error)))}
             ><span aria-hidden="true" class="composer-stop-button__glyph"></span></button>
@@ -340,7 +352,7 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
               title="Queue message · Tab"
               disabled=${unavailable || !hasContent || busy || !connected || imageUploads.blocked}
               onClick=${() => submit("queue")}
-            >Queue Msg</button>
+            ><${Icon} name="queue" size=${18} /></button>
           ` : html`
             <button
               class="primary composer-icon-action composer-send-button"
@@ -361,7 +373,7 @@ export function DraftComposer({ draftID, draft }) {
   const connected = useStore((state) => state.connection.current);
   const capabilities = useStore((state) => state.capabilities);
   const recentLocations = useStore((state) => state.recentLocations);
-  const overlayOpen = useStore((state) => Boolean(state.ui.inspector || state.ui.commandPaletteOpen || state.ui.settingsOpen));
+  const overlayOpen = useStore((state) => Boolean(state.ui.inspector || state.ui.commandPaletteOpen || state.ui.settingsOpen || state.ui.rewind));
   const value = draft || { text: "", location: recentLocations[0]?.directory || "", attachments: [] };
   const [busy, setBusy] = useState(false);
   const [cursorPosition, setCursorPosition] = useState(() => (value.text || "").length);
@@ -431,6 +443,11 @@ export function DraftComposer({ draftID, draft }) {
     if (busy || !store.getState().connection.current || imageUploads.isBlocked()) return;
     setBusy(true);
     try {
+      const command = value.attachments?.length ? null : shellCommand(value.text);
+      if (command) {
+        await controller.runDraftShell(draftID, command);
+        return;
+      }
       if (!(value.attachments || []).length && await executeSlash(value.text || "")) return;
       if (!store.getState().connection.current) return;
       await controller.submitDraft(draftID, { background });
@@ -463,8 +480,9 @@ export function DraftComposer({ draftID, draft }) {
       <textarea ref=${promptInput} class="composer-input composer-input--draft" rows=${8} autofocus value=${value.text || ""} placeholder=${"Describe the task…"} aria-autocomplete="list" aria-controls=${slashMenu.items.length || slashMenu.loading ? "slash-completion-menu" : undefined} aria-expanded=${Boolean(slashMenu.items.length || slashMenu.loading)} aria-activedescendant=${slashMenu.items[slashMenu.activeIndex] ? `slash-completion-menu-option-${slashMenu.activeIndex}` : undefined} onInput=${(event) => {
         update({ text: event.currentTarget.value });
         setCursorPosition(event.currentTarget.selectionStart ?? event.currentTarget.value.length);
-      }} onSelect=${(event) => setCursorPosition(event.currentTarget.selectionStart ?? event.currentTarget.value.length)} onPaste=${imageInput.onPaste} onKeyDown=${(event) => {
+      }} onSelect=${(event) => setCursorPosition(event.currentTarget.selectionStart ?? event.currentTarget.value.length)} onPaste=${(event) => pasteText(event, imageInput.onPaste, (text) => update({ text }))} onKeyDown=${(event) => {
         if (event.isComposing) return;
+        if (erasePaste(event, (text) => update({ text }))) return;
         if (handleSlashMenuKey(event, slashMenu, chooseSlash)) return;
         const key = event.key.toLowerCase();
         if (event.key === "Escape") {
@@ -521,13 +539,35 @@ export function DraftComposer({ draftID, draft }) {
 }
 
 function ImageButton({ disabled, fileInput }) {
-  return html`<button class="quiet-button" type="button" disabled=${disabled} onClick=${() => fileInput.current?.click()}>＋ Image</button>`;
+  return html`<button class="quiet-button composer-image-button" type="button" title="Attach images" aria-label="Attach images" disabled=${disabled} onClick=${() => fileInput.current?.click()}><${Icon} name="image" size=${18} /></button>`;
 }
 
 function SendArrow() {
   return html`<svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20">
     <path d="M12 19V5M6.5 10.5 12 5l5.5 5.5" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"></path>
   </svg>`;
+}
+
+/** Images go to the attachments. A long text goes in as a label. */
+function pasteText(event, pasteImages, apply) {
+  pasteImages(event);
+  if (event.defaultPrevented) return;
+  const label = foldPaste((event.clipboardData?.getData("text/plain") || "").replace(/\r\n?/g, "\n"));
+  if (!label) return;
+  event.preventDefault();
+  insertTextareaText(event.currentTarget, label, apply);
+}
+
+function erasePaste(event, apply) {
+  if (event.key !== "Backspace" || event.metaKey || event.ctrlKey || event.altKey) return false;
+  const input = event.currentTarget;
+  if (input.selectionStart !== input.selectionEnd) return false;
+  const length = pasteLabelLength(input.value.slice(0, input.selectionStart));
+  if (!length) return false;
+  event.preventDefault();
+  input.setSelectionRange(input.selectionStart - length, input.selectionStart);
+  insertTextareaText(input, "", apply);
+  return true;
 }
 
 function insertTextareaText(textarea, insertion, apply) {

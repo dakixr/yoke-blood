@@ -1,8 +1,8 @@
 namespace daemon
 
-priv const BUILD: str = "byoke-0.13.1"
+priv const BUILD: str = "byoke-0.14.0"
 priv const FEATURES: str = """
-    {"protocolVersion":"3","features":{"globalEvents":true,"promptAdmission":true,"inputLifecycle":true,"steering":true,"queueEditor":true,"sessionTree":true,"toolInspector":true,"processInspector":true,"pty":false,"permissions":true,"questions":true,"mcp":true,"skills":true,"images":true,"sessionArchive":true,"sessionTitleRegeneration":true,"delegation":true,"coldCompaction":true,"inlineHTML":true},"limits":{"maxPromptBytes":1048576,"maxAttachmentBytes":20971520,"historyPageMax":200}}
+    {"protocolVersion":"3","features":{"globalEvents":true,"promptAdmission":true,"inputLifecycle":true,"steering":true,"userShell":true,"fileMentions":true,"queueEditor":true,"sessionTree":true,"toolInspector":true,"processInspector":true,"pty":false,"permissions":true,"questions":true,"mcp":true,"skills":true,"images":true,"sessionArchive":true,"sessionTitleRegeneration":true,"delegation":true,"coldCompaction":true,"inlineHTML":true},"limits":{"maxPromptBytes":1048576,"maxAttachmentBytes":20971520,"historyPageMax":200}}
     """
 priv fn leases(s: Server) -> Vec<str> {
     let list: Vec<str> = []
@@ -30,7 +30,7 @@ priv fn route(mut s: Server,mut db: store.Store,r: Request) -> Response needs { 
     if r.path=="process" || r.path.starts_with("process/") { return processes(mut s,r)? }
     let method = "${r.method} ${r.path}"
     match method {
-        "GET health" => return data(yoke.Obj.new().bool("healthy",true).str("version","0.13.1").str("protocolVersion","3").str("buildID",BUILD).done()),
+        "GET health" => return data(yoke.Obj.new().bool("healthy",true).str("version","0.14.0").str("protocolVersion","3").str("buildID",BUILD).done()),
         "GET openapi.json" => return Response {body:SCHEMA.clone()},
         "GET daemon/identity" => {
             let nonce = param(r,"nonce")
@@ -72,6 +72,7 @@ priv fn route(mut s: Server,mut db: store.Store,r: Request) -> Response needs { 
         },
         "GET settings/global" | "PUT settings/global" => return global_settings(s,r),
         "GET fs/reference" | "POST fs/open" => return file_reference(s,r),
+        "GET fs/files" => return start_listing(mut s,r),
         "GET fs/list" | "GET fs/find" | "GET fs/read" => return files(s,r),
         "GET location" | "GET provider" | "GET model" | "GET location/browse" => return catalog(s,r),
         "GET command" => return data(COMMANDS),

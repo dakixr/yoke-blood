@@ -179,6 +179,11 @@ pub fn Editor.down(mut e: Editor) {
     e.cursor = end + 1 + cut(e.text[end + 1..line_end(e.text, end + 1)], column).len()
 }
 
+/// Whether moving down would do nothing: the last line of the newest prompt.
+pub fn Editor.at_bottom(e: Editor) -> bool {
+    line_end(e.text, e.cursor) == e.text.len() && (e.entries.len() == 0 || e.entry + 1 >= e.entries.len())
+}
+
 priv fn switch_entry(mut e: Editor, to: u64) {
     e.entries[e.entry] = e.text.clone()
     e.entry = to

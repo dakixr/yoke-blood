@@ -35,6 +35,9 @@ priv struct Session {
     features: std.json.Value = .Null
     compacting: bool = false
     queue_dirty: bool = false
+    tasks: Tasks = Tasks {}
+    /// Commentary of this turn that is on screen. It can be announced twice.
+    said: Vec<str> = []
 }
 
 priv fn client(s: Session) -> str {
@@ -183,7 +186,7 @@ priv fn add_message(mut t: Transcript,v: std.json.Value) {
         return
     }
     if kind != "assistant" && kind != "user" { return }
-    let m = cli.Message { kind: if kind == "user" { .User } else if field(v,"phase") == "commentary" { .Commentary } else { .Assistant } }
+    let m = cli.Message { id: field(v,"id"), kind: if kind == "user" { .User } else if field(v,"phase") == "commentary" || (field(v,"phase") == "" && rows(get(v,"toolCalls")).len() > 0) { .Commentary } else { .Assistant } }
     for p in rows(get(v,"content")) {
         if field(p,"type") == "text" { m.text.push(field(p,"text")) }
     }
@@ -233,6 +236,7 @@ priv fn sync(mut s: Session,opening: Option<cli.Opening>) needs { Needs } fails 
         }
         refresh(mut s)?
     }
+    s.tasks.dirty = true
     snapshot(mut s)?
     human(mut s)?
 }

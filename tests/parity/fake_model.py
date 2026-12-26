@@ -4,8 +4,8 @@
 
 A scenario is a list of replies, served in order; the last one repeats. It may
 also be {"model": ID, "replies": [...]} to run another model than the default.
-Each reply is {"text": str} or {"calls": [[name, arguments], ...]}, with
-optional "chunks" (pieces the text is streamed in) and "delay" (seconds
+Each reply is {"text": str} or {"calls": [[name, arguments], ...]}, or both
+for a comment before the calls, with optional "chunks" (pieces the text is streamed in) and "delay" (seconds
 between pieces). Prints the port once it is listening.
 
 In call arguments, "$session0" stands for the first process session ID seen in
@@ -89,6 +89,8 @@ def main() -> None:
             finish = "stop"
             if "calls" in reply:
                 finish = "tool_calls"
+                if "text" in reply:
+                    self.event({"choices": [{"index": 0, "delta": {"content": reply["text"]}}]})
                 calls = [
                     {
                         "index": i,

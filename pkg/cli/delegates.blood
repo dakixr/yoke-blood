@@ -1,0 +1,74 @@
+/// The running delegates of this session, one row each above the status line.
+namespace cli
+
+@derive(Eq, Show) pub struct Delegate {
+    /// Its session.
+    id: str
+    title: str
+    /// The tool it runs now, or empty with `activity`.
+    tool: str = ""
+    arguments: str = ""
+    activity: str = ""
+    /// It waits for an answer or a permission.
+    waiting: bool = false
+    /// When it started, on the UI's clock.
+    started: u64 = 0
+}
+
+pub struct DelegateRows { list: Vec<Delegate> = [], priv at: Option<u64> = .None }
+
+priv const DELEGATE_ROWS: u64 = 5
+
+pub enum DelegateKey { Unused, Used, Open(str) }
+
+pub fn DelegateRows.set(mut d: DelegateRows, list: Vec<Delegate>) {
+    let chosen: str = match d.at { .Some(i) => if i < d.list.len() { d.list[i].id.clone() } else { "" }, .None => "" }
+    d.list = list.clone()
+    d.at = if chosen.len() > 0 { d.list.find_index({ x => x.id == chosen }) } else { .None }
+}
+
+pub fn DelegateRows.enter(mut d: DelegateRows) { if d.list.len() > 0 { d.at = .Some(0) } }
+
+/// Keys while a row is selected. One that is not for the rows gives the prompt back.
+pub fn DelegateRows.press(mut d: DelegateRows, key: str) -> DelegateKey {
+    let .Some(i) = d.at else { return .Unused }
+    let k: view str = key[0..key.len()]
+    match k {
+        "up" => { d.at = if i == 0 { .None } else { .Some(i - 1) } },
+        "down" => { d.at = .Some(std.num.min(i + 1, d.list.len() - 1)) },
+        "escape" => { d.at = .None },
+        "enter" => {
+            d.at = .None
+            return .Open(d.list[i].id.clone())
+        },
+        _ => {
+            d.at = .None
+            return .Unused
+        },
+    }
+    .Used
+}
+
+pub fn DelegateRows.view(d: DelegateRows, width: u64, now: u64) -> Vec<Text> {
+    let out: Vec<Text> = []
+    let top = match d.at { .Some(i) => i.saturating_sub(DELEGATE_ROWS - 1), .None => 0 }
+    let end = std.num.min(top + DELEGATE_ROWS, d.list.len())
+    for i in top..end {
+        let x = d.list[i]
+        let on = d.at == .Some(i)
+        let time = " ${duration_text(now.saturating_sub(x.started) / 1_000_000)}${if on { " · Enter opens" } else { "" }} "
+        let row = Text {}
+        row.push(if on { " › " } else { " ↳ " }, Style { fg: ACCENT })
+        row.push(shorten(x.title, 48), Style { fg: ACCENT })
+        let step = if x.waiting { "needs an answer" } else if x.tool.len() > 0 {
+            let v = tool_view(x.tool, x.arguments)
+            if v.target.len() > 0 { "${v.name} ${v.target}" } else { v.name }
+        } else { x.activity.clone() }
+        if step.len() > 0 { row.push(" · $step", Style { fg: if x.waiting { AMBER } else { GREY } }) }
+        row = row.fit(width.saturating_sub(cells(time)))
+        row.push(time, Style { fg: GREY })
+        out.push(if on { row.fit(width).under(Style { attrs: BOLD }) } else { row.fit(width) })
+    }
+    if d.list.len() > DELEGATE_ROWS { out.push(styled("   $end of ${d.list.len()} delegates", Style { fg: GREY }).fit(width)) }
+    out
+}

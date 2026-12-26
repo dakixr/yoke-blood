@@ -172,7 +172,7 @@ priv fn inspect(mut s: Server,mut db: store.Store,id: str,r: Request,route: str,
         },
         _ => (),
     }
-    if runtime(s,id).input!="" { return problem(409,"session_busy") }
+    if runtime(s,id).input!="" || running_shell(runtime(s,id)) { return problem(409,"session_busy") }
     if (yoke.opt_u64(r.body,"expectedRevision") ?? return bad())!=session.info.tree_rev { return problem(409,"tree_revision_conflict") }
     let result: str = ""
     if route=="POST tree/navigate" {

@@ -11,6 +11,8 @@ import { workspaceUnavailable } from "../state/workspace/status.js";
 import { WorkspaceNotice } from "./workspace-notice.js";
 import { DelegatesButton } from "./delegation.js";
 import { delegateTitle, firstTitle } from "./delegation-logic.js";
+import { DelegateRows } from "./delegate-rows.js";
+import { Icon } from "../components/icons.js";
 import { ConnectionDot } from "../components/connection-dot.js";
 
 export function MainView({ showConnectionBrand = false } = {}) {
@@ -51,6 +53,7 @@ function SessionView({ showConnectionBrand = false } = {}) {
     <div class="session-bottom">
       <div class="session-bottom__inner">
         <${HumanInput} sessionID=${sessionID} permissions=${data?.permissions || []} questions=${data?.questions || []} />
+        <${DelegateRows} key=${`delegates:${sessionID}`} sessionID=${sessionID} />
         <${QueueEditor} sessionID=${sessionID} queue=${data?.queue} unavailable=${Boolean(workspaceUnavailable(session, runtime))} />
         <${SessionComposer} key=${sessionID} sessionID=${sessionID} session=${session} runtime=${runtime} data=${data} attentionCount=${attentionCount} />
       </div>
@@ -96,15 +99,15 @@ function SessionHeader({ session, runtime, attentionCount = 0, showConnectionBra
     </div>
     <div class="session-header__actions">
       <${DelegatesButton} key=${session.id} sessionID=${session.id} />
-      <button class="header-action desktop-session-action" disabled=${!connected} onClick=${rename}>Rename</button>
-      <button class="header-action desktop-session-action" disabled=${!connected} onClick=${() => controller.patchSession(session.id, { pinned: !session.pinned }).catch((error) => controller.notice(error?.message || String(error)))}>${session.pinned ? "Unpin" : "Pin"}</button>
+      <button class="header-action desktop-session-action" title="Rename session" aria-label="Rename" disabled=${!connected} onClick=${rename}><${Icon} name="pencil" /></button>
+      <button class=${`header-action desktop-session-action ${session.pinned ? "is-on" : ""}`} title=${session.pinned ? "Unpin session" : "Pin session"} aria-label=${session.pinned ? "Unpin" : "Pin"} disabled=${!connected} onClick=${() => controller.patchSession(session.id, { pinned: !session.pinned }).catch((error) => controller.notice(error?.message || String(error)))}><${Icon} name="pin" /></button>
       <${InspectMenu} capabilities=${capabilities} inspector=${inspector} />
-      <button class="header-action desktop-session-action" disabled=${unavailable || !connected || Boolean(busy) || compacting} onClick=${compact}>
-        ${compacting ? html`<span class="pending-spinner" aria-hidden="true"></span>` : null}<span>${compacting ? "Compacting" : "Compact"}</span>
+      <button class="header-action desktop-session-action" title=${compacting ? "Compacting the conversation" : "Compact the conversation"} aria-label=${compacting ? "Compacting" : "Compact"} disabled=${unavailable || !connected || Boolean(busy) || compacting} onClick=${compact}>
+        ${compacting ? html`<span class="pending-spinner" aria-hidden="true"></span>` : html`<${Icon} name="compact" />`}
       </button>
-      ${capabilities?.features?.sessionArchive ? html`<button class="header-action desktop-session-action" title=${session.archivedAt ? "Unsettle session" : "Settle session"} disabled=${settleDisabled} onClick=${archive}>${session.archivedAt ? "Unsettle" : "Settle"}</button>` : null}
+      ${capabilities?.features?.sessionArchive ? html`<button class="header-action desktop-session-action" title=${session.archivedAt ? "Unsettle session" : "Settle session"} aria-label=${session.archivedAt ? "Unsettle" : "Settle"} disabled=${settleDisabled} onClick=${archive}><${Icon} name=${session.archivedAt ? "unsettle" : "settle"} /></button>` : null}
       <details class="session-more-menu">
-        <summary class="header-action">More ▾</summary>
+        <summary class="header-action" title="More" aria-label="More"><${Icon} name="more" /></summary>
         <div class="session-more-menu__popup">
           <button disabled=${!connected} onClick=${() => closeDetailsAnd(rename)}>Rename</button>
           <button disabled=${!connected} onClick=${() => closeDetailsAnd(() => controller.patchSession(session.id, { pinned: !session.pinned }).catch((error) => controller.notice(error?.message || String(error))))}>${session.pinned ? "Unpin" : "Pin"}</button>
@@ -147,6 +150,7 @@ function InspectMenu({ capabilities, inspector }) {
     };
     const closeOnEscape = (event) => {
       if (event.key !== "Escape" || !detailsRef.current?.open) return;
+      event.preventDefault();
       detailsRef.current.open = false;
       detailsRef.current.querySelector("summary")?.focus();
     };
@@ -163,8 +167,8 @@ function InspectMenu({ capabilities, inspector }) {
     void controller.openInspector(mode);
   };
   return html`<details ref=${detailsRef} class="inspect-menu">
-    <summary data-inspector-opener class=${`header-action ${inspector ? "is-active" : ""}`}>
-      <span>${inspector ? `Inspect · ${inspectorLabel(inspector.mode)}` : "Inspect"}</span>
+    <summary data-inspector-opener class=${`header-action ${inspector ? "is-active" : ""}`} title=${inspector ? `Inspect · ${inspectorLabel(inspector.mode)}` : "Inspect"} aria-label="Inspect">
+      <${Icon} name="inspect" />
       <span class="menu-caret" aria-hidden="true"></span>
     </summary>
     <div class="inspect-menu__popup">

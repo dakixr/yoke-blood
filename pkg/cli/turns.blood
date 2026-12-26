@@ -1,7 +1,7 @@
 /// What backend events do to the UI: turns, output, and answers to requests.
 namespace cli
 
-pub fn Ui.on(mut u: Ui, e: Event, now: u64) needs { Backend } {
+pub fn Ui.on(mut u: Ui, e: Event, now: u64) needs { Backend, std.sys.Fs } {
     match e {
         .View(v) => on_view(mut u, v, now),
         .Session(s) => { u.session = s.clone() },
@@ -27,6 +27,14 @@ pub fn Ui.on(mut u: Ui, e: Event, now: u64) needs { Backend } {
         },
         .RequestClosed { id } => close_request(mut u, id),
         .Skills(list) => { u.skills = list.clone() },
+        .Files(list) => {
+            u.files = list.clone()
+            if u.mode == .Prompt && file_token(u.editor.before().to_owned()).is_some() {
+                u.completion = complete_files(u)
+            }
+        },
+        .Delegates(list) => u.delegates.set(list),
+        .ShellEnded { command, output, status } => shell_ended(mut u, command, output, status),
         .Notice(s) => u.note(s),
         .Warning(s) => u.say(.Warning(s.clone())),
         .Connected(up) => {
@@ -51,7 +59,7 @@ priv fn on_view(mut u: Ui, v: View, now: u64) {
 priv fn observe(mut u: Ui, input: str, prompt: str, now: u64) {
     if u.local.contains(input) { return }
     u.turn = Turn { input: input.clone(), running: true, started: now, number: u.turn.number + 1 }
-    if prompt.len() > 0 { u.say(.User(prompt.clone())) }
+    if prompt.len() > 0 { u.say(.User(u.pastes.collapse(prompt))) }
 }
 
 priv fn switch_turn(mut u: Ui, input: str, now: u64) {
@@ -72,6 +80,10 @@ priv fn on_opened(mut u: Ui, session: SessionInfo, messages: Vec<Message>, image
     u.turn = Turn { number: u.turn.number }
     u.calls = []
     u.cold = .None
+    u.files_at = 0
+    u.files = []
+    u.delegates = DelegateRows {}
+    u.shell = ""
     u.flash_until = 0
     u.compacting = false
     u.navigating = false
@@ -89,18 +101,26 @@ priv fn on_opened(mut u: Ui, session: SessionInfo, messages: Vec<Message>, image
     }
 }
 
-priv fn tool_text(mut u: Ui, text: str, failed: bool) {
+priv fn tool_text(mut u: Ui, text: str, failed: bool) { tool_block(mut u, .Tool { text: text.clone(), failed }) }
+
+/// A blank line goes above each run of tool lines. Commentary brings its own.
+priv fn tool_block(mut u: Ui, b: Block) {
     if !u.turn.said_tools { u.say(.Tool { text: "", failed: false }) }
     u.turn.said_tools = true
-    u.say(.Tool { text: text.clone(), failed })
+    u.say(b)
 }
 
 priv fn on_progress(mut u: Ui, e: TurnEvent) {
     match e {
         .ModelStarted | .ModelEnded => {},
-        .Commentary(s) => { if s.trim().len() > 0 { u.say(.Agent(s.trim())) } },
+        .Commentary(s) => {
+            if s.trim().len() > 0 {
+                u.say(.Agent(s.trim()))
+                u.turn.said_tools = true
+            }
+        },
         .ToolStarted { id, name, arguments } => {
-            tool_text(mut u, tool_line(name, arguments), false)
+            tool_block(mut u, call_block(name, arguments))
             u.turn.tools += 1
             u.calls.push(ToolCall { id: id.clone(), name: name.clone(), arguments: arguments.clone() })
         },
@@ -113,7 +133,11 @@ priv fn on_progress(mut u: Ui, e: TurnEvent) {
                 c.status = if ok { .Ok } else { .Failed }
                 c.result = result.clone()
             }
-            if !ok { tool_text(mut u, tool_error_line(result), true) }
+            if !ok {
+                let name: str = ""
+                for c in u.calls { if c.id == id { name = c.name.clone() } }
+                tool_block(mut u, failure_block(name, result))
+            }
         },
         .ContextUsed(c) => { u.session.usage = .Some(c) },
         .ProviderRetry { text, .. } => u.say(.Warning(text.clone())),
@@ -162,6 +186,10 @@ priv fn summarize(mut u: Ui, now: u64, always: bool) {
 
 /// Stops the turn on screen. What it still sends is dropped.
 pub fn Ui.stop_turn(mut u: Ui, now: u64) -> bool needs { Backend } {
+    if u.shell.len() > 0 {
+        Backend.send(.StopShell)
+        return true
+    }
     if !u.busy() { return false }
     let input: str = if u.view.input.len() > 0 { u.view.input.clone() } else { u.turn.input.clone() }
     if input.len() == 0 || u.fenced.contains(input) { return false }
@@ -203,7 +231,7 @@ pub fn Ui.submit(mut u: Ui, text: str, queue: bool, now: u64) needs { Backend } 
     }
     // A running turn warms the cache again, so a choice only counts for an idle session.
     let cold: Option<ColdChoice> = if busy { .None } else { std.mem.replace(mut u.cold, .None) }
-    Backend.send(.Submit { id, text: text.clone(), images, delivery: if steer { .Steer } else { .Queue }, cold })
+    Backend.send(.Submit { id, text: u.pastes.expand(text), images, delivery: if steer { .Steer } else { .Queue }, cold })
 }
 
 priv fn close_request(mut u: Ui, id: str) {
@@ -228,4 +256,8 @@ priv fn next_request(mut u: Ui) {
 pub fn Ui.open_menu(mut u: Ui, m: Menu) {
     u.menu = m.clone()
     u.mode = .Menu
+}
+
+priv fn complete_files(u: Ui) -> Option<Completion> needs { std.sys.Fs } {
+    complete_text(u.editor.before().to_owned(), Sources { files: u.files.clone(), root: u.session.root.clone() })
 }

@@ -8,11 +8,18 @@ pub fn Ui.run_line(mut u: Ui, line: str, queue: bool, now: u64) needs { Backend,
         u.leave(now, .WhenIdle { until: 0 })
         return
     }
+    if line.starts_with("!") && trim_text(line[1..].clone()).len() > 0 {
+        run_shell(mut u, trim_text(line[1..].clone()))
+        return
+    }
     let .Some(found) = find_slash(line) else {
         u.submit(line, queue, now)
         return
     }
     let (c, rest) = found
+    let used: Vec<str> = [c.name.clone()]
+    for r in u.recent { if r != c.name && used.len() < 5 { used.push(r.clone()) } }
+    u.recent = used
     if c.changes_session && u.busy() {
         u.note("Finish or stop the active turn before using /new or /fork.")
     } else if u.setup.basic && !c.in_basic {
@@ -34,6 +41,24 @@ pub fn Ui.run_line(mut u: Ui, line: str, queue: bool, now: u64) needs { Backend,
     }
 }
 
+/// Runs `command` outside a turn. The model reads the output with the next prompt.
+priv fn run_shell(mut u: Ui, command: str) needs { Backend } {
+    if u.stoppable() {
+        u.note("Finish or stop the active turn before running a command.")
+        return
+    }
+    u.shell = command.clone()
+    u.say(.User("! $command"))
+    Backend.send(.Shell { command: u.pastes.expand(command) })
+}
+
+priv fn shell_ended(mut u: Ui, command: str, output: str, status: str) {
+    // Another client may have run it.
+    if u.shell.len() == 0 { u.say(.User("! $command")) }
+    u.shell = ""
+    u.blocks.append_move(output_blocks(output, status))
+}
+
 priv fn run_slash(mut u: Ui, id: Slash, rest: str) needs { Backend, std.sys.Fs } {
     match id {
         .Coordinate => {},
@@ -50,6 +75,7 @@ priv fn run_slash(mut u: Ui, id: Slash, rest: str) needs { Backend, std.sys.Fs }
         .Title => Backend.send(.SetTitle { title: rest.clone() }),
         .RegenerateTitle => Backend.send(.RegenerateTitle),
         .Tree => u.load(.Tree { at: "" }, .Tree),
+        .Rewind => { if u.stoppable() { u.note("Stop the current turn before going back.") } else { u.load(.Rewind, .Transcript) } },
         .Model => { if rest.len() > 0 { u.note("Usage: /model") } else { u.load(.Models, .Models) } },
         .Tools => u.load(.Tools, .Tools),
         .Mcp => u.load(.Mcp { open: rest.clone() }, .Mcp { tools: false }),

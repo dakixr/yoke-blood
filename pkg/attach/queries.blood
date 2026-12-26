@@ -105,6 +105,7 @@ priv fn query(s: Session,q: cli.Query) -> cli.Event needs { Socket } fails { Err
             }
             .Skills(list)
         },
+        .Files => .Files(yoke.str_list(get_data(s.ep,"/fs/files?directory=${escape(s.root)}")?,"files")),
         .Tools => {
             let list: Vec<cli.Tool> = []
             for v in rows(get_data(s.ep,"/tool?sessionID=$id")?) {
@@ -122,6 +123,7 @@ priv fn query(s: Session,q: cli.Query) -> cli.Event needs { Socket } fails { Err
             }
             .Tree(list)
         },
+        .Transcript => .Transcript(transcript(s)?.messages),
         .Info => info_lines(s)?,
         .ToolCalls => calls(s)?,
         .Processes => {

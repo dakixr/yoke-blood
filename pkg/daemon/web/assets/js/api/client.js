@@ -240,6 +240,8 @@ export class ByokeApi {
   fsFind(directory, query, type = "file", limit = 50) {
     return this.request(`/api/v1/fs/find${queryString({ directory, query, type, limit })}`);
   }
+  files(directory) { return this.request(`/api/v1/fs/files${queryString({ directory })}`); }
+  shell(id, command) { return this.json(`/api/v1/session/${encodeURIComponent(id)}/shell`, "POST", { command }); }
   fsRead(directory, path) {
     return this.request(`/api/v1/fs/read${queryString({ directory, path })}`);
   }

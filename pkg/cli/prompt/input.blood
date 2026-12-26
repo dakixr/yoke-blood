@@ -4,9 +4,13 @@ namespace cli
 pub enum Signal {
     Pressed(Press),
     Resized { cols: u64, rows: u64 },
+    Pointed(Mouse),
     /// Where the terminal says its cursor is, counted from 0.
     CursorAt { row: u64 },
 }
+
+/// `row` counts from 0. The wheel has no button.
+@derive(Copy, Eq) pub enum Mouse { Click { row: u64 }, WheelUp, WheelDown }
 
 priv const PASTE_OPEN: str = "\x1b[200~"
 priv const PASTE_CLOSE: str = "\x1b[201~"
@@ -132,6 +136,7 @@ priv fn push_events(mut k: Keyboard, bytes: [u8], report: bool, now: u64, mut ou
             .Key { code, mods, kind, .. } => {
                 if kind != terminal.KEY_RELEASE { out.push(.Pressed(press_of(code, mods))) }
             },
+            .Mouse { kind, button, row, .. } => { if mouse_of(kind, button, row.to_u64()) is .Some(m) { out.push(.Pointed(m)) } },
             .Resize { cols, rows, .. } => out.push(.Resized { cols: cols.to_u64(), rows: rows.to_u64() }),
             .Unknown { span } => {
                 let from = span.off.to_u64()
@@ -155,4 +160,11 @@ priv fn cursor_row(b: [u8]) -> Option<u64> {
         i += 1
     }
     if n == 0 { .None } else { .Some(n - 1) }
+}
+
+priv fn mouse_of(kind: u8, button: u8, row: u64) -> Option<Mouse> {
+    if kind == terminal.MOUSE_PRESS && button == 0 { return .Some(.Click { row }) }
+    if kind == terminal.MOUSE_SCROLL_UP { return .Some(.WheelUp) }
+    if kind == terminal.MOUSE_SCROLL_DOWN { return .Some(.WheelDown) }
+    .None
 }

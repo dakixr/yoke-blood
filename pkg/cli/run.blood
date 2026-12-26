@@ -4,13 +4,16 @@ namespace cli
 priv const TICK_NS: u64 = 200_000_000
 /// How long output may wait so that a burst of it is drawn once.
 priv const GATHER_NS: u64 = 25_000_000
+/// Dragging a window edge changes its size many times. The output is printed again once.
+priv const RESIZE_NS: u64 = 80_000_000
+priv const FRAME_NS: u64 = 16_000_000
 priv const PROCESS_NS: u64 = 500_000_000
 priv const READ_MAX: u64 = 65_536
 /// Slot of the terminal's exit cleanup that `terminal.Host` uses for inline screens.
 priv const EXIT_SLOT: i32 = 4
 /// Written if the program dies: leave the other screen and go below everything, so the reason
 /// for the crash stays readable.
-priv const CRASH_CODES: str = "\x1b[?1049l\x1b[0m\x1b[999;1H\r\n\x1b]2;\x07"
+priv const CRASH_CODES: str = "\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[0m\x1b[999;1H\r\n\x1b]2;\x07"
 
 /// Runs the UI until the user leaves. The answer is the exit status.
 pub fn run_ui(setup: Setup) -> u8 needs {
@@ -33,7 +36,7 @@ pub fn run_ui(setup: Setup) -> u8 needs {
 
 priv fn earlier(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }
 
-priv fn take_events(mut u: Ui, now: u64) -> bool needs { Backend } {
+priv fn take_events(mut u: Ui, now: u64) -> bool needs { Backend, std.sys.Fs } {
     let events = Backend.poll()
     for e in events { u.on(e, now) }
     events.len() > 0
@@ -60,6 +63,7 @@ priv fn run_screen(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
     let tick_at: u64 = 0
     let list_at: u64 = 0
     let lost = false
+    let pointing = false
     while !lost {
         let now = std.perf.now_ns()
         if take_events(mut u, now) {
@@ -67,7 +71,7 @@ priv fn run_screen(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
             if draw_at == 0 { draw_at = now + GATHER_NS }
         }
         if u.done(now) { break }
-        if u.busy() {
+        if u.busy() || u.delegates.list.len() > 0 {
             if tick_at == 0 { tick_at = now + TICK_NS }
             if now >= tick_at {
                 u.tick += 1
@@ -78,10 +82,40 @@ priv fn run_screen(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
         } else {
             tick_at = 0
         }
+        if u.mode == .Rewind {
+            u.advance(now)
+            if u.animating() || u.mode != .Rewind {
+                dirty = true
+                if draw_at == 0 { draw_at = now }
+            }
+        }
+        // Only while there is something to point at, so the terminal keeps its own selection.
+        if pointing != (u.mode == .Rewind) {
+            pointing = !pointing
+            let _ = host.write(if pointing { "\x1b[?1000h\x1b[?1006h" } else { "\x1b[?1000l\x1b[?1006l" })
+        }
         let watching = u.mode == .Panes && u.panes.kind == .Processes
         if watching && now >= list_at {
             Backend.send(.Load(.Processes))
             list_at = now + PROCESS_NS
+        }
+        if u.outside {
+            u.outside = false
+            out.clear()
+            p.step_aside(mut out)
+            out.push_str("\x1b[?2004l")
+            let _ = host.write(out.view_of())
+            match edit_outside(u.pastes.expand(u.editor.text().to_owned())) {
+                .Ok(s) => u.editor.set(u.pastes.fold(s)),
+                .Err(why) => u.note(why),
+            }
+            let _ = host.write("\x1b[?2004h")
+            let s = host.size()
+            out.clear()
+            p.reset(s.ws_col.to_u64(), s.ws_row.to_u64(), mut out)
+            let _ = host.write(out.view_of())
+            dirty = true
+            draw_at = 0
         }
         if dirty && now >= draw_at {
             out.clear()
@@ -93,6 +127,7 @@ priv fn run_screen(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
         }
         let until = earlier(keys.deadline(), if dirty { draw_at } else { 0 })
         until = earlier(until, tick_at)
+        if u.animating() { until = earlier(until, now + FRAME_NS) }
         if u.flash_until > 0 { until = earlier(until, u.flash_until) }
         if u.chord.len() > 0 { until = earlier(until, u.chord_until) }
         // The toolbar says so as soon as the cache expires.
@@ -114,7 +149,7 @@ priv fn run_screen(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
             p.reset(s.ws_col.to_u64(), s.ws_row.to_u64(), mut out)
             let _ = host.write(out.view_of())
             dirty = true
-            draw_at = 0
+            draw_at = std.perf.now_ns() + RESIZE_NS
         }
         let signals: Vec<Signal> = []
         if ready & terminal.WAIT_INPUT != 0 {
@@ -143,8 +178,13 @@ priv fn run_screen(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
                         p.reset(cols, rows, mut out)
                         let _ = host.write(out.view_of())
                         dirty = true
-                        draw_at = 0
+                        draw_at = std.perf.now_ns() + RESIZE_NS
                     }
+                },
+                .Pointed(m) => {
+                    u.mouse(m, then)
+                    dirty = true
+                    draw_at = 0
                 },
                 .CursorAt { row } => {
                     if p.cursor_at(row) {
@@ -157,6 +197,7 @@ priv fn run_screen(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
     }
     if lost { u.leave(std.perf.now_ns(), .Now) }
     out.clear()
+    if pointing { out.push_str("\x1b[?1000l\x1b[?1006l") }
     p.finish(mut u, mut out)
     out.push_str("\x1b]2;\x07")
     let _ = host.write(out.view_of())
