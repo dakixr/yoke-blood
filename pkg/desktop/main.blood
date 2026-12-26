@@ -1,8 +1,8 @@
-/// Byoke uses a single native window. Only explicit actions create or mutate sessions.
+/// byoke uses a single native window. Only explicit actions create or mutate sessions.
 namespace desktop
 
 priv enum Msg {
-    Tick, Refresh, Theme, New, Browse, Create, Folder(str), Search(str), Open(str),
+    ChooseTheme(str), Project(str), Image, ClearImages, Recover, Tick, Typed, Peek, Settle(str), Link(str), Refresh, New, Browse, Folder(str), Search(str), Open(str),
     Draft(str), Send, Stop, TogglePanel(str), Tool(u64), Model(u64), Effort(str),
     Delegate, Cancel(str), Result(str), Cold, Pin, Rename(str), SaveTitle, Compact,
     Permission(str, bool), Older, Latest, Copy(str), Reveal, Close, Archive, Fork, Web, Post, Peer(str),
@@ -26,17 +26,44 @@ priv struct State {
     error: str = ""
     copy: str = ""
     expanded: u64 = 0
-    count: u64 = 8
+    count: u64 = 16
+    /// Changes when the user asks for older messages, so the scroll starts at the top again.
+    page: u64 = 0
+    metrics: Metrics = Metrics {}
+    branches: Map<str,str> = Map.new()
+    /// The row under the pointer, and the row whose details are open.
+    hovered: str = ""
+    peek: str = ""
+    peek_y: f32 = 0.0
+    /// Height the hosted editor needs, and whether a window hosts it.
+    editor: f32 = 0.0
+    hosted: bool = false
+    wake: i32 = -1
+    focus: bool = true
+    /// Scroll to the newest message on the next turn, and where that left the view.
+    follow: bool = true
+    bottom: f32 = 0.0
+    landing: bool = false
+    seen: u64 = 0
     tick: u64 = 0
-    light: bool = false
+    theme: str = "byoke dark"
+    project: str = ""
+    projects: bool = false
+    images: Vec<str> = []
+    attachments: Map<str,Vec<str>> = Map.new()
+    report: Vec<nativeclient.Section> = []
+    catalog: str = ""
 }
 
 priv bundle Needs = { std.sys.Env, std.sys.Fs, nativeclient.Socket, ui.desktop.Host }
 
 priv fn set_session(mut s: State, move snap: nativeclient.Snapshot) {
     let old=s.data.session.id.clone()
-    if s.draft!="" { s.drafts.insert(old,s.draft.clone()) }
+    if s.draft!="" { s.drafts.insert(old.clone(),s.draft.clone()) }
+    if s.images.len()>0 { s.attachments.insert(old.clone(),std.mem.replace(mut s.images,[])) }
     s.data=move snap
+    s.images=s.attachments.remove(s.data.session.id) ?? []
+    s.report=[]
     s.draft=s.drafts.remove(s.data.session.id) ?? ""
     s.panel=""
     s.detail=""
@@ -44,7 +71,19 @@ priv fn set_session(mut s: State, move snap: nativeclient.Snapshot) {
     s.note=""
     s.mail=[]
     s.expanded=0
-    s.count=8
+    s.count=16
+    s.page=0
+    s.follow=true
+    s.bottom=0.0
+    s.focus=true
+}
+
+priv fn catalog(mut s: State) needs { Needs } fails { nativeclient.Error } {
+    let dir=s.data.session.directory
+    if dir!="" && s.catalog!=dir {
+        s.models=nativeclient.models(dir)?
+        s.catalog=dir.clone()
+    }
 }
 
 priv fn reload(mut s: State,list: bool) needs { Needs } fails { nativeclient.Error } {
@@ -53,7 +92,20 @@ priv fn reload(mut s: State,list: bool) needs { Needs } fails { nativeclient.Err
         s.searched=s.search.clone()
     }
     let id=s.data.session.id.clone()
-    if id!="" { s.data=nativeclient.snapshot(id,s.data)? }
+    if id!="" {
+        let before=s.data.messages.len()
+        nativeclient.refresh(mut s.data,id)?
+        // Keep what is on screen when messages arrive, within a bound on what is drawn.
+        if s.data.messages.len()>before { s.count=std.num.min(s.count+s.data.messages.len()-before,60) }
+    }
+    // One lookup per refresh keeps the window responsive with many projects.
+    for item in s.sessions {
+        if item.directory=="" || s.branches.contains(item.directory) { continue }
+        let name=nativeclient.branch(item.directory) catch { _ => "" }
+        s.branches.insert(item.directory.clone(),name)
+        break
+    }
+    catalog(mut s)?
     if id!="" && s.panel=="inbox" { s.mail=nativeclient.inbox(id)? }
 }
 
@@ -66,15 +118,51 @@ priv fn action(mut s: State, move msg: Msg) needs { Needs } fails { nativeclient
             reload(mut s,s.tick==0)?
             return
         }
-        .Refresh => {}
-        .Theme => {
-            s.light=!s.light
+        .Refresh => { if s.panel=="inspect" { s.report=nativeclient.inspect(id)? } }
+        .Project(dir) => {
+            if dir=="?" { s.projects=!s.projects }
+            else { s.project=dir; s.projects=false }
+            return
+        }
+        .Image => {
+            let paths=ui.desktop.open_files(ui.desktop.OpenFileOptions { title:.Some("Attach images"),prompt:.Some("Attach"),allows_multiple:true }) catch { _ => fail nativeclient.Error {text:"Could not open the image picker."} }
+            if paths is .Some(files) { s.images.append_move(files.clone()) }
+            return
+        }
+        .ClearImages => { s.images=[]; return }
+        .Recover => nativeclient.recover(id,s.data.recovery)?
+        .Typed => {
+            for event in nativeclient.typed() {
+                match event {
+                    .Edited(text) => s.draft=text.clone()
+                    .TooLong => fail nativeclient.Error {text:"Drafts can hold up to 1 MiB."}
+                    .Submit => action(mut s,if s.panel=="tasks" { .Delegate } else { .Send })?
+                    .Escape => action(mut s,.Close)?
+                    .New => action(mut s,.New)?
+                    .Palette => action(mut s,.TogglePanel("commands"))?
+                    .Refresh => action(mut s,.Refresh)?
+                }
+            }
+            return
+        }
+        .Peek => { s.peek=s.hovered.clone(); return }
+        .Settle(key) => {
+            nativeclient.archive(key,true)?
+            if key==id { set_session(mut s,nativeclient.Snapshot {}) }
+        }
+        .Link(url) => {
+            ui.desktop.open_url(url) catch { _ => fail nativeclient.Error {text:"Could not open the link."} }
+            return
+        }
+        .ChooseTheme(theme) => {
+            s.theme=theme
             let home=std.sys.Env.var("HOME") ?? return
-            std.sys.write_text("$home/.byoke/appearance",if s.light { "light" } else { "dark" }) catch { _ => fail nativeclient.Error {text:"Could not save your appearance preference."} }
+            std.sys.write_text("$home/.byoke/appearance",s.theme) catch { _ => fail nativeclient.Error {text:"Could not save your appearance preference."} }
             return
         }
         .New => {
             if info.directory!="" { s.folder=info.directory.clone() }
+            if s.project!="" { s.folder=s.project.clone() }
             set_session(mut s,nativeclient.Snapshot {})
             return
         }
@@ -85,48 +173,58 @@ priv fn action(mut s: State, move msg: Msg) needs { Needs } fails { nativeclient
             if paths is .Some(files) && files.len()>0 { s.folder=files[0].clone() }
             return
         }
-        .Create => {
-            let new_id=nativeclient.create(s.folder.trim())?
-            s.data.session.id=new_id.clone()
-            s.data=nativeclient.snapshot(new_id)?
-            s.panel=""
-        }
         .Folder(value) => { s.folder=value; return }
         .Search(value) => { s.search=value; return }
-        .Open(key) => { set_session(mut s,nativeclient.snapshot(key)?); return }
+        .Open(key) => { set_session(mut s,nativeclient.snapshot(key)?); catalog(mut s)?; return }
         .Draft(value) => {
             if s.panel=="inbox" { s.note=value } else { s.draft=value }
             return
         }
         .Send => {
-            if s.draft.trim()=="" { return }
+            if s.draft.trim()=="" && s.images.len()==0 { return }
             if id=="" {
-                let key=nativeclient.create(s.folder.trim())?
+                let key=nativeclient.create(s.folder.trim(),info)?
                 s.data.session.id=key
             }
-            nativeclient.send(s.data.session.id,s.draft)?
+            nativeclient.send(s.data.session.id,s.draft,s.images)?
+            s.images=[]
             s.draft=""
-            s.count=8
+            s.follow=true
+            s.focus=true
+            s.count=16
             s.panel=""
         }
         .Stop => { if id!="" { nativeclient.stop(id)? } }
         .TogglePanel(name) => {
             s.detail=""
+            s.report=[]
             if s.panel==name { s.panel=""; return }
+            if name=="inspect" { s.report=nativeclient.inspect(id)? }
             if name=="inbox" { s.mail=nativeclient.inbox(id)? }
-            if name=="models" { s.models=nativeclient.models(info.directory)? }
+            if name=="models" { s.models=nativeclient.models(if id=="" { s.folder.trim() } else { info.directory.clone() })? }
             if name=="options" { s.title=info.title.clone() }
             s.panel=name
             return
         }
-        .Close => { s.panel=""; s.detail=""; return }
+        .Close => { s.report=[]; s.projects=false; s.panel=""; s.detail=""; return }
         .Tool(index) => { s.expanded=if s.expanded==index+1 { 0 } else { index+1 }; return }
         .Model(index) => {
             let model=s.models.get_cloned(index) ?? return
+            if id=="" {
+                s.data.session.model=model.model.clone()
+                s.data.session.provider=model.provider.clone()
+                s.data.session.effort=model.default_effort.clone()
+                s.panel=""
+                return
+            }
             nativeclient.select(id,model)?
             s.panel=""
         }
-        .Effort(effort) => { nativeclient.select(id,nativeclient.Model {provider:info.provider,model:info.model},effort)?; s.panel="" }
+        .Effort(effort) => {
+            s.panel=""
+            if id=="" { s.data.session.effort=effort; return }
+            nativeclient.select(id,nativeclient.Model {provider:info.provider,model:info.model},effort)?
+        }
         .Delegate => {
             if s.draft.trim()=="" { return }
             let _=nativeclient.delegate(id,s.draft)?
@@ -147,9 +245,10 @@ priv fn action(mut s: State, move msg: Msg) needs { Needs } fails { nativeclient
                 s.expanded=0
             }
             s.count=std.num.min(s.count+12,s.data.messages.len())
+            s.page+=1
             return
         }
-        .Latest => { s.count=8; return }
+        .Latest => { s.count=16; s.page=0; s.follow=true; return }
         .Copy(value) => { s.copy=value; return }
         .Reveal => {
             ui.desktop.reveal_file(info.directory) catch { _ => fail nativeclient.Error {text:"Workspace unavailable."} }
@@ -157,7 +256,7 @@ priv fn action(mut s: State, move msg: Msg) needs { Needs } fails { nativeclient
         }
         .Web => {
             let url=nativeclient.web_url(id)?
-            ui.desktop.open_url(url) catch { _ => fail nativeclient.Error {text:"Could not open Byoke in your browser."} }
+            ui.desktop.open_url(url) catch { _ => fail nativeclient.Error {text:"Could not open byoke in your browser."} }
             return
         }
         .Fork => {
@@ -175,30 +274,94 @@ priv fn action(mut s: State, move msg: Msg) needs { Needs } fails { nativeclient
     reload(mut s,true)?
 }
 
-priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Needs } {
+priv fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { Needs } {
     let tick=msg is .Tick
-    let focus=msg is .Open(_) || msg is .Create || msg is .New || msg is .Send
-    if !tick { s.error="" }
+    let quiet=tick || msg is .Peek
+    if !quiet { s.error="" }
     action(mut s,move msg) catch { e => {
         s.error=e.text.clone()
         return
     } }
-    if focus { cmds.focus(ui.key("root").child("chat").child("composer").child("prompt-${s.data.session.id}")) }
 }
 
 priv fn shell(s: State, mut sh: ui.app.Shell<u64,Msg>) {
-    sh.window_with(1,"Byoke",ui.app.WindowSpec {
-        kind:.Standard { initial_size:ui.app.Size.new(1160.0,780.0), min:.Some(ui.app.Size.new(870.0,610.0)) },
-        theme:if s.light { .Light } else { .Dark }
-        capacity:512
+    sh.window_with(1,"byoke",ui.app.WindowSpec {
+        kind:.Standard { initial_size:ui.app.Size.new(1340.0,854.0), min:.Some(ui.app.Size.new(870.0,610.0)) },
+        theme:if is_light(s.theme) { .Light } else { .Dark }
+        capacity:4096
     })
     sh.every("sync",std.time.millis(if s.data.running { 550 } else if s.search!=s.searched { 200 } else { 1900 }),.Tick)
+    if s.hosted { sh.fd(s.wake,.Typed) }
+    // Wait before opening the first popup, then follow the pointer between rows.
+    if s.hovered!=s.peek { sh.every("peek",std.time.millis(if s.peek=="" { 350 } else { 90 }),.Peek) }
+}
+
+priv fn packed(c: ui.Color) -> u32 {
+    byte(c.r)*65536+byte(c.g)*256+byte(c.b)
+}
+
+priv fn byte(x: f32) -> u32 { (std.num.max(0.0,std.num.min(x,1.0))*255.0+0.5).to_u32() }
+
+/// Keep the hosted editor, hover popup and scroll position in step with the drawn frame.
+/// Returns true when the next frame needs a rebuild.
+priv fn settle(mut s: State,mut scene: ui.Scene<Msg>) -> bool needs { nativeclient.Socket } {
+    let changed=false
+    let body=ui.key("window").child("root").child("chat").child("body")
+    let p=palette(s.theme)
+    let slot=scene.rect_of(body.child("composer").child("input").child("editor").child("slot"))
+    let at=slot ?? ui.Rect { x:0.0,y:0.0,w:0.0,h:0.0 }
+    let placed=nativeclient.place_editor(at.x+5.0,at.y,if slot is .None { 0.0 } else { std.num.max(at.w-5.0,1.0) },at.h,packed(p.text),packed(p.accent),s.draft)
+    if placed is .Some(height) {
+        if !s.hosted { s.hosted=true; s.wake=nativeclient.editor_fd(); changed=true }
+        if slot is .Some(_) {
+            if height!=s.editor { s.editor=height; changed=true }
+            if s.focus { nativeclient.focus_editor(); s.focus=false }
+        }
+    }
+    let row=""
+    let list=ui.key("window").child("root").child("rail").child("sessions")
+    let under=scene.hovered()
+    if !under.is_none() {
+        for item in s.sessions {
+            let card=list.child(item.id)
+            if under==card.child("card") || under==card.child("card").child("text").child("top").child("settle") {
+                row=item.id.clone()
+                if scene.rect_of(card) is .Some(area) { s.peek_y=area.y }
+                break
+            }
+        }
+    }
+    if row!=s.hovered {
+        s.hovered=row
+        if s.hovered=="" && s.peek!="" { s.peek="" }
+        changed=true
+    }
+    if s.data.session.id!="" && s.panel=="" {
+        let thread=body.child("thread-${s.data.session.id}-${s.page}")
+        let offset=scene.scroll_of(thread)
+        let size=s.data.messages.len()
+        if size!=s.seen {
+            // Follow new messages only when the reader was already at the end.
+            if offset>=s.bottom-40.0 { s.follow=true }
+            s.seen=size
+        }
+        if s.follow && scene.rect_of(thread) is .Some(_) {
+            // Layout brings an offset past the end back to the end.
+            let _=scene.eph.scroll_by(thread,10000000.0,10000000.0,scene.now_ns)
+            scene.scroll_moved=true
+            s.follow=false
+            s.landing=true
+            changed=true
+        } else if s.landing { s.bottom=offset; s.landing=false }
+    }
+    changed
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, nativeclient.Socket } {
         let home=std.sys.Env.var("HOME") ?? return 1
-        let s=State {folder:home.clone(),light:(std.sys.Fs.read_text("$home/.byoke/appearance") ?? "")=="light"}
+        let theme=saved_theme(std.sys.Fs.read_text("$home/.byoke/appearance") ?? "")
+        let s=State {folder:home.clone(),theme,metrics:Metrics {widths:nativeclient.font_widths()}}
         reload(mut s,true) catch { e => s.error=e.text.clone() }
         let args=std.os.args()
         if args.len()>=2 && args[0]=="--session" {
@@ -210,6 +373,11 @@ pub fn main() -> u8 {
             if s.copy!="" {
                 let _=r.with_window(1) {mut window => let _=window.clipboard_write(s.copy) }
                 s.copy=""
+            }
+            if r.find_slot(1) is .Some(ix) && r.take_slot(ix) is .Some(window) {
+                let again=settle(mut s,mut window.session.scene)
+                r.restore_slot(ix,move window)
+                if again { r.invalidate(1) }
             }
             if r.open_error_count()>0 { return 2 }
         }

@@ -22,7 +22,7 @@ priv fn session_json(mut db: store.Store,i: store.SessionInfo,snippet: str = "")
     yoke.Obj.new().str("id",i.id).str("origin",i.origin).raw("searchSnippet",nullable(snippet)).raw("title",opt(i.title))
         .bool("pinned",i.pinned).raw("archivedAt",opt(i.archived_at)).raw("location",location(dir)).raw("workspace",status)
         .raw("time",time).raw("selection",selection(i)).raw("contextUsage",i.context_usage ?? "null")
-        .raw("activeDelegates","$active").raw("parentSessionID",nullable(parent)).raw("parentTitle",nullable(parent_title))
+        .raw("recovery",recovery_json(queue)).raw("activeDelegates","$active").raw("parentSessionID",nullable(parent)).raw("parentTitle",nullable(parent_title))
         .raw("coldCompaction",yoke.Obj.new().bool("enabled",cold.enabled).raw("eligibleAfter",nullable(cold.after)).done())
         .str("databasePath",db.path).raw("contextWindowTokens",std.json.encode(i.context_window)).raw("tree",tree).raw("queue",summary).done()
 }
@@ -147,6 +147,11 @@ priv fn session_route(mut s: Server,mut db: store.Store,r: Request) -> Response 
             let a=std.json.Value.parse(yoke.Obj.new().str("task_id",arg).str("task",arg).done()) ?? return bad()
             return coordinate(mut s,mut db,id,name,a,field(b,"clientID"),false)?
         },
+        "GET request" => {
+            let saved=std.json.Value.parse(db.last_request(id)?) ?? .Null
+            return data((saved.get("preview") ?? .Null).encode())
+        },
+        "GET usage" => return data(db.usage_report(id)?),
         "GET task" => return task_list(s,mut db,id)?,
         "POST task" => return coordinate(mut s,mut db,id,"delegate_task",b,field(b,"clientID"),false)?,
         "POST create" => return coordinate(mut s,mut db,id,"session_create",b,field(b,"clientID"),false)?,

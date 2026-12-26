@@ -22,34 +22,19 @@ priv fn task_list(s: Server,mut db: store.Store,id: str) -> Response needs { Nee
     data(yoke.Obj.new().raw("parentSessionID",nullable(parent)).raw("tasks",yoke.json_list(items)).done())
 }
 
-priv fn notify_session(mut s: Server,mut db: store.Store,id: str,key: str,text: str) needs { Needs } fails { store.Error } {
-    let input=db.admit(id,store.NewInput {id:.Some(key.clone()),prompt:text.clone(),skill:.Some("yoke:coordination")})?
-    if input.phase.is_waiting() {
-        queue_changed(s,mut db,id)?
-        wake(mut s,mut db,id)?
-    }
-}
-
-priv fn finish_task(mut s: Server,mut db: store.Store,id: str,outcome: store.Outcome,result: std.json.Value) needs { Needs } fails { store.Error } {
+priv fn finish_task(mut s: Server,mut db: store.Store,id: str,outcome: store.Outcome,summary: str,repair: bool = false) needs { Needs } fails { store.Error } {
     let tasks=db.tasks(id,"",true)?
     for t in tasks {
         if t.child!=id { continue }
-        if outcome==.Completed && (tasks.any({ child => child.owner==id }) || db.queue(id)?.items.any({ i => i.skill==.Some("yoke:coordination") }) || db.tasks(id)?.any({ c => c.owner==id && !c.delivered && (c.state=="failed" || c.state=="completed") })) {
+        if outcome==.Completed && (tasks.any({ child => child.owner==id }) || db.queue(id)?.items.any({ i => i.skill==.Some("yoke:coordination") }) || db.tasks(id)?.any({ c => c.owner==id && !c.delivered && (c.state=="failed" || c.state=="completed" || c.state=="recovered") })) {
             db.task_state(t.id,"waiting_for_children","")?
             return
         }
-        let status: str=if outcome==.Completed { "completed" } else if outcome==.Stopped { "cancelled" } else { "failed" }
-        let summary: str=""
-        let messages=result.get("messages") ?? .Null
-        for n in 0..messages.len() {
-            let item=messages.at_view(n) ?? continue
-            let m=unpack(item)?
-            if m.role==.Assistant && m.phase!=.Some("commentary") { summary=m.content.clone() }
-        }
+        let status: str=if outcome==.Completed { "completed" } else if outcome==.Stopped { "cancelled" } else if outcome==.Recovered { "recovered" } else { "failed" }
         db.task_state(t.id,status,summary)?
         let payload=yoke.Obj.new().str("taskID",t.id).str("status",status).done()
         let _=publish(s,mut db,t.owner,"session.task.updated",payload)?
-        let _=deliver_results(mut s,mut db,t.owner)?
+        if !repair { let _=deliver_results(mut s,mut db,t.owner)? }
     }
 }
 
@@ -59,7 +44,7 @@ priv fn deliver_results(mut s: Server,mut db: store.Store,id: str,boundary: bool
     let done: Vec<str> = []
     for t in db.tasks(id,"",false,true)? {
         if t.child==id && t.state=="cancelled" { return "" }
-        if t.owner==id && !t.delivered && (t.state=="completed" || t.state=="failed" || t.state=="cancelled") && done.len()<32 { done.push(t.id.clone()) }
+        if t.owner==id && !t.delivered && (t.state=="completed" || t.state=="failed" || t.state=="cancelled" || t.state=="recovered") && done.len()<32 { done.push(t.id.clone()) }
     }
     let mail=db.pending_mail(id)?
     if done.len()==0 && mail.len()==0 { return "" }
@@ -75,9 +60,16 @@ priv fn deliver_results(mut s: Server,mut db: store.Store,id: str,boundary: bool
     }
     text.push(" Continue the original work. No acknowledgement needed.")
     if !boundary && mail.len()==0 && !db.awaiting_result(id)? { return "" }
-    if !boundary { notify_session(mut s,mut db,id,key,text)? }
-    for task in done { db.ack_task(task)? }
-    if mail.len()>0 { db.notified(id,mail[mail.len()-1])? }
+    let notice=store.Notice {tasks:done,through:if mail.len()>0 { mail[mail.len()-1] } else { 0 }}
+    if boundary { db.mark_notice(id,notice)? }
+    else {
+        // Public prompt IDs are client supplied. A collision must never
+        // prevent startup or let an unrelated prompt consume a callback.
+        if db.input(id,key)?.is_some() { key="notice_${store.new_entry_id()?}" }
+        let _=db.admit(id,store.NewInput {id:.Some(key),prompt:text.clone(),skill:.Some("yoke:coordination")},false,.Some(notice))?
+        queue_changed(s,mut db,id)?
+        wake(mut s,mut db,id)?
+    }
     text
 }
 
@@ -98,7 +90,7 @@ priv fn cancel_task(mut s: Server,mut db: store.Store,t: store.TaskRecord) needs
     let queue=db.queue(t.child)?
     let edits: Vec<store.QueueEdit> = []
     for item in queue.items {
-        if item.skill==.Some("yoke:coordination") { edits.push(.Remove {id:item.id.clone()}) }
+        if item.seq==1 || item.skill==.Some("yoke:coordination") { edits.push(.Remove {id:item.id.clone()}) }
     }
     if edits.len()>0 { let _=db.edit_queue(t.child,queue.revision,edits)? }
     held(s,mut db,t.child,"interrupt")?

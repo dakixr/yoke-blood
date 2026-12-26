@@ -4,7 +4,7 @@ priv fn q(s: str) -> str { std.json.encode(s) }
 priv fn base(id: str) -> str { "/session/${escape(id)}" }
 
 /// Default to the configured model. If absent, use the first ready provider.
-pub fn create(directory: str) -> str needs { Needs } fails { Error } {
+pub fn create(directory: str,draft: Session = Session {}) -> str needs { Needs } fails { Error } {
     let path = directory.trim()
     let home = std.sys.Env.var("HOME") ?? ""
     let dir = if path=="~" { home } else if path.starts_with("~/") { std.path.join(home,path[2..path.len()].clone()) } else { path }
@@ -23,15 +23,28 @@ pub fn create(directory: str) -> str needs { Needs } fails { Error } {
             break
         }
     }
+    if draft.model!="" {
+        let effort=if draft.effort=="" { "null" } else { q(draft.effort) }
+        selection=std.json.Value.parse("{\"provider\":${q(draft.provider)},\"model\":${q(draft.model)},\"reasoningEffort\":$effort}") ?? fail invalid()
+    }
     let body = "{\"origin\":\"desktop\",\"startup\":true,\"location\":{\"directory\":${q(dir)}},\"selection\":${selection.encode()}}"
     let id = field(data("/session","POST",body)?,"id")
     if id=="" { fail invalid() }
     id
 }
 
-pub fn send(id: str,text: str) needs { Needs } fails { Error } {
-    if text.trim()=="" { fail Error {text:"Enter a prompt."} }
-    let _ = data("${base(id)}/prompt","POST","{\"prompt\":{\"text\":${q(text)}},\"delivery\":\"queue\"}")?
+pub fn send(id: str,text: str,images: Vec<str> = []) needs { Needs, std.sys.Fs } fails { Error } {
+    if text.trim()=="" && images.len()==0 { fail Error {text:"Enter a prompt."} }
+    if images.len()>20 { fail Error {text:"Attach up to 20 images."} }
+    let parts: Vec<str> = []
+    let remaining: u64 = 20_971_520
+    for path in images {
+        let (file,size) = upload(id,path,remaining)?
+        remaining-=size
+        parts.push(file)
+    }
+    let attachments = std.text.join(parts,",")
+    let _ = data("${base(id)}/prompt","POST","{\"prompt\":{\"text\":${q(text)},\"attachments\":[$attachments]},\"delivery\":\"queue\"}")?
 }
 
 pub fn stop(id: str) needs { Needs } fails { Error } {
@@ -109,4 +122,8 @@ pub fn web_url(id: str) -> str needs { Needs, std.sys.Fs } fails { Error } {
     }
     let route = if id=="" { "/" } else { base(id) }
     "http://127.0.0.1:$port$route#token=$token"
+}
+
+pub fn recover(id: str,token: str) needs { Needs } fails { Error } {
+    let _=data("${base(id)}/recovery","POST","{\"id\":${q(token)}}")?
 }

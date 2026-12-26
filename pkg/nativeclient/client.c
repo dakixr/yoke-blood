@@ -47,3 +47,26 @@ int bn_start(const char *path, size_t len) {
     }
     return -1;
 }
+
+int64_t bn_now(void) { return (int64_t)time(NULL); }
+
+int64_t bn_minutes(int64_t epoch) {
+    time_t when = (time_t)epoch;
+    struct tm tm;
+    if (!localtime_r(&when, &tm)) return -1;
+    return tm.tm_hour * 60 + tm.tm_min;
+}
+
+#ifndef __APPLE__
+// The app is macOS only. These keep the package checkable on Linux.
+int64_t bn_composer(double x, double y, double width, double height, uint32_t ink, uint32_t caret,
+                    const uint8_t *draft, size_t length) {
+    (void)x; (void)y; (void)width; (void)height; (void)ink; (void)caret; (void)draft; (void)length;
+    return -1;
+}
+int32_t bn_composer_fd(void) { return -1; }
+int32_t bn_composer_event(void) { return 0; }
+int64_t bn_composer_text(uint8_t *output, size_t capacity) { (void)output; (void)capacity; return -1; }
+void bn_composer_focus(void) {}
+int64_t bn_advance(int32_t face, int32_t character) { (void)face; (void)character; return 600; }
+#endif

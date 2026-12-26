@@ -67,3 +67,42 @@ test "a pasted address, query or code signs in" {
 test "malformed tokens are errors" {
     for text in ["", "a", "a.b.c", "a.!!!.c", "e30.e30.x"] { assert (try account_of(text)).is_err() }
 }
+
+test "response links require fresh input after the exact visible history and stable request fields" {
+    let c = Chain {}
+    let r = Request { fields: [Field { name: "input", json: "" }, Field { name: "instructions", json: "\"initial\"" }], input: [yoke.text_item("user", ["hello"])] }
+    let _ = prepare(mut c, r, .Some("a"))
+    let answer = Finished {
+        reply: yoke.Reply { message: yoke.Message { role: .Assistant, content: "hello world" }, usage: yoke.Usage {} },
+        response_id: .Some("r1"),
+        output: ["{\"type\":\"reasoning\",\"encrypted_content\":\"sealed\"}", yoke.text_item("assistant", ["hello ", "world"])],
+    }
+    remember(mut c, r, answer, .Some("a"))
+    r.input.push(yoke.text_item("assistant", ["hello world"]))
+    assert !extends_history(c, r, .Some("a"))
+    r.input.push(yoke.text_item("user", ["again"]))
+    let body = prepare(mut c, r, .Some("a"))
+    assert c.continued && c.sent.len() == 1 && body.contains("r1") && !body.contains("sealed")
+    assert !extends_history(c, r, .Some("b"))
+    c.response_id = .None
+    assert prepare(mut c, r, .Some("a")).contains("sealed")
+    r.fields[1].json = "\"changed\""
+    assert !extends_history(c, r, .Some("a"))
+    r.fields[1].json = "\"initial\""
+    r.input[0] = yoke.text_item("user", ["edited"])
+    assert !prepare(mut c, r, .Some("a")).contains("sealed")
+    assert c.sent == r.input
+}
+
+test "partial or contradictory output cannot authorize a continuation" {
+    let visible: Vec<str> = []
+    let m = yoke.Message { role: .Assistant, content: "a", calls: [yoke.ToolCall { id: "c", name: "read", arguments: "{}" }] }
+    let text = yoke.text_item("assistant", ["a"])
+    let call = yoke.call_item("c", "read", "{}")
+    assert !append_reply(mut visible, [text.clone()], m)
+    assert !append_reply(mut visible, [call.clone(), text.clone()], m)
+    assert !append_reply(mut visible, [text.clone(), yoke.call_item("c", "read", "{ }")], m)
+    assert !append_reply(mut visible, [yoke.text_item("assistant", ["b"]), call.clone()], m)
+    assert append_reply(mut visible, [text, call], m)
+    assert visible.len() == 2
+}

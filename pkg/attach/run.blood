@@ -138,6 +138,9 @@ priv fn one(o: Options,text: str,images: Vec<str>) -> u8 needs { Needs,std.sys.S
     let s = Session { initial: o.clone(), env: std.sys.Env.vars(), ep: o.endpoint.clone(), owner: owner.clone(), root: o.directory.clone(), headless: true }
     defer { detach(mut s) }
     start(mut s,o,false)?
+    if s.view.queue.recovery!="" {
+        fail Error {text:"Queue held for review. Open the session and use /queue to review interrupted work."}
+    }
     let input = "inp_$owner"
     if Socket.signal(0) != 0 { return 130 }
     let files: Vec<str> = []

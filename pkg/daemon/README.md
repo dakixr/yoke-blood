@@ -49,6 +49,16 @@ for each turn and retains commands, web cache, MCP connections and the
 provider. Changing model or effort rebinds the provider. Codex title
 generation uses a separate connection to preserve response continuity.
 
+The first turn saves the system instructions, AGENTS.md text and available
+skill catalog on the selected branch before dispatch. Ordinary turns,
+restarts and model switches keep that snapshot. To apply edited instructions,
+compact the session. The summary uses the original instructions and only a
+successful handoff adopts the new ones. Moving to a different workspace also
+reloads its instructions. Activating a skill appends its instructions to the
+current branch. Tool permissions, plan mode and MCP settings remain live. Codex reuses a response link only when the account, request settings
+and complete visible history match and the request adds new input. A daemon
+restart keeps the instruction snapshot and replays visible history.
+
 Commands run in their own process groups. A pipe guard kills the group
 on worker death. Workers watch for daemon death on Linux and macOS.
 Interrupting a turn first cancels its task. After two seconds without
@@ -74,6 +84,18 @@ Native delegates run as daemon sessions. ACP is excluded.
 
 Use the authenticated `/api/v1/session/{id}` routes below.
 
+- `GET request` returns the last completed model iteration's bounded preview.
+  Its continuity field compares projected history with the previous request
+  and response. Values are `initial`, `append_only`, `history_changed` and
+  `configuration_changed`. An exact match does not guarantee a cache hit.
+- `GET usage` reports this session, the delegate subtree and breakdowns by
+  session and model. Forks and independent sessions are excluded. The CLI
+  command is `/usage`. Counts include completed title and compaction requests.
+  Estimates use the 2026-12-25 models.dev API rates for built-in models,
+  including separate cache charges and per-request long-context rates.
+  Subscription and proxy charges can differ. `estimatedCostUSD` sums known
+  prices and is null when none are known. `unknownCostRequests` counts
+  requests missing a price or usage data.
 - `PATCH cold` stores a boolean `enabled`. A prompt may set `coldCompaction: false`
   for one submission.
 - `POST task` accepts `task`, plus optional `directory`, `role`, `title` and
@@ -115,7 +137,9 @@ for test in interactive mcp inspector projections webcache; do
 done
 python3 -B tests/daemon/background.py build/daemonprobe
 python3 -B tests/daemon/continuity.py build/daemonprobe "$YOKE_PYTHON"
+python3 -B tests/daemon/epochs.py build/daemonprobe
 python3 -B tests/daemon/cooperation.py build/daemonprobe
+python3 -B tests/daemon/usage.py build/daemonprobe
 python3 -B tests/daemon/search.py build/daemonprobe
 python3 -B tests/daemon/control.py build/daemonprobe
 python3 -B tests/daemon/resident.py build/daemonprobe

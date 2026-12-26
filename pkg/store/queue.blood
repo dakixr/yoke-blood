@@ -5,6 +5,8 @@
 namespace store
 
 pub struct Queue {
+    recovery: str = ""
+    interrupted: str = "[]"
     revision: u64
     input_revision: u64
     /// Why nothing runs until someone resumes the queue.
@@ -37,12 +39,19 @@ pub enum QueueEdit {
 
 priv fn read_queue(mut db: bsqlite.Database, session: str) -> Queue needs { std.sys.Fs } fails { Error } {
     let items = read_inputs(mut db, session, "phase IN ('queued', 'paused') ORDER BY position, seq")?
-    match first(mut db, "SELECT revision, input_revision, held_reason, pending_images FROM queues WHERE session_id = ?", [text(session)])? {
+    let queue=match first(mut db, "SELECT revision, input_revision, held_reason, pending_images FROM queues WHERE session_id = ?", [text(session)])? {
         .Some(r) => Queue {
             revision: row_int(r, 0)?, input_revision: row_int(r, 1)?, held: row_opt_text(r, 2)?, pending_images: row_text(r, 3)?, items,
         },
         .None => Queue { revision: 0, input_revision: 0, held: .None, pending_images: "[]", items },
     }
+    if queue.held==.Some("review") {
+        if first(mut db,"SELECT token,inputs FROM recovery_holds WHERE session=?",[text(session)])? is .Some(r) {
+            queue.recovery=row_text(r,0)?
+            queue.interrupted=row_text(r,1)?
+        }
+    }
+    queue
 }
 
 /// Writes the queue's own row, and the position of each item that moved.
@@ -79,7 +88,7 @@ pub fn Store.input(mut s: Store, session: str, id: str) -> Option<Input> needs {
 
 /// Accepts a prompt at the end of the queue. The same ID and content again changes nothing
 /// and returns the first input, so a client can retry. `resume` also lifts a hold.
-pub fn Store.admit(mut s: Store, session: str, n: NewInput, resume: bool = false) -> Input
+pub fn Store.admit(mut s: Store, session: str, n: NewInput, resume: bool = false,notice: Option<Notice> = .None) -> Input
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let id = n.id.clone() ?? "inp_${random_hex(12)?}"
     let at = now()
@@ -87,7 +96,7 @@ pub fn Store.admit(mut s: Store, session: str, n: NewInput, resume: bool = false
     write(mut s.db, { mut db =>
         need_session(mut db, session)?
         let q = read_queue(mut db, session)?
-        if resume { q.held = .None }
+        if resume && q.recovery=="" { q.held = .None }
         if find_input(mut db, session, id)? is .Some(old) {
             if old.prompt != n.prompt || old.attachments != n.attachments || old.continuation != n.continuation || old.skill != n.skill || old.delivery != n.delivery {
                 fail Error.InputConflict { id: id.clone() }
@@ -102,6 +111,7 @@ pub fn Store.admit(mut s: Store, session: str, n: NewInput, resume: bool = false
             position: q.items.len(),
         }
         write_input(mut db, session, input)?
+        if notice is .Some(batch) { mark_batch(mut db,session,batch)? }
         q.items.push(input.clone())
         q.revision += 1
         q.input_revision += 1
@@ -119,7 +129,7 @@ pub fn Store.edit_queue(mut s: Store, session: str, expected: u64, edits: Vec<Qu
         need_session(mut db, session)?
         let q = read_queue(mut db, session)?
         if q.revision != expected { fail Error.QueueConflict { expected, actual: q.revision } }
-        if resume { q.held = .None }
+        if resume && q.recovery=="" { q.held = .None }
         if pending_images is .Some(images) {
             let _ = parse_json(images, "The image list")?
             q.pending_images = images.clone()
@@ -276,7 +286,7 @@ pub fn Store.set_hold(mut s: Store, session: str, reason: Option<str>) -> Queue 
     write(mut s.db, { mut db =>
         need_session(mut db, session)?
         let q = read_queue(mut db, session)?
-        if q.held != reason {
+        if q.recovery=="" && q.held != reason {
             q.held = reason.clone()
             write_queue(mut db, session, mut q)?
         }

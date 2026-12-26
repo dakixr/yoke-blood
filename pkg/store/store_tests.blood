@@ -303,3 +303,24 @@ test "store: times" {
     assert parse_time("2023-11-14T22:13:20.123456") == .Some(std.time.Timestamp { ns: 1_700_000_000_123_456_000 })
     assert parse_time("yesterday").is_none()
 }
+
+test "instruction snapshots follow the branch and never appear in model history" {
+    provide { std.sys.Host } {
+        let tree = Tree.new()
+        let old = ProviderEpoch {session_id:"s",root:"/w",instructions:["system","old"],catalog:.Some("catalog")}
+        let fresh = ProviderEpoch {session_id:"s",root:"/w",instructions:["system","new"]}
+        tree.pin_epoch(old)?
+        let _ = tree.append_message(user("hello"))?
+        let leaf = tree.append_message(assistant("answer"))?
+        assert texts(tree)? == "hello|answer"
+        let _ = tree.append_checkpoint(Compaction {summary:"handoff"})?
+        assert tree.provider_epoch()?.is_none()
+        tree.pin_epoch(fresh)?
+        assert tree.provider_epoch()? == .Some(fresh.clone())
+        let _ = tree.move_to(leaf)?
+        assert tree.provider_epoch()? == .Some(old.clone())
+        assert texts(tree)? == "hello|answer"
+        let _ = tree.append(.Control,.None,"{\"byoke_provider_epoch\":{}}")?
+        assert (try tree.provider_epoch()).is_err()
+    }
+}

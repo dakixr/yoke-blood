@@ -1,0 +1,50 @@
+namespace daemon
+
+/// Persist review before settling any orphan. A second crash must leave the
+/// same review token and the same list, even after some inputs are settled.
+priv fn repair_session(mut s: Server,mut db: store.Store,id: str) needs { Needs } fails { store.Error } {
+    let saved=db.saved_turn(id)?
+    let proven=match saved { .Some(turn) => turn.input.clone(), .None => "" }
+    let interrupted: Vec<str> = []
+    let live=db.live_inputs(id)?
+    for i in live { if i.phase.is_active() && i.id!=proven { interrupted.push(i.id.clone()) } }
+    if interrupted.len()>0 {
+        db.require_review(id,interrupted)?
+        queue_changed(s,mut db,id)?
+    }
+    for i in live {
+        if !i.phase.is_active() { continue }
+        let outcome=if i.id==proven { store.Outcome.Completed } else { store.Outcome.Recovered }
+        let settled=db.settle_input(id,i.id,outcome)?
+        let payload=yoke.Obj.new().str("inputID",i.id).str("outcome",outcome.name()).done()
+        let _=publish(s,mut db,id,"session.prompt.settled",payload)?
+        changed(s,mut db,id,settled,i.phase.name(),outcome.name())?
+    }
+    if saved is .Some(turn) {
+        finish_task(mut s,mut db,id,.Completed,turn.answer,true)?
+        db.forget_turn(id)?
+        return
+    }
+    let queue=db.queue(id)?
+    for task in db.tasks(id,"",true)? {
+        if task.child!=id { continue }
+        // A queued first turn has never run. A waiting parent still owns its
+        // children and will receive their durable result references.
+        if interrupted.len()==0 && queue.interrupted=="[]" {
+            if task.state=="waiting_for_children" || queue.items.any({ i => i.seq==1 }) { continue }
+        }
+        finish_task(mut s,mut db,id,.Recovered,"Outcome unknown. Review the child session and external effects before continuing.",true)?
+    }
+}
+
+priv fn recover(mut s: Server,mut db: store.Store) needs { Needs } fails { store.Error } {
+    for id in db.repair_sessions()? { repair_session(mut s,mut db,id)? }
+    for id in db.runnable_sessions()? { db.require_review(id,[])? }
+    // Repair deliveries only after every session has a hold. Never start a
+    // worker while booting, even if a pending callback would normally wake it.
+    for id in db.pending_callbacks()? {
+        if db.info(id)?.archived_at.is_some() { continue }
+        if db.queue(id)?.held.is_none() { db.require_review(id,[])? }
+        let _=deliver_results(mut s,mut db,id)?
+    }
+}

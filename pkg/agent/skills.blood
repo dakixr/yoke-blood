@@ -142,7 +142,7 @@ priv fn builtins() -> Vec<Skill> {
         },
         Skill {
             name: "create-skill", file: "builtin:create-skill",
-            description: "Scaffold a Byoke skill with `byoke skills init` and write predictable instructions.",
+            description: "Scaffold a byoke skill with `byoke skills init` and write predictable instructions.",
             body: """
                 # Create Skill
 
@@ -158,9 +158,9 @@ priv fn builtins() -> Vec<Skill> {
         },
         Skill {
             name: "yoke-sessions", file: "builtin:yoke-sessions",
-            description: "Launch a separate Byoke CLI process or inspect its command output and progress.",
+            description: "Launch a separate byoke CLI process or inspect its command output and progress.",
             body: """
-                # Byoke sessions
+                # byoke sessions
 
                 Use command_exec with argv to start a separate headless turn. Pass byoke, --root,
                 the workspace directory, --headless and the prompt as separate arguments. Select a model

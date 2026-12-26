@@ -3,6 +3,14 @@ namespace store
 /// Additive tables, installed once by the daemon on both new and existing stores.
 pub fn Store.open_cooperation(mut s: Store) needs { std.sys.Fs } fails { Error } {
     exec(mut s.db, """
+        CREATE TABLE IF NOT EXISTS recovery_holds (
+            session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+            token TEXT NOT NULL, inputs TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS saved_turns (
+            session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+            input TEXT NOT NULL, answer TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS model_clock (
             session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
             completed TEXT, enabled INTEGER NOT NULL DEFAULT 1
@@ -89,7 +97,7 @@ pub fn Store.delegate(mut s: Store,owner: str,child: str,id: str,callback: bool)
 
 /// A user-started task may wait for the next turn. A yielding worker needs its callback.
 pub fn Store.awaiting_result(mut s: Store,id: str) -> bool needs { std.sys.Fs } fails { Error } {
-    first(mut s.db,"SELECT 1 FROM delegated WHERE (owner=? AND callback=1 AND delivered=0 AND state IN ('completed','failed','cancelled')) OR (child=? AND state='waiting_for_children') LIMIT 1",[text(id),text(id)])?.is_some()
+    first(mut s.db,"SELECT 1 FROM delegated WHERE (owner=? AND callback=1 AND delivered=0 AND state IN ('completed','failed','cancelled','recovered')) OR (child=? AND state='waiting_for_children') LIMIT 1",[text(id),text(id)])?.is_some()
 }
 
 /// Reserve before starting work. An interrupted write needs review, never blind replay.
@@ -116,7 +124,7 @@ pub fn Store.tasks(mut s: Store,owner: str,task: str = "",active: bool = false,p
     if task!="" { sql.push(" AND task=?")
         args.push(text(task)) }
     if active { sql.push(" AND state IN ('running','waiting_for_children')") }
-    if pending { sql.push(" AND ((delivered=0 AND state IN ('completed','failed','cancelled')) OR (child=? AND state='cancelled'))")
+    if pending { sql.push(" AND ((delivered=0 AND state IN ('completed','failed','cancelled','recovered')) OR (child=? AND state='cancelled'))")
         args.push(text(owner)) }
     sql.push(" ORDER BY created DESC")
     let out: Vec<TaskRecord> = []
@@ -177,11 +185,18 @@ pub fn Store.pending_mail(mut s: Store,id: str) -> Vec<u64> needs { std.sys.Fs }
     ids
 }
 
-pub fn Store.notified(mut s: Store,id: str,through: u64) needs { std.sys.Fs } fails { Error } {
-    let _=run(mut s.db,"UPDATE mailbox SET notified=1 WHERE recipient=? AND id<=? AND notified=0",[text(id),int(through)])?
+/// Either the entire idle notice and its references commit, or all remain pending.
+pub struct Notice { tasks: Vec<str>,through: u64 }
+
+priv fn mark_batch(mut db: bsqlite.Database,id: str,batch: Notice) needs { std.sys.Fs } fails { Error } {
+    for task in batch.tasks {
+        let _=run(mut db,"UPDATE delegated SET delivered=1 WHERE owner=? AND task=?",[text(id),text(task)])?
+    }
+    if batch.through>0 {
+        let _=run(mut db,"UPDATE mailbox SET notified=1 WHERE recipient=? AND id<=? AND notified=0",[text(id),int(batch.through)])?
+    }
 }
 
-/// A stopped daemon cannot keep executing the old task. Keep the child for inspection.
-pub fn Store.recover_tasks(mut s: Store) needs { std.sys.Fs } fails { Error } {
-    let _=run(mut s.db,"UPDATE delegated SET state='failed',result='Daemon restarted. Inspect the child session before retrying.',delivered=1 WHERE state IN ('running','waiting_for_children')")?
+pub fn Store.mark_notice(mut s: Store,id: str,batch: Notice) needs { std.sys.Fs,std.sys.Clock } fails { Error } {
+    write(mut s.db,{ mut db => mark_batch(mut db,id,batch)? })?
 }

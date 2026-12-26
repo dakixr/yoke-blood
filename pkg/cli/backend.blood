@@ -31,6 +31,7 @@ pub service Backend {
     Stop { input: str },
     /// Lets a held queue run again.
     ResumeQueue,
+    RecoverQueue { id: str },
     /// Replaces the queue, if `revision` is still the current one. Must not resume a held queue.
     /// Answered by `Done`, or by `QueueConflict` when someone else changed it.
     SaveQueue { items: Vec<QueueItem>, revision: u64 },
@@ -183,7 +184,7 @@ pub service Backend {
 
 pub fn View.busy(v: View) -> bool { v.state != .Idle && v.state != .Error }
 
-@derive(Eq, Show) pub struct Queue { items: Vec<QueueItem> = [], revision: u64 = 0 }
+@derive(Eq, Show) pub struct Queue { recovery: str = "", review: str = "", items: Vec<QueueItem> = [], revision: u64 = 0 }
 
 @derive(Eq, Show) pub struct QueueItem {
     id: str

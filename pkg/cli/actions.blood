@@ -48,7 +48,14 @@ priv fn run_slash(mut u: Ui, id: Slash, rest: str) needs { Backend, std.sys.Fs }
         .Model => { if rest.len() > 0 { u.note("Usage: /model") } else { u.load(.Models, .Models) } },
         .Tools => u.load(.Tools, .Tools),
         .Mcp => u.load(.Mcp { open: rest.clone() }, .Mcp { tools: false }),
-        .Queue => u.open_queue(),
+        .Queue => {
+            let args=words_of(rest)
+            if args.len()==2 && args[0]=="recover" { Backend.send(.RecoverQueue {id:args[1].clone()}) }
+            else if args.len()>0 { u.note("Usage: /queue [recover HOLD_ID]") }
+            else if u.view.queue.recovery!="" { u.review_queue() }
+            else if u.setup.basic { u.note("Queued items: ${u.view.queue.items.len()}") }
+            else { u.open_queue() }
+        },
         .Ps => u.load(.Processes, .Processes),
         .Agents => u.load(.Agents, .AgentRuns),
         .Image => attach_named(mut u, rest),

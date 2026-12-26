@@ -1,0 +1,45 @@
+namespace daemon
+
+priv fn disk_epoch(id: str, root: str, home: str, skills: Vec<yoke.Skill>) -> store.ProviderEpoch needs { std.sys.Fs } {
+    let instructions = yoke.preamble(root,"$home/.byoke","https://github.com/dakixr/byoke")
+    store.ProviderEpoch {
+        session_id:id.clone(), root:root.clone(), instructions:instructions.map({ m => m.content.clone() }),
+        catalog:if skills.len()>0 { .Some(yoke.skill_list(skills).content) } else { .None },
+    }
+}
+
+/// Persist before dispatch. Forks keep their inherited instructions but use
+/// their own session identity. Moving workspaces always reloads project rules.
+priv fn active_epoch(mut db: store.Store,mut session: store.Session,home: str) -> store.ProviderEpoch
+    needs { Needs } fails { store.Error } {
+    let id=session.info.id.clone()
+    let root=session.info.workspace ?? ""
+    if session.tree.provider_epoch()? is .Some(previous) {
+        if previous.root==root {
+            if previous.session_id==id { return previous.clone() }
+            let inherited=previous.clone()
+            inherited.session_id=id.clone()
+            session.tree.pin_epoch(inherited)?
+            db.save(mut session)?
+            return inherited
+        }
+    }
+    let fresh=disk_epoch(id,root,home,skills_at(home,root))
+    session.tree.pin_epoch(fresh)?
+    db.save(mut session)?
+    fresh
+}
+
+priv fn install_epoch(epoch: store.ProviderEpoch, live: Vec<yoke.Message>, tool_count: u64) -> Vec<yoke.Message> {
+    let messages=epoch.instructions.map({ text => yoke.Message.system(text.clone()) })
+    messages.push(yoke.Message.system("Current session ID: ${epoch.session_id}"))
+    messages.append_move(live.slice(0,tool_count))
+    if epoch.catalog is .Some(text) { messages.push(yoke.Message.system(text.clone())) }
+    messages.append_move(live.slice(tool_count,live.len()))
+    messages
+}
+
+priv fn save_checkpoint_epoch(mut tree: store.Tree,result: std.json.Value) needs { Needs } fails { store.Error } {
+    let fresh=std.json.decode<store.ProviderEpoch>(field(result,"epoch")) ?? fail .Invalid {message:"Missing compaction instruction snapshot."}
+    tree.pin_epoch(fresh)?
+}

@@ -1,6 +1,6 @@
 # byoke
 
-Byoke is a coding agent for the terminal, browser and macOS desktop.
+byoke is a coding agent for the terminal, browser and macOS desktop.
 It is a rewrite of [Yoke](https://github.com/dakixr/yoke) in
 [Blood](https://github.com/anomalyco/blood).
 
@@ -17,7 +17,7 @@ byoke models list
 byoke models set codex:gpt-6.1-sol:high
 byoke                          # open the terminal UI
 byoke serve --open             # open the web UI
-open ~/Applications/Byoke.app  # open the native macOS app
+open ~/Applications/byoke.app  # open the native macOS app
 byoke resume                   # pick a saved session
 byoke "fix the failing test"   # send the prompt and stay interactive
 byoke --headless "review this" # print the answer and exit
@@ -28,13 +28,12 @@ for a single turn. Omit the prompt in headless mode to read from a pipe.
 
 ## Native Mac app
 
-Open **Byoke** from Spotlight, or run `open ~/Applications/Byoke.app`.
+Open **byoke** from Spotlight, or run `open ~/Applications/byoke.app`.
 The [native app](pkg/desktop/README.md) uses Blood UI, AppKit, CoreText and
-Metal. It shares the terminal and browser session database. Choose a folder
-with **Browse** and press **Start session** to select a model. Press Return
-to send a prompt. Open **Session** for settings or **Delegates** for tasks
-and messages. Interactive HTML, attachments, multiline input and advanced
-inspectors are available in the web client.
+Metal. It follows the web UI's layout and shares its sessions and themes:
+byoke, GitHub, Nord, Dracula, Tokyo Night and Catppuccin, each dark or light.
+Press Return to send and ⇧Return for a new line. Interactive HTML and the detailed
+inspectors open in the web client.
 
 To install from source on Apple silicon after building the CLI below, run
 
@@ -44,7 +43,7 @@ install -m 755 build/byoke "$HOME/.local/bin/byoke"
 scripts/desktop.sh --install
 ```
 
-Byoke stores personal data in `~/.byoke`. When upgrading from the previous
+byoke stores personal data in `~/.byoke`. When upgrading from the previous
 name, stop the old daemon after its work finishes and move its private data
 directory to `~/.byoke` before first launch. Keep the existing `.yoke` project
 configuration and `YOKE_CODEX_*` environment settings, including proxy routes.
@@ -74,8 +73,22 @@ Agents receive compact result references and fetch the exact answer when needed.
 An agent-started delegate can wake its parent. A manually started task waits
 for the next turn. Mail can wake an idle recipient and use provider tokens.
 Independent sessions have no callback. Cancelling a task stops its descendants.
-If a daemon restarts during a task, inspect the child before retrying.
 Permission decisions stay with the user.
+
+## After an interruption
+
+Use `/queue` to see the review ID, even when the queue is empty. Check the
+child session, files and external effects first. A command may have run before
+its result was saved. Use `/queue recover HOLD_ID` or **Acknowledge and resume
+queue** in the browser to release the saved queue. The API accepts
+`POST /api/v1/session/{session}/recovery` with `{"id":"HOLD_ID"}` from the
+session's `recovery` object.
+
+byoke restores an answer committed before a crash. Otherwise an interrupted
+delegate shows `recovered`, which means its outcome is unknown. Acknowledging
+the hold runs pending work only. Send a new instruction to continue an
+interrupted prompt. Restored callbacks and prompts from disconnected clients
+run in read-only plan mode.
 
 ## Cold compaction
 
@@ -134,7 +147,7 @@ at the workspace root.
   Disable both to prevent either local tool from sending audio.
 
 The [Codex model catalog](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/models-manager/models.json)
-lists text, images and audio for Astra. Byoke sends frames as `input_image`
+lists text, images and audio for Astra. byoke sends frames as `input_image`
 and audio as `input_audio` in a Responses function result. Compatible inline
 images and audio from MCP tools also reach Astra. The selected media is
 sent to the provider and stored with the session for replay. Switching to
@@ -227,7 +240,7 @@ personal skills and the built-in `create-skill`, `inline-html` and `yoke-session
 
 ## Built-in search
 
-The `fd` and `rg` tools run Blood's `bfd` and `bgrep` inside the Byoke executable.
+The `fd` and `rg` tools run Blood's `bfd` and `bgrep` inside the byoke executable.
 Neither tool needs an installed search utility. Each invocation gets an isolated
 working directory and a 20-second timeout. The `rg` tool ignores machine-specific
 ripgrep configuration. Malformed regular expressions return a tool error with
@@ -239,7 +252,7 @@ to disable both tools. Shell commands still use the programs on your PATH.
 [Blood search sources](https://github.com/anomalyco/blood/tree/182c781cf99f6dff2822cdf5dd47ad72533c06f0/apps)
 are vendored under the MIT license in [pkg/bfd](pkg/bfd/LICENSE) and
 [pkg/bgrep](pkg/bgrep/LICENSE). The CLI entry points are adapted to
-`run_search` functions. Byoke omits the upstream tests, Git index traversal,
+`run_search` functions. byoke omits the upstream tests, Git index traversal,
 command execution, account lookup and archive decompressors. It disables
 the optional search cache and configuration file expansion. The manifests
 use the workspace's pinned Blood packages.

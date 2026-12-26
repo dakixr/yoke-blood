@@ -336,7 +336,7 @@ pub fn Sim.handle(mut s: Sim, r: cli.Request, now: u64) {
             s.out.push(.Done(r.clone()))
         },
         .Load(q) => load(mut s, q, now),
-        .Coordinate { .. } | .SetImages { .. } | .ReplyPermission { .. } | .ReplyQuestion { .. } | .RejectQuestion { .. } | .Detach => return,
+        .RecoverQueue { .. } | .Coordinate { .. } | .SetImages { .. } | .ReplyPermission { .. } | .ReplyQuestion { .. } | .RejectQuestion { .. } | .Detach => return,
     }
     if !(r is .Load(_)) { send_view(mut s, now) }
 }

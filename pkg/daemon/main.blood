@@ -34,10 +34,10 @@ pub fn control(args: Vec<str>) -> u8 needs { Needs } {
     if op!="status" && op!="restart" && op!="stop" { return 2 }
     let json = args.contains("--json")
     let c = connect(false) ?? {
-        if op=="stop" { return print_line(if json { "null" } else { "Byoke daemon is not running." }) }
+        if op=="stop" { return print_line(if json { "null" } else { "byoke daemon is not running." }) }
         if op=="restart" { let _ = connect() ?? return 1
             return control(if json { ["status","--json"] } else { ["status"] }) }
-        std.sys.Stdio.eprintln("Byoke daemon is not running or is incompatible.")
+        std.sys.Stdio.eprintln("byoke daemon is not running or is incompatible.")
         return 1
     }
     let status = c.request("GET","/daemon") ?? return 1
@@ -49,7 +49,7 @@ pub fn control(args: Vec<str>) -> u8 needs { Needs } {
         let leases = (d.get("leases") ?? .Null).len()
         let busy = if yoke.flag(d,"busy") { "yes" } else { "no" }
         let idle = if yoke.flag(d,"idleExit") { "on" } else { "off" }
-        return print_line("Byoke daemon running, pid $pid\n  build     ${field(d,"buildID")} (protocol ${field(d,"protocolVersion")})\n  socket    ${field(d,"socket")}\n  http      http://127.0.0.1:$port\n  idle exit $idle\n  busy      $busy\n  phase     ${field(d,"phase")}\n  leases    $leases")
+        return print_line("byoke daemon running, pid $pid\n  build     ${field(d,"buildID")} (protocol ${field(d,"protocolVersion")})\n  socket    ${field(d,"socket")}\n  http      http://127.0.0.1:$port\n  idle exit $idle\n  busy      $busy\n  phase     ${field(d,"phase")}\n  leases    $leases")
     }
 
     let body = if op=="stop" { yoke.Obj.new().bool("force",args.contains("--force")).done() }
@@ -66,7 +66,7 @@ pub fn control(args: Vec<str>) -> u8 needs { Needs } {
         if op=="restart" { let _ = connect() ?? return 1
             if !json { return control(["status"]) } }
     }
-    print_line(if json { result.encode() } else if op=="stop" { "Byoke daemon $pid stopped." } else { "Byoke daemon $pid restarts once its turns finish." })
+    print_line(if json { result.encode() } else if op=="stop" { "byoke daemon $pid stopped." } else { "byoke daemon $pid restarts once its turns finish." })
 }
 
 pub fn resume(args: Vec<str>) -> u8 needs { Needs } {

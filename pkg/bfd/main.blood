@@ -640,7 +640,7 @@ priv fn assemble(move spec: cli.Spec, move line: RawLine) -> Options fails { Fau
     if o.prune && o.sizes.len() > 0 {
         fail Fault.Message { text: "the argument '--prune' cannot be used with '--size'" }
     }
-    // Byoke only searches. Never dispatch a command, query Directory Services, or read an index.
+    // byoke only searches. Never dispatch a command, query Directory Services, or read an index.
     if exec.len() > 0 || o.list_details || o.batch_size_given || o.owner_spec.is_some() || o.tracked {
         fail Fault.Message { text: "unsupported option in embedded file search" }
     }

@@ -65,8 +65,8 @@ def run(binary):
                     p.terminate()
         old = root / "previous"
         raw = exe.read_bytes()
-        assert b"byoke-0.6.0" in raw
-        old.write_bytes(raw.replace(b"byoke-0.6.0", b"byoke-0.0.9"))
+        assert b"byoke-0.7.0" in raw
+        old.write_bytes(raw.replace(b"byoke-0.7.0", b"byoke-0.0.9"))
         old.chmod(0o700)
         with start(
             old, home, replies=[dict(text="slow text", chunks=3, delay=0.5)]

@@ -1,0 +1,31 @@
+namespace store
+
+test "store: delegate billing follows ownership once and prices each request separately" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = Store.open("${dir.path()}/usage.db")?
+        defer Store.close(move s)
+        s.open_cooperation()?
+        for id in ["root","child","grandchild","other"] { let _ = s.create(NewSession {id:.Some(id.clone())})? }
+        s.delegate("root","child","first",true)?
+        s.delegate("child","grandchild","second",true)?
+        for id in ["root","other"] {
+            s.record_usage(UsageRecord {session_id:.Some(id.clone()),provider:"codex",model:.Some("gpt-6.3-astra"),
+                usage:.Some(yoke.Usage {input:100, cached:50, cache_creation:10, output:20, reasoning:15})})?
+        }
+        s.record_usage(UsageRecord {session_id:.Some("child"),provider:"codex",model:.Some("gpt-6.3-astra"),usage:.Some(yoke.Usage {input:300000})})?
+        s.record_usage(UsageRecord {session_id:.Some("grandchild"),provider:"custom",usage:.Some(yoke.Usage {input:4})})?
+        s.record_usage(UsageRecord {session_id:.Some("grandchild"),provider:"codex",model:.Some("gpt-6.3-astra")})?
+        let r = std.json.Value.parse(s.usage_report("root")?)?
+        let t = r.get("subtree") ?? .Null
+        assert yoke.opt_u64(t,"requests")==.Some(4) && yoke.opt_u64(t,"totalTokens")==.Some(300124)
+        assert yoke.opt_u64(t,"unknownCostRequests")==.Some(2)
+        assert yoke.opt_u64(t,"cacheWriteTokens")==.Some(10) && yoke.opt_u64(t,"reasoningTokens")==.Some(15)
+        assert yoke.opt_u64(r.get("session") ?? .Null,"totalTokens")==.Some(120)
+        let cost = (t.get("estimatedCostUSD") ?? .Null).as_f64() ?? 0.0
+        assert cost>4.801239 && cost<4.801241
+        let child = std.json.Value.parse(s.usage_report("grandchild")?)?
+        assert ((child.get("subtree") ?? .Null).get("estimatedCostUSD") ?? .Null).is_null()
+    }
+}

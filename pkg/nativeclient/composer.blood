@@ -1,0 +1,46 @@
+/// The AppKit text view behind the prompt. The caller owns the draft and the layout.
+namespace nativeclient
+
+pub enum Typed { Edited(str), TooLong, Submit, Escape, New, Palette, Refresh }
+
+/// Place the editor in window points. Zero width hides it. Returns the height its
+/// text needs, or none when there is no window, as in a headless render.
+pub fn place_editor(x: f32,y: f32,w: f32,h: f32,ink: u32,caret: u32,draft: str) -> Option<f32> needs { Socket } {
+    let height = Socket.composer(x.to_f64(),y.to_f64(),w.to_f64(),h.to_f64(),ink,caret,std.bytes.of_str(draft).view_of())
+    if height<0 { .None } else { .Some(height.to_f32()) }
+}
+
+/// Becomes readable when the editor has events. Negative before the first placement.
+pub fn editor_fd() -> i32 needs { Socket } { Socket.composer_fd() }
+
+pub fn focus_editor() needs { Socket } { Socket.composer_focus() }
+
+pub fn typed() -> Vec<Typed> needs { Socket } {
+    let out: Vec<Typed> = []
+    while true {
+        match Socket.composer_event() {
+            1 => {
+                let bytes = Vec.filled<u8>(1_048_576,0)
+                let n = Socket.composer_text(mut bytes)
+                if n<0 || n.to_u64()>bytes.len() { out.push(.TooLong); continue }
+                out.push(.Edited(std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? continue))
+            }
+            2 => out.push(.Submit)
+            3 => out.push(.Escape)
+            4 => out.push(.New)
+            5 => out.push(.Palette)
+            6 => out.push(.Refresh)
+            _ => break
+        }
+    }
+    out
+}
+
+/// Printable ASCII widths in ems: regular, semibold, then monospaced.
+pub fn font_widths() -> Vec<f32> needs { Socket } {
+    let out: Vec<f32> = []
+    for face in 0..3 {
+        for c in 32..127 { out.push(Socket.advance(face.to_i32(),c.to_i32()).to_f32()/1000.0) }
+    }
+    out
+}

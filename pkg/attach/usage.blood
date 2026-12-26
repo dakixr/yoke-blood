@@ -1,0 +1,22 @@
+namespace attach
+
+priv fn usage_line(label: str, t: std.json.Value) -> str {
+    let line = "$label · ${number(t,"requests")} requests · ${number(t,"inputTokens")} in (${number(t,"cachedInputTokens")} cached, ${number(t,"cacheWriteTokens")} written) · ${number(t,"outputTokens")} out · ${number(t,"totalTokens")} total"
+    if get(t,"estimatedCostUSD").as_f64() is .Some(cost) {
+        line.push(" · est. USD ${std.text.fmt_f64_fixed_ties_even(cost,6)}")
+    }
+    let unknown = number(t,"unknownCostRequests")
+    if unknown>0 { line.push(" · $unknown unpriced") }
+    line
+}
+
+priv fn usage_text(report: std.json.Value) -> str {
+    let lines: Vec<str> = [usage_line("Session",get(report,"session"))]
+    if rows(get(report,"sessions")).len()>1 {
+        lines.push(usage_line("With delegates",get(report,"subtree")))
+    }
+    for m in rows(get(report,"models")) {
+        lines.push(usage_line("${field(m,"provider")}:${field(m,"model")}",m))
+    }
+    std.text.join(lines,"\n")
+}

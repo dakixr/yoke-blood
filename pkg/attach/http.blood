@@ -18,8 +18,8 @@ pub shareable service Discovery { fn resolve(previous: Endpoint) -> Endpoint }
 pub layer Fixed: Discovery { fn resolve(previous: Endpoint) -> Endpoint { previous.clone() } }
 
 priv struct Error { text: str, code: str = "", lost: bool = false, details: std.json.Value = .Null }
-priv fn offline() -> Error { Error { text: "Cannot connect to the Byoke daemon.", lost: true } }
-priv fn invalid() -> Error { Error { text: "Invalid response from the Byoke daemon." } }
+priv fn offline() -> Error { Error { text: "Cannot connect to the byoke daemon.", lost: true } }
+priv fn invalid() -> Error { Error { text: "Invalid response from the byoke daemon." } }
 
 priv fn escape(s: str) -> str {
     let hex = "0123456789ABCDEF"

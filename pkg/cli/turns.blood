@@ -184,7 +184,8 @@ pub fn Ui.submit(mut u: Ui, text: str, queue: bool, now: u64) needs { Backend } 
         u.local.push(id.clone())
         u.say(.User(text.clone()))
     }
-    if !busy || steer {
+    if u.view.queue.recovery!="" { u.review_queue() }
+    else if !busy || steer {
         if steer {
             let old: str = if u.view.input.len() > 0 { u.view.input.clone() } else { u.turn.input.clone() }
             if old.len() > 0 && !u.fenced.contains(old) { u.fenced.push(old.clone()) }

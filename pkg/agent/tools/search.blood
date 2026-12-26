@@ -24,7 +24,7 @@ pub fn find_search_binary(name: str, path: str) -> Option<str> needs { std.sys.F
 /// Re-execute this binary with a private command. Each search can use its own working
 /// directory, timeout and worker pool, including when a tool batch runs concurrently.
 priv fn search(w: Workspace, name: str, move args: Vec<str>, dir: str) -> Result<Ran, str> needs { std.sys.Process } {
-    if !w.search_binary.starts_with("/") { return .Err("Cannot locate the Byoke executable for $name") }
+    if !w.search_binary.starts_with("/") { return .Err("Cannot locate the byoke executable for $name") }
     let cmd = std.sys.command(w.search_binary)
     let argv: Vec<str> = ["daemon-search", name.clone()]
     argv.append_move(move args)

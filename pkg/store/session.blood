@@ -187,8 +187,8 @@ priv fn load_session(mut db: bsqlite.Database, id: str) -> Session needs { std.s
 /// Writes everything added to the tree since it was loaded or saved, all or nothing.
 ///
 /// Fails with `TreeConflict` when another writer changed the stored tree first.
-pub fn Store.save(mut s: Store, mut session: Session) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    let _ = save_tree(mut s, mut session, false)?
+pub fn Store.save(mut s: Store, mut session: Session, finished: Option<SavedTurn> = .None) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let _ = save_tree(mut s, mut session, false,finished)?
 }
 
 /// Like `save`, but keeps this branch when another writer changed the tree: both branches
@@ -203,7 +203,7 @@ pub fn Store.save_branch(mut s: Store, mut session: Session) needs { std.sys.Fs,
 }
 
 /// Returns whether the stored tree holds changes that `session` does not.
-priv fn save_tree(mut s: Store, mut session: Session, merge: bool) -> bool
+priv fn save_tree(mut s: Store, mut session: Session, merge: bool,finished: Option<SavedTurn> = .None) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     if !session.tree.is_dirty() { return false }
     let id = session.info.id.clone()
@@ -236,6 +236,7 @@ priv fn save_tree(mut s: Store, mut session: Session, merge: bool) -> bool
             message_bytes = message_bytes + ?, updated_at = ?, last_user_at = ?, import_hold = 0 WHERE id = ?
             """, [opt_text(tree.leaf_id()), int(old.tree_rev + 1), int(rev), int(after + fresh.len), int(fresh.len), int(bytes),
             text(at), opt_text(user), text(id)])?
+        if finished is .Some(turn) { record_turn(mut db,id,turn)? }
         (find_info(mut db, id)?, old.tree_rev != known)
     })?
     mark_saved(mut session.tree)

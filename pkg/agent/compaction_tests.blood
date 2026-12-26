@@ -28,7 +28,7 @@ priv fn history_session() -> Session {
 }
 
 test "manual checkpoint retains truncated values and active skills without tool context" {
-    provide { Summary } {
+    provide { Summary, Local } {
         let s = history_session()
         compact(mut s)?
         let messages = s.context()
@@ -44,7 +44,7 @@ test "manual checkpoint retains truncated values and active skills without tool 
 }
 
 test "a smaller model that cannot fit the handoff leaves the original context intact" {
-    provide { Summary } {
+    provide { Summary, Local } {
         let s = history_session()
         let p = s.provider.clone()
         p.context_window = 100
@@ -74,9 +74,18 @@ priv layer NoSummary: Model {
 
 test "cold compaction rejects commentary and preserves the previous checkpoint and usage" {
     let s=history_session()
-    provide { Summary } { assert cold_compact(mut s) }
+    provide { Summary, Local } { assert cold_compact(mut s) }
     s.last_usage=Usage {input:123}
     let before=s.context()
-    provide { NoSummary } { assert !cold_compact(mut s) }
+    provide { NoSummary, Local } { assert !cold_compact(mut s) }
     assert s.context()==before && s.checkpoints.len()==1 && s.last_usage.input==123
+}
+
+test "only accepted compaction switches the instruction prefix" {
+    let s=history_session()
+    s.next_preamble=.Some([Message.system("changed")])
+    provide { NoSummary, Local } { assert !cold_compact(mut s) }
+    assert s.context()[0].content=="instructions"
+    provide { Summary, Local } { assert cold_compact(mut s) }
+    assert s.context()[0].content=="changed"
 }

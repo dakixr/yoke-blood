@@ -7,7 +7,7 @@ priv fn pause(i: store.Input) -> str {
     match i.phase { .Paused(.Workspace) => q("workspace"), .Paused(.User) => q("user"), _ => "null" }
 }
 priv fn hold(queue: store.Queue) -> str {
-    match queue.held { .Some(reason) => yoke.Obj.new().str("reason",reason).done(), .None => "null" }
+    match queue.held { .Some(reason) => yoke.Obj.new().str("reason",if reason=="review" { "daemon_restart" } else { reason }).done(), .None => "null" }
 }
 priv fn input_obj(i: store.Input,k: str) -> yoke.Obj {
     let turn = match i.phase { .Running(t) => "$t", _ => "null" }
@@ -16,12 +16,19 @@ priv fn input_obj(i: store.Input,k: str) -> yoke.Obj {
         .raw("position",if i.phase.is_waiting() { "${i.position}" } else { "null" }).raw("pauseCause",pause(i))
         .raw("turnID",turn).raw("outcome",outcome).raw("clientID",opt(i.client_id)).str("prompt",i.prompt)
 }
+priv fn recovery_json(queue: store.Queue) -> str {
+    if queue.recovery=="" { "null" } else {
+        yoke.Obj.new().str("id",queue.recovery).raw("interruptedInputIDs",queue.interrupted)
+            .str("message","Review interrupted work and external effects. Resuming runs saved queued items only.").done()
+    }
+}
 priv fn queue_json(queue: store.Queue) -> str {
     let items = queue.items.map({ i =>
         yoke.Obj.new().str("id",i.id).raw("prompt",prompt_json(i)).str("delivery",i.delivery.name())
             .bool("paused",i.phase is .Paused(_)).str("createdAt",i.created_at).raw("pauseCause",pause(i)).done()
     })
     yoke.Obj.new().raw("revision","${queue.revision}").raw("items",yoke.json_list(items)).raw("held",hold(queue))
+        .raw("recovery",recovery_json(queue))
         .raw("pendingImages",queue.pending_images).raw("inputRevision","${queue.input_revision}").done()
 }
 
@@ -218,7 +225,22 @@ priv fn inputs(mut s: Server,mut db: store.Store,id: str,r: Request,route: str,p
         "POST prompt" => return submit(mut s,mut db,id,r.body)?,
         "GET queue" => return data(queue_json(db.queue(id)?)),
         "PATCH queue" => return edit(mut s,mut db,id,r.body)?,
+        "POST recovery" => {
+            let queue=db.queue(id)?
+            let origin=db.info(id)?.origin
+            if !db.ack_review(id,field(r.body,"id"))? { return problem(409,"recovery_hold_changed") }
+            // Never replace a vanished client’s permissions with full access.
+            for i in queue.items {
+                if !s.bindings.contains("$id:${i.id}") && (i.client_id.is_some() || i.skill==.Some("yoke:coordination") || (i.seq==1 && (origin=="delegate" || origin=="agent"))) {
+                    s.bindings.insert("$id:${i.id}",("","plan",false))
+                }
+            }
+            queue_changed(s,mut db,id)?
+            wake(mut s,mut db,id)?
+            return data(queue_json(db.queue(id)?))
+        },
         "POST queue/resume" => {
+            if db.queue(id)?.recovery!="" { return problem(409,"recovery_review_required") }
             held(s,mut db,id,"")?
             wake(mut s,mut db,id)?
             return data(queue_json(db.queue(id)?))

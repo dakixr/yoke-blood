@@ -252,7 +252,10 @@ priv fn act(mut u: Ui, a: Action, now: u64) needs { Backend, std.sys.Fs, std.sys
             u.run_line(text, a == .QueuePrompt, now)
         },
         .Stop => { let _ = u.stop_turn(now) },
-        .Resume => Backend.send(.ResumeQueue),
+        .Resume => {
+            if u.view.queue.recovery!="" { u.review_queue() }
+            else { Backend.send(.ResumeQueue) }
+        },
         .Effort => {
             let next = next_effort(u.session.effort, u.session.efforts)
             u.session.effort = next.clone()
@@ -281,6 +284,10 @@ priv fn act(mut u: Ui, a: Action, now: u64) needs { Backend, std.sys.Fs, std.sys
 pub fn Ui.load(mut u: Ui, why: Ask, what: Query) needs { Backend } {
     u.ask = why.clone()
     Backend.send(.Load(what.clone()))
+}
+
+pub fn Ui.review_queue(mut u: Ui) {
+    u.note("${u.view.queue.review} Run /queue recover ${u.view.queue.recovery}")
 }
 
 pub fn Ui.open_queue(mut u: Ui) {

@@ -17,7 +17,7 @@ priv struct Chain {
 
 priv fn extends_history(c: Chain, r: Request, account_id: Option<str>) -> bool {
     if c.raw.len() == 0 || c.account_id != account_id || c.fields != stable_fields(r) { return false }
-    if c.visible.len() > r.input.len() { return false }
+    if c.visible.len() >= r.input.len() { return false }
     for i in 0..c.visible.len() { if c.visible[i] != r.input[i] { return false } }
     true
 }
@@ -45,14 +45,10 @@ priv fn remember(mut c: Chain, r: Request, done: Finished, account_id: Option<st
     if !c.continued { c.raw = [] }
     c.raw.append_move(std.mem.take(mut c.sent))
     c.visible = r.input.clone()
-    for item in output {
-        let v = std.json.Value.parse(item) ?? std.json.Value.Null
-        match read_item(v, "0") {
-            .Message { role, texts, .. } => c.visible.push(visible_message(role, texts)),
-            .Call { call_id, name, arguments, .. } =>
-                c.visible.push(yoke.call_item(call_id, name, if arguments.len() > 0 { arguments } else { "{}" })),
-            .Other => {},
-        }
+    if !append_reply(mut c.visible, output, done.reply.message) {
+        // An incomplete stream or conflicting snapshot cannot anchor a later turn.
+        c = Chain {}
+        return
     }
     c.raw.append_move(output)
     c.fields = stable_fields(r)
@@ -60,11 +56,33 @@ priv fn remember(mut c: Chain, r: Request, done: Finished, account_id: Option<st
     c.account_id = account_id.clone()
 }
 
-/// Output parts are always `output_text`, whatever the role.
-priv fn visible_message(role: str, texts: Vec<str>) -> str {
-    if role == "assistant" { return yoke.text_item(role, texts) }
-    let parts = texts.map({ t => yoke.Obj.new().str("type", "output_text").str("text", t).done() })
-    yoke.Obj.new().str("role", role).raw("content", yoke.json_list(parts)).done()
+/// A stream can split one assistant reply across several output items. The
+/// transcript joins their text, then stores the calls. Only keep an anchor if
+/// these two representations agree exactly, including order and call arguments.
+priv fn append_reply(mut visible: Vec<str>, output: Vec<str>, m: yoke.Message) -> bool {
+    let text: str = ""
+    let calls: u64 = 0
+    for item in output {
+        let v = std.json.Value.parse(item) ?? return false
+        match read_item(v, "0") {
+            .Message { role, texts, .. } => {
+                if role != "assistant" || calls > 0 { return false }
+                for part in texts { text.push(part) }
+            },
+            .Call { call_id, name, arguments, .. } => {
+                if calls >= m.calls.len() { return false }
+                let call = m.calls[calls]
+                let args = if arguments.len() > 0 { arguments } else { "{}" }
+                if call.id != call_id || call.name != name || call.arguments != args { return false }
+                calls += 1
+            },
+            .Other => {},
+        }
+    }
+    if text != m.content || calls != m.calls.len() || (text.len() == 0 && calls == 0) { return false }
+    if text.len() > 0 { visible.push(yoke.text_item("assistant", [text])) }
+    for call in m.calls { visible.push(yoke.call_item(call.id, call.name, call.arguments)) }
+    true
 }
 
 /// Rebuilds output items when the stream carried none.

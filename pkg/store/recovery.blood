@@ -1,0 +1,70 @@
+namespace store
+
+/// One marker per session, committed with its tree. It bridges the crash window
+/// between saving the answer, settling the input and updating the delegate.
+pub struct SavedTurn { input: str, answer: str }
+
+priv fn record_turn(mut db: bsqlite.Database,id: str,turn: SavedTurn) needs { std.sys.Fs } fails { Error } {
+    let _=run(mut db,"INSERT OR REPLACE INTO saved_turns(session,input,answer) VALUES (?,?,?)",
+        [text(id),text(turn.input),text(turn.answer)])?
+}
+
+pub fn Store.saved_turn(mut s: Store,id: str) -> Option<SavedTurn> needs { std.sys.Fs } fails { Error } {
+    let r=first(mut s.db,"SELECT input,answer FROM saved_turns WHERE session=?",[text(id)])? ?? return .None
+    .Some(SavedTurn {input:row_text(r,0)?,answer:row_text(r,1)?})
+}
+
+pub fn Store.forget_turn(mut s: Store,id: str) needs { std.sys.Fs } fails { Error } {
+    let _=run(mut s.db,"DELETE FROM saved_turns WHERE session=?",[text(id)])?
+}
+
+/// The review token and interrupted identities survive repeated restarts,
+/// editing the queue and removing its last item.
+pub fn Store.require_review(mut s: Store,id: str,ids: Vec<str>) needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Error } {
+    let token=random_hex(16)?
+    write(mut s.db,{ mut db =>
+        let q=read_queue(mut db,id)?
+        if q.recovery!="" { return }
+        let _=run(mut db,"INSERT INTO recovery_holds(session,token,inputs) VALUES (?,?,?)",
+            [text(id),text(token),text(std.json.encode(ids))])?
+        q.held=.Some("review")
+        q.revision+=1
+        q.input_revision+=1
+        write_queue(mut db,id,mut q)?
+    })?
+}
+
+pub fn Store.ack_review(mut s: Store,id: str,token: str) -> bool needs { std.sys.Fs,std.sys.Clock } fails { Error } {
+    write(mut s.db,{ mut db =>
+        let q=read_queue(mut db,id)?
+        if token=="" || q.recovery!=token { return false }
+        let _=run(mut db,"DELETE FROM recovery_holds WHERE session=?",[text(id)])?
+        q.held=.None
+        q.revision+=1
+        q.input_revision+=1
+        write_queue(mut db,id,mut q)?
+        true
+    })?
+}
+
+/// Include tasks with no admission (the process died while spawning), plus
+/// answers committed before the daemon could settle their input.
+pub fn Store.repair_sessions(mut s: Store) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<str> = []
+    for r in rows(mut s.db,"""
+        SELECT session_id FROM inputs WHERE phase IN ('running','promoted')
+        UNION SELECT session FROM saved_turns
+        UNION SELECT child FROM delegated WHERE state IN ('running','waiting_for_children')
+        """)? { ids.push(row_text(r,0)?) }
+    ids
+}
+
+pub fn Store.pending_callbacks(mut s: Store) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<str> = []
+    for r in rows(mut s.db,"""
+        SELECT DISTINCT owner FROM delegated WHERE delivered=0 AND state NOT IN ('running','waiting_for_children')
+            AND (callback=1 OR owner IN (SELECT child FROM delegated WHERE state='waiting_for_children'))
+        UNION SELECT recipient FROM mailbox WHERE consumed=0 AND notified=0
+        """)? { ids.push(row_text(r,0)?) }
+    ids
+}

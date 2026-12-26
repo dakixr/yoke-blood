@@ -471,7 +471,7 @@ priv fn run_with_args(argv: [str], raw_words: Vec<std.bytes.Bytes>) -> RunResult
 
 priv fn run_with_raw_args(raw_words: Vec<std.bytes.Bytes>) -> RunResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Process, walk.DarwinBulkSys, std.sys.Clock } fails { Fault, std.sys.IoError, Malformed, std.os.Errno, regex.Refused, NotFound } {
     check_argv_utf8_cli(raw_words.view_of(), std.os.target_os())?
-    // Byoke supplies the complete search request. Never read a CLI config or write an index.
+    // byoke supplies the complete search request. Never read a CLI config or write an index.
     let opts: Options = parse_argv_bytes(raw_words.view_of())?
     opts.cache = .Some(false)
     if opts.search_zip { fail Fault.Usage { msg: "bgrep: compressed search is disabled" } }

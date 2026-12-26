@@ -1,38 +1,14 @@
 namespace desktop
 
-/// Render fenced blocks and headings with native text runs. Copy always uses the source.
-priv fn message_text(mut v: ui.View<Msg>,p: Palette,source: str) {
-    let normal=label_style(mut v,p.text,15.0)
-    let heading=label_style(mut v,p.text,17.0,ui.FACE_SEMIBOLD)
-    let code=label_style(mut v,p.accent,13.0,ui.FACE_MONO)
-    let fenced=false
-    // Bound node count for generated logs and minified text. Copy retains the full message.
-    let content=source[0..source.floor_char_boundary(std.num.min(source.len(),65536))].clone()
-    let lines=content.split("\n")
-    for i in 0..std.num.min(lines.len(),500) {
-        let line=lines[i]
-        if line.starts_with("```") { fenced=!fenced; continue }
-        if fenced { v.label_styled(line,code) }
-        else if line.starts_with("# ") || line.starts_with("## ") || line.starts_with("### ") {
-            let at=line.find(" ") ?? continue
-            v.label_styled(line[at+1..],heading)
-        } else if line.starts_with("- ") { v.label_styled("•  ${line[2..]}",normal) }
-        else if line.trim()=="" { v.spacer("gap$i",.Fill,.Fixed(5.0)) }
-        else { v.label_styled(line,normal) }
-    }
-    if lines.len()>500 || content.len()<source.len() {
-        button(mut v,p,"web-message","Open full response in browser ↗",.Web,"active")
-    }
-}
-
 priv fn transcript(mut v: ui.View<Msg>,s: State,p: Palette) {
     let count=s.data.messages.len()
     let start=count-std.num.min(s.count,count)
-    v.scroll("thread-${s.data.session.id}-$start",ui.Box {h:.Fill,gap:12.0,pad:ui.Insets.xy(4.0,3.0)}) {mut v =>
-        if start>0 || s.data.more || s.count>8 {
+    let answer=std.num.min(882.0,v.width()-rail_width(v.width())-1.0)-32.0-90.0
+    v.scroll("thread-${s.data.session.id}-${s.page}",ui.Box {h:.Fill,gap:27.0,pad:ui.Insets.xy(0.0,16.0)}) {mut v =>
+        if start>0 || s.data.more || s.page>0 {
             v.row("history",ui.Box {gap:8.0,align:.Center}) {mut v =>
                 if start>0 || s.data.more { button(mut v,p,"older","Show earlier",.Older) }
-                if s.count>8 { button(mut v,p,"latest","Back to latest",.Latest) }
+                if s.page>0 { button(mut v,p,"latest","Back to latest",.Latest) }
             }
         }
         if count==0 {
@@ -41,7 +17,7 @@ priv fn transcript(mut v: ui.View<Msg>,s: State,p: Palette) {
         for i in start..count {
             let m=s.data.messages[i]
             if m.role=="tool" {
-                v.col_ix(i,ui.Box {gap:7.0}) {mut v =>
+                v.col_ix(i,ui.Box {gap:7.0,pad:ui.Insets { left:90.0,top:0.0,right:0.0,bottom:0.0,specified:true }}) {mut v =>
                     let open=s.expanded==i+1
                     let ink=if m.text.ends_with("failed") { p.danger } else { p.muted }
                     v.row("tool",ui.Box {align:.Center,gap:8.0}) {mut v =>
@@ -61,23 +37,34 @@ priv fn transcript(mut v: ui.View<Msg>,s: State,p: Palette) {
                 }
             } else {
                 let mine=m.role=="user"
-                let style=if mine { panel_style(mut v,p) } else { ui.StyleId.none() }
-                v.col_ix(i,ui.Box {gap:4.0,style,pad:ui.Insets.xy(15.0,9.0)}) {mut v =>
-                    v.row("byline",ui.Box {align:.Center,gap:6.0}) {mut v =>
-                        if !mine { symbol(mut v,"point.3.connected.trianglepath.dotted",18.0,p.accent) }
-                        let author=if mine { "You" } else if m.role=="assistant" { "Byoke" } else { "Session" }
-                        v.text("author",author,label_style(mut v,if mine { p.muted } else { p.accent },13.0,ui.FACE_SEMIBOLD))
+                v.row_ix(i,ui.Box {gap:12.0,align:.Start}) {mut v =>
+                    if mine {
                         v.space()
-                        button(mut v,p,"copy","Copy",.Copy(m.text.clone()),"subtle")
+                        v.row("mine",ui.Box {w:.Hug}) {mut v =>
+                            v.col("bubble",ui.Box {w:.Hug,max_w:if v.width()>1100.0 { 640.0 } else { 385.0 },pad:ui.Insets.xy(12.0,12.0),style:v.style(ui.Style {bg:.Some(p.surface),radius:6.0})}) {mut v =>
+                                v.text("message",m.text,label_style(mut v,p.text,13.5))
+                            }
+                            v.rect("bar",ui.Box {w:.Fixed(2.0),h:.Fill,style:v.style(ui.Style {bg:.Some(p.strong)})})
+                        }
+                        byline(mut v,p,m,"You")
+                    } else {
+                        byline(mut v,p,m,if m.role=="assistant" { "Assistant" } else { "Session" })
+                        v.col("answer",ui.Box {gap:5.0}) {mut v => message_text(mut v,p,s.metrics,m.text,answer) }
                     }
-                    if mine { v.text("message",m.text,label_style(mut v,p.text,15.0)) }
-                    else { message_text(mut v,p,m.text) }
                 }
             }
         }
         if !s.data.running && s.data.activity!="" {
             v.text("failure",s.data.activity,label_style(mut v,p.danger,13.0))
         }
+    }
+}
+
+priv fn byline(mut v: ui.View<Msg>,p: Palette,m: nativeclient.Message,author: str) {
+    v.col("author",ui.Box {w:.Fixed(78.0),gap:3.0,align:if author=="You" { .Start } else { .End }}) {mut v =>
+        v.text("name",author,label_style(mut v,p.muted,10.5,ui.FACE_BOLD))
+        v.text("time",m.time,label_style(mut v,p.muted,10.0))
+        if v.hover_within(v.scope_id()) { button(mut v,p,"copy","Copy",.Copy(m.text.clone()),"quiet") }
     }
 }
 
@@ -89,12 +76,55 @@ priv fn panel(mut v: ui.View<Msg>,s: State,p: Palette) {
         if s.panel=="inbox" || s.panel=="tasks" {
             button(mut v,p,"tasks","Tasks",.TogglePanel("tasks"),if s.panel=="tasks" { "active" } else { "" })
             button(mut v,p,"inbox","Inbox",.TogglePanel("inbox"),if s.panel=="inbox" { "active" } else { "" })
-        } else { v.text("heading",if s.panel=="models" { "Model and reasoning" } else { "Session settings" },title) }
+        } else { v.text("heading",match s.panel { "models" => "Model and reasoning", "themes" => "Appearance", "commands" => "Command palette", "inspect" => "Usage and model context", _ => "Session settings" },title) }
         v.space()
         button(mut v,p,"close","Back to chat",.Close)
     }
     v.scroll(s.panel,ui.Box {h:.Fill,gap:12.0}) {mut v =>
-        if s.panel=="models" {
+        if s.panel=="commands" {
+            button(mut v,p,"new","New session    ⌘N",.New)
+            button(mut v,p,"themes","Appearance",.TogglePanel("themes"))
+            button(mut v,p,"refresh","Refresh    ⌘R",.Refresh)
+            if info.id!="" {
+                button(mut v,p,"opts","Session settings",.TogglePanel("options"))
+                button(mut v,p,"inspect","Usage and model context",.TogglePanel("inspect"))
+                button(mut v,p,"tasks","Delegates and inbox",.TogglePanel("tasks"))
+                button(mut v,p,"models","Change model",.TogglePanel("models"))
+                button(mut v,p,"browser","Open in browser ↗",.Web)
+            }
+        } else if s.panel=="themes" {
+            let light=is_light(s.theme)
+            let current=theme_name(s.theme)
+            v.row("modes",ui.Box {gap:6.0}) {mut v =>
+                button(mut v,p,"dark","Dark",.ChooseTheme("$current dark"),if light { "" } else { "active" })
+                button(mut v,p,"light","Light",.ChooseTheme("$current light"),if light { "active" } else { "" })
+            }
+            for (name,label) in theme_list() {
+                let choice=if light { "$name light" } else { "$name dark" }
+                let colors=palette(choice)
+                v.row(name,ui.Box {gap:12.0,align:.Center,style:v.style(ui.Style {bg:.Some(colors.base),border:.Some(if name==current { p.accent } else { colors.strong }),border_w:1.0,radius:10.0}),pad:ui.Insets.all(15.0)}) {mut v =>
+                    v.text("name",label,label_style(mut v,colors.text,14.0,ui.FACE_MEDIUM))
+                    v.space()
+                    let swatches: Vec<ui.Color>=[colors.accent,colors.working,colors.done,colors.attention,colors.danger]
+                    for i in 0..swatches.len() {
+                        v.row_ix(i,ui.Box {w:.Fixed(14.0),h:.Fixed(14.0),style:v.style(ui.Style {bg:.Some(swatches[i]),radius:7.0})}) {mut _v => }
+                    }
+                    symbol(mut v,if name==current { "checkmark.circle.fill" } else { "circle" },20.0,colors.accent)
+                }
+                v.on_click(.ChooseTheme(choice))
+            }
+        } else if s.panel=="inspect" {
+            for i in 0..s.report.len() {
+                let row=s.report[i]
+                v.col_ix(i,ui.Box {gap:5.0,pad:ui.Insets.all(10.0),style:panel_style(mut v,p)}) {mut v =>
+                    v.row("head",ui.Box {align:.Center}) {mut v =>
+                        v.text_box("title",row.title,.Fill,.Hug,label_style(mut v,p.text,13.0,ui.FACE_SEMIBOLD))
+                        button(mut v,p,"copy","Copy",.Copy(row.body.clone()),"quiet")
+                    }
+                    v.text("body",row.body,muted)
+                }
+            }
+        } else if s.panel=="models" {
             for model in s.models {
                 if model.provider==info.provider && model.model==info.model && model.efforts.len()>0 {
                     v.row("efforts",ui.Box {align:.Center,gap:6.0}) {mut v =>
@@ -146,7 +176,7 @@ priv fn panel(mut v: ui.View<Msg>,s: State,p: Palette) {
                     } else { button(mut v,p,"result","Result",.Result(task.id.clone())) }
                 }
             }
-            if s.detail!="" { message_text(mut v,p,s.detail) }
+            if s.detail!="" { message_text(mut v,p,s.metrics,s.detail,std.num.min(850.0,v.width()-rail_width(v.width())-33.0)) }
         } else if s.panel=="inbox" {
             if s.mail.len()==0 { v.text("empty","No peer messages yet.",muted) }
             for i in 0..s.mail.len() {

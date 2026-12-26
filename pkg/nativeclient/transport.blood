@@ -1,6 +1,14 @@
 namespace nativeclient
 
 pub shareable extern service Socket {
+    priv fn composer(x: f64,y: f64,w: f64,h: f64,ink: u32,caret: u32,draft: [u8]) -> i64 = "bn_composer";
+    priv fn composer_fd() -> i32 = "bn_composer_fd";
+    priv fn composer_event() -> i32 = "bn_composer_event";
+    priv fn composer_text(mut out: [u8]) -> i64 = "bn_composer_text";
+    priv fn composer_focus() = "bn_composer_focus";
+    priv fn advance(face: i32,character: i32) -> i64 = "bn_advance";
+    priv fn now() -> i64 = "bn_now";
+    priv fn minutes(epoch: i64) -> i64 = "bn_minutes";
     priv fn start(path: [u8]) -> i32 = "bn_start";
     priv fn open(path: [u8],port: i32,data: [u8]) -> i32 = "bn_open";
     priv fn read(fd: i32,mut out: [u8]) -> i64 = "bn_read";
@@ -35,7 +43,7 @@ priv fn escape(value: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn invalid() -> Error { Error {text:"Invalid response from the Byoke daemon."} }
+priv fn invalid() -> Error { Error {text:"Invalid response from the byoke daemon."} }
 
 priv fn parse(raw: str) -> std.json.Value fails { Error } {
     let at = raw.find("\r\n\r\n") ?? fail invalid()
@@ -45,24 +53,30 @@ priv fn parse(raw: str) -> std.json.Value fails { Error } {
     if code<200 || code>=300 {
         let e = value.get("error") ?? .Null
         let message = field(e,"message")
-        fail Error {text:if message!="" { message } else { "Byoke returned HTTP $code." }}
+        fail Error {text:if message!="" { message } else { "byoke returned HTTP $code." }}
     }
     if value.get_view("data").is_none() { fail invalid() }
     value
 }
 
 priv fn request(method: str,path: str,body: str = "") -> std.json.Value needs { Needs } fails { Error } {
+    exchange(method,path,body,"application/json")?
+}
+
+priv fn exchange(method: str,path: str,body: [u8],mime: str) -> std.json.Value needs { Needs } fails { Error } {
     let home = std.sys.Env.var("HOME") ?? fail Error {text:"Home directory unavailable."}
     let socket = "$home/.byoke/daemon.sock"
-    let raw = "$method /api/v1$path HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
-    let fd = Socket.open(socket,0,raw)
-    if fd<0 && method=="GET" && Socket.start(socket)==0 { fd=Socket.open(socket,0,raw) }
-    if fd<0 { fail Error {text:"Cannot reach Byoke. Install ~/.local/bin/byoke or start byoke serve."} }
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("$method /api/v1$path HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\nContent-Type: $mime\r\nContent-Length: ${body.len()}\r\n\r\n")
+    raw.push_bytes(body)
+    let fd = Socket.open(socket,0,raw.view_of())
+    if fd<0 && method=="GET" && Socket.start(socket)==0 { fd=Socket.open(socket,0,raw.view_of()) }
+    if fd<0 { fail Error {text:"Cannot reach byoke. Install ~/.local/bin/byoke or start byoke serve."} }
     defer { Socket.close(fd) }
     let bytes = std.bytes.Bytes.new()
     let buf = Vec.filled<u8>(16384,0)
     while true {
-        if Socket.wait(fd,-1,3000)<=0 { fail Error {text:"Byoke timed out."} }
+        if Socket.wait(fd,-1,3000)<=0 { fail Error {text:"byoke timed out."} }
         let count = Socket.read(fd,mut buf)
         if count<0 || count.to_u64()>buf.len() { fail invalid() }
         if count==0 { break }

@@ -188,7 +188,7 @@ priv fn trimmed(m: HandoffMessage, room: u64) -> HandoffMessage {
 
 pub fn Handoff.markdown(h: Handoff) -> str {
     let i = h.info
-    let lines: Vec<str> = ["# Byoke session handoff", "", "- Session: `${i.id}`"]
+    let lines: Vec<str> = ["# byoke session handoff", "", "- Session: `${i.id}`"]
     if i.title is .Some(t) { lines.push("- Title: $t") }
     if i.workspace is .Some(w) { lines.push("- Working directory: `$w`") }
     let model: Vec<str> = []

@@ -86,13 +86,24 @@ priv fn skills_at(home: str,dir: str) -> Vec<yoke.Skill> needs { std.sys.Fs, Net
 priv fn skill_json(skill: yoke.Skill,active: bool) -> str {
     yoke.Obj.new().str("name",skill.name).str("description",skill.description).str("sourcePath",skill.file).bool("active",active).done()
 }
+priv fn active_skill_name(text: str) -> Option<str> {
+    if !text.starts_with("Active skill:\nname: ") { return .None }
+    let lines=text.lines()
+    if lines.len()<2 || !lines[1].starts_with("name: ") { return .None }
+    .Some(lines[1][6..].clone())
+}
+
 priv fn skills(mut s: Server,mut db: store.Store,r: Request,id: str,name: str) -> Response needs { Needs } fails { store.Error } {
     let dir = r.query.lookup("directory") ?? s.home.clone()
     let names: Vec<str> = []
     if id!="" {
-        let info = db.info(id)?
-        dir=info.workspace ?? ""
-        names=std.json.decode<Vec<str>>(info.active_skills) ?? []
+        let session = db.load(id)?
+        dir=session.info.workspace ?? ""
+        names=std.json.decode<Vec<str>>(session.info.active_skills) ?? []
+        for e in session.tree.branch() {
+            if e.kind != .SkillEvent { continue }
+            if active_skill_name(e.text()?) is .Some(activated) { names.push(activated) }
+        }
     }
     let available: Vec<str> = []
     let active: Vec<str> = []
@@ -101,8 +112,10 @@ priv fn skills(mut s: Server,mut db: store.Store,r: Request,id: str,name: str) -
         if name!="" && skill.name==name {
             if occupied(runtime(s,id)) { return problem(409,"session_busy") }
             if !enabled {
-                names.push(name.clone())
-                let _ = db.set_skills(id,std.json.encode(names),"[]")?
+                // Keep the accepted prefix intact and activate only on this branch.
+                let session=db.load(id)?
+                let _=session.tree.append_system(yoke.skill_message(skill).content)?
+                db.save(mut session)?
                 let _ = publish(s,mut db,id,"session.skill.activated",skill_json(skill,true))?
             }
             let prompt = field(r.body,"prompt")

@@ -12,6 +12,7 @@ priv fn metadata(v: std.json.Value) -> Session {
         used:number(usage,"input_tokens"),limit:if limit>0 { limit } else { number(v,"contextWindowTokens") },
         pinned:(v.get("pinned") ?? .Null).as_bool() ?? false,updated:field(v.get("time") ?? .Null,"updated"),
         leaf:field(v.get("tree") ?? .Null,"leafID"),
+        delegate:field(v,"origin")=="delegate",
     }
 }
 
@@ -19,12 +20,22 @@ pub fn sessions(search: str = "") -> Vec<Session> needs { Needs } fails { Error 
     let path: str = "/session?archived=false&limit=200"
     if search.trim()!="" { path.push("&search=${escape(search.trim())}") }
     let items = data(path)?
+    let active = data("/session/active")?
     let list: Vec<Session> = []
     for i in 0..items.len() {
         let v = items.at_view(i) ?? continue
-        if field(v,"id")!="" { list.push(metadata(v)) }
+        if field(v,"id")=="" { continue }
+        let item = session_metadata(v)
+        item.state = field(active.get(item.id) ?? .Null,"state")
+        list.push(item)
     }
     list
+}
+
+/// Empty when the directory is not a Git checkout or has a detached HEAD.
+pub fn branch(directory: str) -> str needs { Needs } fails { Error } {
+    let git = data("/location?directory=${escape(directory)}")?.get("git") ?? .Null
+    field(git,"branch")
 }
 
 pub fn models(directory: str) -> Vec<Model> needs { Needs } fails { Error } {
@@ -33,7 +44,7 @@ pub fn models(directory: str) -> Vec<Model> needs { Needs } fails { Error } {
     for i in 0..items.len() {
         let v = items.at_view(i) ?? continue
         let efforts = v.get("reasoningEfforts") ?? .Null
-        let model = Model { provider:field(v,"provider"),model:field(v,"id") }
+        let model = Model { provider:field(v,"provider"),model:field(v,"id"),name:field(v,"name"),default_effort:field(v,"defaultReasoningEffort") }
         for j in 0..efforts.len() {
             let item = efforts.at_view(j) ?? continue
             model.efforts.push(item.as_str() ?? continue)
@@ -63,8 +74,9 @@ priv fn transcript(items: std.json.Value) -> Vec<Message> {
     for i in 0..items.len() {
         let m = items.at_view(items.len()-i-1) ?? continue
         let role = field(m,"type")
+        let stamp = field(m,"timeCreated")
         if role=="control" && field(m,"control")=="interrupted" {
-            messages.push(Message { role:"system",text:"Interrupted" })
+            messages.push(Message { role:"system",text:"Interrupted",time:stamp.clone() })
         }
         if role=="tool" {
             let index = calls.remove(field(m,"callID")) ?? continue
@@ -91,12 +103,14 @@ priv fn transcript(items: std.json.Value) -> Vec<Message> {
                 text.push(field(part,"text"))
             }
         }
-        if text!="" { messages.push(Message {role:role.clone(),text}) }
+        if text!="" { messages.push(Message {role:role.clone(),text,time:stamp.clone()}) }
         if m.get_view("toolCalls") is .Some(batch) {
             for j in 0..batch.len() {
                 let call = batch.at_view(j) ?? continue
                 calls.insert(field(call,"id"),messages.len())
-                messages.push(tool_message(call))
+                let tool = tool_message(call)
+                tool.time = stamp.clone()
+                messages.push(tool)
             }
         }
     }
@@ -110,6 +124,7 @@ pub fn older(mut out: Snapshot) needs { Needs } fails { Error } {
     else if out.messages.len()>0 { return }
     let page = request("GET",path)?
     let messages = transcript(page.get_view("data") ?? fail invalid())
+    for i in 0..messages.len() { messages[i].time = local_time(messages[i].time) }
     let cursor = field(page.get("cursor") ?? .Null,"next")
     if cursor!="" && cursor==out.cursor { fail invalid() }
     out.cursor=cursor
@@ -118,16 +133,25 @@ pub fn older(mut out: Snapshot) needs { Needs } fails { Error } {
     out.messages=messages
 }
 
-pub fn snapshot(id: str,previous: Snapshot = Snapshot {}) -> Snapshot needs { Needs } fails { Error } {
+pub fn snapshot(id: str) -> Snapshot needs { Needs } fails { Error } {
+    let current=Snapshot {}
+    refresh(mut current,id)?
+    current
+}
+
+/// Preserve the displayed transcript until every fallible read has succeeded.
+pub fn refresh(mut previous: Snapshot,id: str) needs { Needs } fails { Error } {
     let path = base(id)
     // Read activity first so a turn finishing between requests cannot appear idle
     // with an earlier transcript. The next refresh clears any residual activity.
     let active = data("/session/active")?.get(id) ?? .Null
-    let session = metadata(data(path)?)
+    let details=data(path)?
+    let session = session_metadata(details)
     if id=="" || session.id!=id { fail invalid() }
     let status = field(active,"state")
     let running = status!="" && status!="idle" && status!="error"
     let out = Snapshot {session,running,activity:if status=="error" { field(active,"error") } else { field(active,"activity") }}
+    out.recovery=field(details.get("recovery") ?? .Null,"id")
     let tasks = data("$path/task")?
     out.session.parent=field(tasks,"parentSessionID")
     if tasks.get_view("tasks") is .Some(items) {
@@ -148,7 +172,9 @@ pub fn snapshot(id: str,previous: Snapshot = Snapshot {}) -> Snapshot needs { Ne
         }
     }
     if previous.session.id==id && previous.session.leaf==out.session.leaf {
-        out.messages=previous.messages.filter({ m => !m.pending })
+        out.messages=std.mem.replace(mut previous.messages,[])
+        let n=out.messages.len()
+        if n>0 && out.messages[n-1].pending { out.messages.truncate(n-1) }
         out.cursor=previous.cursor.clone()
         out.more=previous.more
     } else {
@@ -158,10 +184,10 @@ pub fn snapshot(id: str,previous: Snapshot = Snapshot {}) -> Snapshot needs { Ne
         let input = data("$path/input/${escape(field(active,"inputID"))}") ?? .Null
         let prompt = field(input,"prompt")
         if prompt!="" && !prompt.starts_with("[Internal coordination update]") && field(input,"phase")=="running" {
-            out.messages.push(Message {role:"user",text:prompt,pending:true})
+            out.messages.push(Message {role:"user",text:prompt,pending:true,time:local_time(field(input,"timeCreated"))})
         }
     }
-    out
+    previous=move out
 }
 
 pub struct Mail { sender: str, text: str, created: str }

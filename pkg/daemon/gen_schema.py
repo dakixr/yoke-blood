@@ -7,7 +7,7 @@ import sys
 
 
 def generate(schema):
-    schema["info"]["title"] = "Byoke HTTP API"
+    schema["info"]["title"] = "byoke HTTP API"
     paths = schema["paths"]
     for path in list(paths):
         if any(
@@ -23,6 +23,9 @@ def generate(schema):
         ("create", "post", "Create an independent session", []),
         ("mailbox", "get", "Read peer messages", []),
         ("mailbox", "post", "Send a peer message", ["session_id", "text"]),
+        ("request", "get", "Inspect the last completed conversation request", []),
+        ("usage", "get", "Read token and cost totals including descendants", []),
+        ("recovery", "post", "Acknowledge interruption and resume queued work", ["id"]),
         ("coordinate", "post", "Run a terminal coordination command", ["command"]),
     ]:
         path = "/api/v1/session/{session_id}/" + route
@@ -63,6 +66,23 @@ def generate(schema):
             }
         paths.setdefault(path, {})[method] = op
     components = schema["components"]["schemas"]
+    for name in ("QueueData", "SessionInfo"):
+        components[name]["properties"]["recovery"] = {
+            "anyOf": [
+                {"type": "null"},
+                {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "message": {"type": "string"},
+                        "interruptedInputIDs": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                    },
+                },
+            ]
+        }
     used = set()
     queue = [paths]
     while queue:

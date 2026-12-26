@@ -20,6 +20,8 @@ pub struct Session {
     tools: str
     /// The system prompt, instructions and skill list. Sent before every request.
     preamble: Vec<Message>
+    /// A successful handoff adopts the current on-disk instructions.
+    next_preamble: Option<Vec<Message>> = .None
     messages: Vec<Message>
     skills: Vec<Skill> = []
     active_skills: Vec<Skill> = []
@@ -149,10 +151,12 @@ priv fn run_with_state(mut s: Session, call: ToolCall, mut context: Vec<Message>
     } catch { BadArgs { message } => ToolResult.of(failure(message).done()) }
 }
 
-priv fn ask(request: Vec<Message>, tools: str, on_event: Event -> ()) -> Reply needs { Model } fails { ProviderError } {
-    Model.request(request, tools, { d =>
+priv fn ask(request: Vec<Message>, tools: str, on_event: Event -> ()) -> Reply needs { Model, Extensions } fails { ProviderError } {
+    let reply=Model.request(request, tools, { d =>
         match d { .Restart => on_event(.Restart), .Text(t) => on_event(.Text(t.clone())), .Reasoning(t) => on_event(.Reasoning(t.clone())) }
     })?
+    Extensions.observed("model_iteration",request,tools,reply)
+    reply
 }
 
 priv fn execute_batch(mut s: Session, calls: Vec<ToolCall>, allowed: Vec<str>, on_event: Event -> ()) needs { TurnNeeds, Model, Extensions } {

@@ -1,0 +1,84 @@
+namespace daemon
+
+/// Fingerprint the complete projected input and expected output prefix. Keep media,
+/// reasoning and provider-specific signatures out of the printable inspection data.
+priv fn message_digest(m: yoke.Message) -> str {
+    let input=yoke.Obj.new().raw("message",m.to_chat_json()).raw("phase",opt(m.phase))
+        .raw("signature",opt(m.reasoning_signature)).bool("context",m.tool_context).raw("media",std.json.encode(m.media)).done()
+    std.enc.hex_str(std.crypto.sha256(input))
+}
+
+priv fn preview_message(m: yoke.Message,limit: u64) -> str {
+    let text=if m.projected!="" { m.projected.clone() } else { m.content.clone() }
+    for part in m.parts {
+        match part {
+            .Text(t) => text.push(t),
+            .Image {label,..} => text.push("[Image: $label]"),
+        }
+    }
+    for call in m.calls { text.push("\n${call.name}(${call.arguments})") }
+    for part in m.media { text.push("\n[Media at ${part.at_ms} ms]") }
+    let shown=yoke.first_chars(text,limit)
+    yoke.Obj.new().str("role",m.role.name()).str("text",shown).raw("phase",opt(m.phase))
+        .str("toolCallID",yoke.first_chars(m.call_id,128)).bool("projected",m.projected!="").bool("truncated",shown!=text).done()
+}
+
+priv fn observe(provider: str,model: str,effort: str,kind: str,messages: Vec<yoke.Message>,tools: str,reply: yoke.Reply) needs { Net } {
+    let u=reply.usage
+    let o=yoke.Obj.new().str("event","observation").str("provider",provider).str("model",model).str("kind",kind)
+        .raw("input","${u.input}").raw("output","${u.output}").raw("total","${u.total}").raw("cached","${u.cached}")
+        .raw("reasoning","${u.reasoning}").raw("creation","${u.cache_creation}")
+    if kind=="model_iteration" {
+        let hashes=messages.map({ m => message_digest(m) })
+        let settings: Vec<str>=[provider.clone(),model.clone(),effort.clone(),tools.clone()]
+        let config=std.enc.hex_str(std.crypto.sha256(std.json.encode(settings)))
+        let previews: Vec<str>=[]
+        let used: u64=0
+        let i=messages.len()
+        while i>0 && used<512000 && previews.len()<500 {
+            i-=1
+            let line=preview_message(messages[i],std.num.min(64000,512000-used))
+            used+=line.len()
+            previews.push(line)
+        }
+        previews.reverse()
+        let names: Vec<str>=[]
+        let defs=std.json.Value.parse(tools) ?? .Null
+        for j in 0..defs.len() {
+            let item=defs.at_view(j) ?? continue
+            let f=item.get_view("function") ?? continue
+            names.push(field(f,"name"))
+        }
+        o=o.str("config",config).raw("hashes",std.json.encode(hashes)).str("answer",message_digest(reply.message))
+            .raw("messages",yoke.json_list(previews)).raw("tools",std.json.encode(names))
+    }
+    emit(o.done())
+}
+
+priv fn record_observation(mut db: store.Store,id: str,v: std.json.Value) needs { Needs } fails { store.Error } {
+    let kind=field(v,"kind")
+    let u=yoke.Usage {input:yoke.opt_u64(v,"input") ?? 0,output:yoke.opt_u64(v,"output") ?? 0,
+        cached:yoke.opt_u64(v,"cached") ?? 0,total:yoke.opt_u64(v,"total") ?? 0,
+        reasoning:yoke.opt_u64(v,"reasoning") ?? 0,cache_creation:yoke.opt_u64(v,"creation") ?? 0}
+    let reported=u.input!=0 || u.output!=0 || u.total!=0 || u.cached!=0 || u.reasoning!=0 || u.cache_creation!=0
+    let details: Vec<(str,str)>=[("call_kind",kind.clone())]
+    if kind=="model_iteration" {
+        let previous=std.json.Value.parse(db.last_request(id)?) ?? .Null
+        let expected=yoke.str_list(previous,"prefix")
+        let hashes=yoke.str_list(v,"hashes")
+        let common: u64=0
+        while common<expected.len() && common<hashes.len() && expected[common]==hashes[common] { common+=1 }
+        let status=if expected.len()==0 { "initial" } else if field(previous,"config")!=field(v,"config") { "configuration_changed" }
+            else if common==expected.len() { "append_only" } else { "history_changed" }
+        details.push(("continuity",status.clone()))
+        let count=hashes.len()
+        hashes.push(field(v,"answer"))
+        let snapshot=yoke.Obj.new().str("completedAt",store.now()).str("provider",field(v,"provider")).str("model",field(v,"model"))
+            .str("continuity",status).raw("commonMessages","$common").raw("totalMessages","$count")
+            .raw("cachedTokens","${u.cached}").raw("inputTokens","${u.input}").raw("tools",(v.get("tools") ?? .Null).encode())
+            .raw("messages",(v.get("messages") ?? .Null).encode()).done()
+        db.replace_request(id,yoke.Obj.new().str("config",field(v,"config")).raw("prefix",std.json.encode(hashes)).raw("preview",snapshot).done())?
+    }
+    db.record_usage(store.UsageRecord {provider:field(v,"provider"),model:.Some(field(v,"model")),session_id:.Some(id.clone()),
+        usage:if reported { .Some(u) } else { .None },details})?
+}

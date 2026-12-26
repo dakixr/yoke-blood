@@ -101,14 +101,15 @@ priv fn schedule(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
             finish_turn(mut s,mut db,id,.Null)?
             continue
         }
-        if internal && owner=="" { approval=db.background_mode(id)? }
+        if internal && owner=="" && !s.bindings.contains("$id:${t.input}") { approval=db.background_mode(id)? }
         if !internal && t.operation=="" { db.remember_mode(id,approval)? }
         t.owner=owner.clone()
         let session = db.load(id)?
+        let epoch = if t.operation.starts_with("title_") { "" } else { std.json.encode(active_epoch(mut db,mut session,s.home)?) }
         let messages = session.tree.context()?.map({ m => yoke.Obj.new().str("message",m.message).str("projection",m.projected).done() })
         let info = session.info
         let cold=t.operation=="" && !skip_cold && !internal && !continuation && messages.len()>0 && db.cold(id)?.due
-        let job = yoke.Obj.new().bool("cold",cold).bool("internal",internal).str("id",id).raw("turn","${t.turn}").str("root",info.workspace ?? "").str("prompt",prompt)
+        let job = yoke.Obj.new().str("epoch",epoch).bool("cold",cold).bool("internal",internal).str("id",id).raw("turn","${t.turn}").str("root",info.workspace ?? "").str("prompt",prompt)
             .raw("mcp",yoke.json_list(s.mcp.lookup(id) ?? [])).raw("skills",info.active_skills).raw("policy",std.json.encode(s.policies.lookup(id) ?? Map.new()))
             .raw("attachments",attachments).bool("continuation",continuation)
             .bool("attached",interactive).str("mode",approval).str("operation",if t.operation.starts_with("title_") { "title" } else if t.operation!="" { "compaction" } else { "" })
@@ -159,6 +160,7 @@ priv fn finish_turn(mut s: Server,mut db: store.Store,id: str,result: std.json.V
         let summary=field(result,"summary")
         if summary!="" && session.tree.len()>0 {
             let _ = session.tree.append_checkpoint(store.Compaction {summary:summary.clone(),retained:yoke.str_list(result,"retained")})?
+            save_checkpoint_epoch(mut session.tree,result)?
             db.save(mut session)?
             db.model_finished(id)?
         }
@@ -171,6 +173,7 @@ priv fn finish_turn(mut s: Server,mut db: store.Store,id: str,result: std.json.V
     }
     let _ = s.bindings.remove("$id:${t.input}")
     let input = db.input(id,t.input)? ?? return
+    let answer: str=""
     let outcome = store.Outcome.Completed
     let error: str = ""
     if t.reason!="" {
@@ -190,11 +193,13 @@ priv fn finish_turn(mut s: Server,mut db: store.Store,id: str,result: std.json.V
                 if yoke.opt_u64(c,"offset")!=.Some(index) { break }
                 let _ = session.tree.append_checkpoint(store.Compaction {summary:field(c,"summary"),reason:field(c,"reason"),
                     retained:yoke.str_list(c,"retained"),mid_turn:index>0})?
+                save_checkpoint_epoch(mut session.tree,result)?
                 next+=1
             }
             if index==items.len() { break }
             let item = items.at_view(index) ?? continue
             let m = unpack(item)?
+            if m.role==.Assistant && m.phase!=.Some("commentary") { answer=m.content.clone() }
             let meta = if input.continuation && m.role==.Assistant { yoke.Obj.new().str("input_id",t.input).done() } else if m.role==.User { yoke.Obj.new().str("input_id",t.input).raw("attachments",input.attachments).done() } else { "{}" }
             if m.tool_context && m.role==.User {
                 let _ = session.tree.append_json(.ToolContext,field(item,"message"),meta)?
@@ -212,7 +217,10 @@ priv fn finish_turn(mut s: Server,mut db: store.Store,id: str,result: std.json.V
             }
         }
     }
-    if session.tree.is_dirty() { db.save(mut session)? }
+    let committed=session.tree.is_dirty() && outcome==.Completed
+    if committed {
+        db.save(mut session,.Some(store.SavedTurn {input:t.input.clone(),answer:answer.clone()}))?
+    } else if session.tree.is_dirty() { db.save(mut session)? }
     if outcome==.Completed && session.info.title.is_none() && input.skill!=.Some("yoke:coordination") {
         let title = field(result,"title")
         let updated = db.set_title(id,if title=="" { store.fallback_title(input.prompt) } else { title })?
@@ -232,7 +240,8 @@ priv fn finish_turn(mut s: Server,mut db: store.Store,id: str,result: std.json.V
         let _ = publish(s,mut db,id,"session.context.updated",t.usage)?
     }
     transition(mut s,mut db,id,Runtime {error})?
-    if t.reason!="steering" { finish_task(mut s,mut db,id,outcome,result)? }
+    if t.reason!="steering" { finish_task(mut s,mut db,id,outcome,answer)? }
+    if committed { db.forget_turn(id)? }
     if outcome==.Completed { let _=deliver_results(mut s,mut db,id)? }
     if outcome==.Stopped && t.reason!="steering" { cancel_children(mut s,mut db,id)? }
     wake(mut s,mut db,id)?
@@ -267,6 +276,7 @@ priv fn worker_bytes(mut s: Server,mut db: store.Store,fd: i32,id: str,buf: [u8]
         let v = std.json.Value.parse_bytes(packet.bytes.view_of()) ?? .Null
         packet.bytes.clear()
         let kind = field(v,"event")
+        if kind=="observation" { record_observation(mut db,id,v)?; continue }
         if kind=="process" || kind=="forget" || kind=="controlled" {
             process_event(mut s,mut db,fd,id,v)?
             continue
@@ -345,17 +355,6 @@ priv fn worker_bytes(mut s: Server,mut db: store.Store,fd: i32,id: str,buf: [u8]
     s.packets.insert(fd,packet)
 }
 
-priv fn recover(s: Server,mut db: store.Store) needs { Needs } fails { store.Error } {
-    let _ = db.hold_stranded()?
-    db.recover_tasks()?
-    for id in db.unfinished_sessions()? {
-        while db.unsettled_input(id)? is .Some(i) {
-            let settled = db.settle_input(id,i.id,.Recovered)?
-            let _ = publish(s,mut db,id,"session.prompt.settled",yoke.Obj.new().str("inputID",i.id).str("outcome","recovered").done())?
-            changed(s,mut db,id,settled,i.phase.name(),"recovered")?
-        }
-    }
-}
 priv fn update_json(i: store.SessionInfo) -> str {
     yoke.Obj.new().str("sessionID",i.id).raw("title",opt(i.title)).bool("pinned",i.pinned).raw("archivedAt",opt(i.archived_at)).done()
 }

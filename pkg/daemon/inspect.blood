@@ -37,6 +37,7 @@ priv fn messages(session: store.Session,r: Request,parts: Vec<str>,seq: u64) -> 
     let last: str = ""
     for e in entries {
         if e.kind is .Instruction | .ToolContext | .MemorySnapshot { continue }
+        if e.kind==.Control && e.message.is_none() { continue }
         if parts.len()==4 {
             if e.id==parts[3] { return data(projected(e)?) }
             continue
@@ -71,7 +72,7 @@ priv fn context(session: store.Session,r: Request) -> Response fails { store.Err
         let text = yoke.first_chars(value,max-used)
         used+=yoke.char_count(text)
         if text!=value { truncated=true }
-        kept.push(yoke.Obj.new().str("role",m.role.name()).raw("content",content(text)).raw("toolCallID",nullable(m.call_id)).raw("phase","null").done())
+        kept.push(yoke.Obj.new().str("role",m.role.name()).raw("content",content(text)).raw("toolCallID",nullable(m.call_id)).raw("phase",opt(m.phase)).done())
     }
     kept.reverse()
     data(yoke.Obj.new().raw("messages",yoke.json_list(kept)).raw("totalEntries","${items.len()}").raw("retainedEntries","${kept.len()}")

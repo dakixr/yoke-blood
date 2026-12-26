@@ -3,7 +3,7 @@
 set -euo pipefail
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-icons=$tmp/Byoke.iconset
+icons=$tmp/byoke.iconset
 mkdir "$icons"
 sips -s format png "$(dirname "$0")/byoke.svg" --out "$tmp/source.png" >/dev/null
 for n in 16 32 128 256 512; do

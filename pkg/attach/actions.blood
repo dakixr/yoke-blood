@@ -145,6 +145,10 @@ priv fn handle(mut s: Session,r: cli.Request) needs { Needs } fails { Error } {
                 if e.code != "input_settled" && e.code != "input_not_found" { fail e }
             }
         },
+        .RecoverQueue { id } => {
+            let _=request(s.ep,"POST","$b/recovery",yoke.Obj.new().str("id",id).done())?
+            reload_queue(mut s)?
+        },
         .ResumeQueue => { let _ = request(s.ep,"POST","$b/queue/resume")? },
         .SetImages { images } => save_images(s,images)?,
         .SaveQueue { items,revision } => {
@@ -158,6 +162,11 @@ priv fn handle(mut s: Session,r: cli.Request) needs { Needs } fails { Error } {
         },
         .SwitchModel { provider,model } => return switch_model(mut s,provider,model)?,
         .Coordinate { command,argument } => {
+            if command=="/usage" {
+                let report=get_data(s.ep,"$b/usage")?
+                s.out.push(.Notice(usage_text(report)))
+                return
+            }
             if command=="/cold" {
                 if argument!="" && argument!="on" && argument!="off" {
                     s.out.push(.Notice("Usage: /cold [on|off]"))

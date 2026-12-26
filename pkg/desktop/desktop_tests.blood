@@ -18,3 +18,25 @@ test "sidebar clipping preserves Unicode boundaries" {
     assert compact("one\ntwo",10)=="one two"
     assert workspace("/tmp/notes")=="notes"
 }
+
+test "inline markdown keeps unclosed markers and splits styles" {
+    let spans=inline("Use **bold** and `code`, see [docs](https://a.b) *x")
+    let text: str=""
+    for span in spans { text.push(span.text) }
+    assert text=="Use bold and code, see docs *x"
+    assert spans.len()==7 && spans[1].ink is .Strong && spans[3].ink is .Code && spans[5].url=="https://a.b"
+    assert inline("a ** b").len()==1 && inline("`").len()==1 && inline("ü**é**")[1].text=="é"
+}
+
+test "styled text wraps at words and keeps every character" {
+    let lines=flow(Metrics {},inline("one two **three four** five"),80.0)
+    let text: str=""
+    for line in lines { for span in line { text.push(span.text) } }
+    assert lines.len()>1 && text=="one two three four five"
+}
+
+test "list markers and saved themes" {
+    assert list_marker("- a")=="•" && list_marker("12. b")=="12." && list_marker("2026 was")=="" && list_marker("-a")==""
+    assert saved_theme("light")=="byoke light" && saved_theme("nord dark")=="nord dark"
+    assert saved_theme("midnight")=="byoke dark" && saved_theme("other dark")=="byoke dark"
+}

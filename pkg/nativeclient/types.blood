@@ -14,12 +14,17 @@ pub struct Session {
     limit: u64 = 0
     pinned: bool = false
     updated: str = ""
+    age: str = ""
     leaf: str = ""
+    delegate: bool = false
+    /// The daemon's runtime state, or empty when idle.
+    state: str = ""
 }
-pub struct Model { provider: str, model: str, efforts: Vec<str> = [] }
-pub struct Message { role: str, text: str, detail: str = "", artifact: bool = false, child: str = "", pending: bool = false }
+pub struct Model { provider: str, model: str, name: str = "", default_effort: str = "", efforts: Vec<str> = [] }
+pub struct Message { role: str, text: str, time: str = "", detail: str = "", artifact: bool = false, child: str = "", pending: bool = false }
 pub struct Task { id: str, title: str, status: str, child: str }
 pub struct Snapshot {
+    recovery: str = ""
     session: Session = Session {}
     messages: Vec<Message> = []
     running: bool = false

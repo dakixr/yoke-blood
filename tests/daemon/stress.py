@@ -174,7 +174,10 @@ def run(exes):
                 assert call(r, path + "queue")[1]["data"]["held"] == {
                     "reason": "daemon_restart"
                 }
-                assert call(r, path + "queue/resume", {})[0] == 200
+                review = call(r, path + "queue")[1]["data"]["recovery"]
+                assert review["interruptedInputIDs"] == ["two"]
+                assert call(r, path + "queue/resume", {})[0] == 409
+                assert call(r, path + "recovery", {"id": review["id"]})[0] == 200
                 assert (
                     call(r, path + "wait?timeoutMs=5000", {})[1]["data"]["state"]
                     == "idle"

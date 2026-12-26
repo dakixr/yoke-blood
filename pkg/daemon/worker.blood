@@ -54,7 +54,7 @@ priv fn work() -> u8 needs { Net, yoke.TurnNeeds, std.sys.Env, std.sys.Stdio, st
         emit(yoke.Obj.new().raw("status","${result.status}").str("body",result.body).done())
         return 0
     }
-    let s = prepare(job, std.os.self_path() ?? "") ?? return 1
+    let (s,epoch) = prepare(job, std.os.self_path() ?? "") ?? return 1
     let hold = std.sys.Signals.open([.Int, .Term, .Hup]) ?? return 1
     let code = scope {
         let token = std.tasks.scope_token()
@@ -68,7 +68,7 @@ priv fn work() -> u8 needs { Net, yoke.TurnNeeds, std.sys.Env, std.sys.Stdio, st
             defer mcpclient.Manager.close(move manager)
             let current=job.clone()
             let code: u8 = 2
-            while code==2 { code=dispatch(mut s,mut current,manager) }
+            while code==2 { code=dispatch(mut s,mut current,manager,mut epoch) }
             code
         }
         token.cancel()
@@ -107,7 +107,7 @@ priv fn title_reply(s: yoke.Session,messages: Vec<yoke.Message>) -> yoke.Reply
     codex.complete(mut client,messages,"",{ _ => () })?
 }
 
-priv fn execute(mut s: yoke.Session,job: std.json.Value) -> u8
+priv fn execute(mut s: yoke.Session,job: std.json.Value,epoch: store.ProviderEpoch) -> u8
     needs { Net, yoke.TurnNeeds, yoke.Extensions, yoke.Model, std.sys.Random, std.sys.Env } {
     let before = s.messages.len()
     let prompt = field(job,"prompt")
@@ -115,13 +115,14 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value) -> u8
         yoke.compact(mut s) ?? return 1
         let c = s.checkpoints.pop() ?? return 1
         let retained = c.retained.map({ m => serialized(m) })
-        emit(yoke.Obj.new().str("event","done").str("summary",c.summary.content).raw("retained",std.json.encode(retained)).done())
+        emit(yoke.Obj.new().str("event","done").str("epoch",std.json.encode(epoch)).str("summary",c.summary.content).raw("retained",std.json.encode(retained)).done())
         return 0
     }
     if field(job,"operation")=="title" {
         let context = s.messages.clone()
         context.push(yoke.Message.user(store.TITLE_PROMPT.clone()))
         let answer = title_reply(s,context) ?? return 1
+        yoke.Extensions.observed("title",context,"",answer)
         let title = store.generated_title(answer.message.content) ?? return 1
         emit(yoke.Obj.new().str("event","done").str("title",title).done())
         return 0
@@ -194,14 +195,15 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value) -> u8
     if yoke.flag(job,"title") {
         let prompt_messages: Vec<yoke.Message> = [yoke.Message.user(prompt.clone()),yoke.Message.user(store.TITLE_PROMPT.clone())]
         if (try title_reply(s,prompt_messages)) is .Ok(answer) {
+            yoke.Extensions.observed("title",prompt_messages,"",answer)
             title = store.generated_title(answer.message.content) ?? ""
         }
     }
-    emit(yoke.Obj.new().str("event","done").str("title",title).raw("checkpoints",yoke.json_list(checkpoints)).raw("messages",yoke.json_list(messages)).done())
+    emit(yoke.Obj.new().str("event","done").str("epoch",if checkpoints.len()>0 { std.json.encode(epoch) } else { "" }).str("title",title).raw("checkpoints",yoke.json_list(checkpoints)).raw("messages",yoke.json_list(messages)).done())
     0
 }
 
-priv fn dispatch(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclient.Manager) -> u8
+priv fn dispatch(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclient.Manager,mut epoch: store.ProviderEpoch) -> u8
     needs { Net, yoke.TurnNeeds, mcpclient.Runtime, std.sys.Random, std.sys.Env, std.sys.Stdio } {
     let p = session.provider.clone()
     try {
@@ -210,13 +212,13 @@ priv fn dispatch(mut session: yoke.Session, mut job: std.json.Value,manager: mcp
             config.session_id = .Some(p.session_id.clone())
             let client = codex.open(config)?
             let state = std.sync.Mutex.new<codex.Client>(move client)
-            provide { codex.Model(move state) } { jobs(mut session,mut job,manager) }
+            provide { codex.Model(move state) } { jobs(mut session,mut job,manager,mut epoch) }
         } else if p.name == "zai" {
             let config = zai.Config.new(p.api_key, .Some(p.model.clone()), p.effort)?
             config.base_url = p.base_url.clone()
-            provide { zai.Model(move config) } { jobs(mut session,mut job,manager) }
+            provide { zai.Model(move config) } { jobs(mut session,mut job,manager,mut epoch) }
         } else {
-            provide { yoke.Chat(move p) } { jobs(mut session,mut job,manager) }
+            provide { yoke.Chat(move p) } { jobs(mut session,mut job,manager,mut epoch) }
         }
     } catch {
         yoke.ProviderError.Failed { .. } => 1,
@@ -224,7 +226,7 @@ priv fn dispatch(mut session: yoke.Session, mut job: std.json.Value,manager: mcp
     }
 }
 
-priv fn prepare(job: std.json.Value, binary: str) -> Option<yoke.Session> needs { Net,yoke.TurnNeeds,std.sys.Env } {
+priv fn prepare(job: std.json.Value, binary: str) -> Option<(yoke.Session,store.ProviderEpoch)> needs { Net,yoke.TurnNeeds,std.sys.Env } {
     let id = field(job,"id")
     let root = field(job,"root")
     let home = std.sys.Env.var("HOME") ?? return .None
@@ -248,13 +250,10 @@ priv fn prepare(job: std.json.Value, binary: str) -> Option<yoke.Session> needs 
         cooperation:true,model:model.clone(),images:selected.images,media:provider=="codex" && model==yoke.ASTRA,generation:provider=="codex",rg:true,fd:true,
     })
     let (skills,_) = yoke.find_skills(dirs)
-    let preamble = yoke.preamble(root,"$home/.byoke","https://github.com/dakixr/byoke")
-    preamble.push(yoke.Message.system("Current session ID: $id"))
-    preamble.append_move(tools.messages.clone())
-    if skills.len()>0 {
-        preamble.push(yoke.skill_list(skills))
-        tools.definitions.push(yoke.TOOL_SKILL.clone())
-    }
+    let fresh = disk_epoch(id,root,home,skills)
+    let pinned = if field(job,"epoch")=="" { fresh.clone() } else { std.json.decode<store.ProviderEpoch>(field(job,"epoch")) ?? return .None }
+    let preamble = tools.messages.clone()
+    if skills.len()>0 { tools.definitions.push(yoke.TOOL_SKILL.clone()) }
     let history: Vec<yoke.Message> = []
     if job.get_view("messages") is .Some(items) {
         for i in 0..items.len() { history.push(unpack(items.at_view(i) ?? return .None) ?? return .None) }
@@ -302,20 +301,32 @@ priv fn prepare(job: std.json.Value, binary: str) -> Option<yoke.Session> needs 
             }
         }
     }
-    .Some(s)
+    for m in s.messages {
+        if m.role!=.System { continue }
+        let activated=active_skill_name(m.content) ?? continue
+        if s.active_skills.any({ active => active.name==activated }) { continue }
+        if s.skills.find({ skill => skill.name==activated }) is .Some(skill) { s.active_skills.push(skill) }
+    }
+    if fresh!=pinned { s.next_preamble=.Some(install_epoch(fresh,s.preamble,tools.messages.len())) }
+    s.preamble=install_epoch(pinned,s.preamble,tools.messages.len())
+    .Some((s,fresh))
 }
 
 /// Rebuild the projection from the committed branch, keeping only runtime resources.
-priv fn jobs(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclient.Manager) -> u8
+priv fn jobs(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclient.Manager,mut epoch: store.ProviderEpoch) -> u8
     needs { Net,yoke.TurnNeeds,yoke.Model,mcpclient.Runtime,std.sys.Random,std.sys.Env,std.sys.Stdio } {
     while true {
         manager.set_policy(overrides(job.get("mcp") ?? .Null))
         let mode = field(job,"mode")
         let handle = mcpclient.attach(manager.handle())
-        let code=provide { Human(move mode,move handle) } { execute(mut session,job) }
+        let provider=session.provider.name.clone()
+        let model=session.provider.model.clone()
+        let effort=session.provider.effort ?? ""
+        let code=provide { Human(move mode,move handle,move provider,move model,move effort) } { execute(mut session,job,epoch) }
         if code!=0 { emit(yoke.Obj.new().str("event","failed").done()) }
         job=std.json.Value.parse(read_line()) ?? return 0
-        let fresh = prepare(job, session.workspace.search_binary) ?? return 1
+        let (fresh,next) = prepare(job, session.workspace.search_binary) ?? return 1
+        epoch=move next
         let a=session.provider
         let b=fresh.provider
         let changed=a.name!=b.name || a.model!=b.model || a.effort!=b.effort || a.base_url!=b.base_url || a.api_key!=b.api_key

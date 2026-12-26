@@ -271,3 +271,129 @@ button.tool-line:hover :is(code, span) {
   background: var(--accent-bg);
   color: var(--working);
 }
+.review-hold {
+  display: grid;
+  gap: 5px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--attention-bg);
+  color: var(--text);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.review-hold strong {
+  color: var(--attention);
+}
+.review-hold button {
+  justify-self: start;
+  margin-top: 3px;
+}
+.session-bottom:has(.review-hold) .queue-editor__heading > button {
+  display: none;
+}
+.request-history input {
+  width: 100%;
+  margin: 8px 0;
+  padding: 8px;
+  color: var(--text);
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.request-history pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.request-history h2 { margin: 12px 0; }
+.request-history summary { cursor: pointer; overflow-wrap: anywhere; }
+.sidebar .session-card {
+  min-height: 54px;
+  padding: 6px 9px;
+}
+.sidebar .draft-row {
+  min-height: 78px;
+  padding-block: 8px;
+}
+.sidebar .session-card__project,
+.sidebar .session-row .status--quiet {
+  color: color-mix(in srgb, var(--sidebar-muted) 85%, var(--sidebar-bg));
+}
+.sidebar .session-card.is-outside-scope .session-card__project {
+  color: var(--attention);
+}
+.session-details {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: max-content;
+  max-width: min(280px, calc(100vw - 16px));
+  padding: 8px 10px;
+  border: 1px solid var(--sidebar-border);
+  border-radius: 7px;
+  background: var(--sidebar-bg);
+  color: var(--sidebar-text);
+  box-shadow: var(--shadow);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.session-details dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 3px 8px;
+  margin: 0;
+}
+.session-details dt {
+  color: var(--sidebar-muted);
+}
+.session-details dd {
+  margin: 0;
+}
+.session-details__scope {
+  display: block;
+  margin-top: 4px;
+  color: var(--attention);
+}
+.theme-picker {
+  position: relative;
+}
+.theme-menu {
+  position: absolute;
+  z-index: 40;
+  top: calc(100% + 4px);
+  left: 0;
+  display: grid;
+  width: 168px;
+  padding: 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+.theme-menu button {
+  padding: 6px 8px;
+  border-radius: 5px;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+}
+.theme-menu button:hover {
+  background: var(--raised);
+}
+.theme-menu button[aria-pressed="true"] {
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+.theme-menu__modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  margin-bottom: 4px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+.theme-menu .theme-menu__modes button {
+  text-align: center;
+}
+@media (max-width: 600px) {
+  .sidebar .session-card {
+    min-height: 58px;
+    padding-block: 8px;
+  }
+}

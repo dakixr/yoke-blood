@@ -1,7 +1,10 @@
 namespace daemon
 
-priv layer Human(move mode: str, move manager: mcpclient.Manager): yoke.Extensions needs { Net, std.sys.Stdio, mcpclient.Runtime, std.tasks.Tasks } {
+priv layer Human(move mode: str, move manager: mcpclient.Manager, move provider: str, move model: str, move effort: str): yoke.Extensions needs { Net, std.sys.Stdio, mcpclient.Runtime, std.tasks.Tasks } {
     defer mcpclient.Manager.close(move manager)
+    fn observed(kind: str,messages: Vec<yoke.Message>,tools: str,reply: yoke.Reply) {
+        observe(provider,model,effort,kind,messages,tools,reply)
+    }
     fn blocked(call: yoke.ToolCall) -> Option<str> {
         let read = ["read","rg","fd","grep","find","ls","web_fetch","web_search","web_research","view_img","listen_audio","view_video","mcp_inspect","process_read","skill","thread_list","thread_read","task_status","orchestrator_capabilities"]
         if mode=="full-access" || read.any({ x => x==call.name }) || (mode=="auto-accept-edits" && edit_tool(call.name)) { return .None }

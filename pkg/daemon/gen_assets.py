@@ -22,9 +22,9 @@ def integrate(name, data):
     if name == "/assets/favicon.svg":
         return (Path(__file__).resolve().parents[2] / "scripts/byoke.svg").read_bytes()
     if name == "/index.html":
-        return data.replace(b"<title>Yoke</title>", b"<title>Byoke</title>").replace(
+        return data.replace(b"<title>Yoke</title>", b"<title>byoke</title>").replace(
             b"</head>",
-            b'<link rel="stylesheet" href="/assets/css/cooperation.css" />\n  </head>',
+            b'<link rel="stylesheet" href="/assets/css/cooperation.css" />\n    <link rel="stylesheet" href="/assets/css/themes.css" />\n  </head>',
         )
     if not name.endswith(".js"):
         return data
@@ -38,11 +38,52 @@ def integrate(name, data):
             )
         source = source.replace(needle, replacement)
 
+    if name.endswith("/inspector/config/documents.js"):
+        source = 'import { RequestHistory } from "../request.js";\n' + source
+        insert(
+            '<section class="support-group"><h2>Recent model-visible context',
+            '<${RequestHistory} key=${session.id} session=${session} /><section class="support-group"><h2>Recent model-visible context',
+        )
     if name.endswith("/components/sidebar.js"):
         source = 'import { ThemeToggle } from "../components-theme.js";\n' + source
+        source = (
+            'import { SessionDetails, useSessionDetails } from "./session-details.js";\n'
+            + source
+        )
+        # Two-line rows. Folder, model and branch move to the hover popup.
         insert(
             "title=${directory}>${projectName}</span>",
-            'title=${directory}>${session.origin==="delegate"?"↳ Delegate · ":""}${projectName}</span>',
+            '>${session.origin==="delegate"?"↳ Delegate · ":""}${projectName}</span>',
+        )
+        insert(
+            '  const model = session.selection?.model || session.selection?.provider || "";\n',
+            "  const details = useSessionDetails(session.id);\n"
+            "  const popup = html`<${SessionDetails} details=${details} session=${session} location=${location} outsideScope=${outsideScope} />`;\n",
+        )
+        insert("  const branch = location?.git?.branch || compactPath(directory);\n", "")
+        start = source.index(
+            '        <span class="session-card__bottom">\n          ${isSettled'
+        )
+        end = source.index("      </button>", start)
+        source = source[:start] + source[end:]
+        insert(
+            '<span class="session-card__status-slot" title=${ageTitle}>',
+            '${isSettled ? html`<span class="session-settled-label" title=${ageTitle}>Settled</span>` : null}<span class="session-card__status-slot" title=${ageTitle}>',
+        )
+        for row in (
+            "<button class=${`session-row session-row--slim is-settled",
+            "<button\n        class=${`session-row session-card ${selected",
+        ):
+            insert(row, row.replace("<button", "<button ...${details.trigger}"))
+        action = (
+            "      ${quickSettle ? html`<${SettleAction} session=${session} "
+            "connected=${connected} />` : null}\n"
+        )
+        if source.count(action) != 2:
+            raise ValueError("sidebar.js needs an updated session row integration")
+        source = source.replace(action, action + "      ${popup}\n")
+        source = source.replace(
+            '<span class="session-project-glyph" aria-hidden="true">▱</span>', ""
         )
         insert(
             '<span class="brand-subtitle">Sessions</span>',
@@ -114,11 +155,11 @@ def integrate(name, data):
         )
     if name.startswith("/assets/js/"):
         source = (
-            source.replace("Yoke ", "Byoke ")
-            .replace("Yoke…", "Byoke…")
-            .replace("Yoke</", "Byoke</")
+            source.replace("Yoke ", "byoke ")
+            .replace("Yoke…", "byoke…")
+            .replace("Yoke</", "byoke</")
             .replace("yoke serve", "byoke serve")
-            .replace('mark">Y</div>', 'mark">B</div>')
+            .replace('mark">Y</div>', 'mark">b</div>')
         )
     return source.encode()
 

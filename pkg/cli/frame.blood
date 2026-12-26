@@ -61,7 +61,7 @@ priv fn toolbar(u: Ui, width: u64, now: u64) -> Vec<Text> {
             else if now < u.flash_until { u.flash.clone() } else { "" },
         active,
         stopping: u.view.state == .Stopping,
-        status: if u.view.held.len() > 0 { "Queue held: ${u.view.held} · Ctrl+R to resume" } else { u.view.activity.clone() },
+        status: if u.view.queue.recovery!="" { "Review interrupted work with /queue" } else if u.view.held.len() > 0 { "Queue held: ${u.view.held} · Ctrl+R to resume" } else { u.view.activity.clone() },
         queue: u.view.queue.items.clone(),
         images: u.images.clone(),
         usage: s.usage,

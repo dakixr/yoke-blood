@@ -3,7 +3,7 @@
 This is a port of Python Yoke (https://github.com/dakixr/yoke) to Blood 0.0.23.
 Python Yoke is the specification: read its source and `src/yoke/docs` before
 porting a feature. Preserve shared behavior and provider-visible text except for
-Byoke’s shorter instructions and schemas, session identity, native search
+byoke’s shorter instructions and schemas, session identity, native search
 diagnostics and additional capabilities.
 
 ## Rules
@@ -35,7 +35,7 @@ diagnostics and additional capabilities.
 | `pkg/store` | `store` | Session database, session tree, input queue, handoffs, import from Yoke |
 | `app` | `app` | Command line |
 | `pkg/cli` | `cli` | Terminal UI. Talks to the agent only through `cli.Backend` |
-| `pkg/desktop` | `desktop` | Native macOS window and Byoke.app actions |
+| `pkg/desktop` | `desktop` | Native macOS window and byoke.app actions |
 | `pkg/nativeclient` | `nativeclient` | Native client transport, models and daemon operations |
 | `pkg/bfd`, `pkg/bgrep` | `bfd`, `bgrep` | Vendored Blood search engines |
 | `pkg/daemon` | `daemon` | Per-user daemon, HTTP API, embedded web UI, one worker process per turn |
@@ -63,7 +63,7 @@ someone else is building.
 
 `tests/parity/run.sh YOKE BYOKE` runs both programs against a scripted
 model and compares every request they send. Run it after any change to
-messages, tools or providers. Pass `--port` as the third argument to check Byoke's own
+messages, tools or providers. Pass `--port` as the third argument to check byoke's own
 assets and compare the shared contract with Python, including parameter
 constraints, messages and tool results. The default comparison remains strict.
 Add a scenario when you port a tool. Scenarios

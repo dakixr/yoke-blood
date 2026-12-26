@@ -1,0 +1,33 @@
+/// Persist the parts of the system prefix read from disk on the selected
+/// branch. Live permissions, tool definitions and credentials stay outside it.
+namespace store
+
+@derive(Eq, std.Json) pub struct ProviderEpoch {
+    session_id: str
+    root: str
+    instructions: Vec<str>
+    catalog: Option<str> = .None
+}
+
+pub fn Tree.provider_epoch(t: Tree) -> Option<ProviderEpoch> fails { Error } {
+    let path = path_to(t,t.leaf)
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let e = t.entries[path[i]]
+        if e.kind == .MemorySnapshot { break }
+        if e.kind != .Control || e.message.is_some() { continue }
+        let metadata = parse_json(e.metadata,"Provider epoch")?
+        let saved = metadata.get_view("byoke_provider_epoch") ?? continue
+        let epoch = std.json.decode<ProviderEpoch>(saved.encode()) ?? fail corrupt("Malformed provider instruction snapshot.")
+        if epoch.instructions.len() == 0 { fail corrupt("Empty provider instruction snapshot.") }
+        return .Some(epoch)
+    }
+    .None
+}
+
+pub fn Tree.pin_epoch(mut t: Tree, epoch: ProviderEpoch) needs { std.sys.Random, std.sys.Clock } fails { Error } {
+    if epoch.instructions.len() == 0 { fail invalid("The provider instruction snapshot is empty.") }
+    let metadata = yoke.Obj.new().raw("byoke_provider_epoch",std.json.encode(epoch)).done()
+    let _ = t.append(.Control,.None,metadata)?
+}

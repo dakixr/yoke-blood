@@ -5,6 +5,37 @@ import { controller } from "../state/controller.js";
 const path = (id) => "/api/v1/session/" + encodeURIComponent(id);
 const report = (error) => controller.notice(error.message || String(error));
 
+function ReviewHold({ session }) {
+  const { id, recovery } = session;
+  const [saving, setSaving] = useState(false);
+  async function recover() {
+    if (saving) return;
+    setSaving(true);
+    try {
+      await api.json(path(id) + "/recovery", "POST", { id: recovery.id });
+    } catch (error) {
+      report(error);
+    } finally {
+      try {
+        await Promise.all([controller.refreshQueue(id), controller.refreshSessionSummary(id)]);
+      } catch (error) {
+        report(error);
+      }
+      setSaving(false);
+    }
+  }
+  return html`<section class="review-hold" aria-label="Queue recovery">
+    <strong>Queue held for review</strong>
+    <span>${recovery.message}</span>
+    ${recovery.interruptedInputIDs.length
+      ? html`<small>Interrupted inputs · ${recovery.interruptedInputIDs.join(", ")}</small>`
+      : null}
+    <button type="button" disabled=${saving || session.workspace?.status !== "available"} onClick=${recover}>
+      Acknowledge and resume queue
+    </button>
+  </section>`;
+}
+
 export function ColdChoice({ session, busy }) {
   const [cold, setCold] = useState(session.coldCompaction);
   const [now, setNow] = useState(Date.now);
@@ -19,6 +50,7 @@ export function ColdChoice({ session, busy }) {
     const timer = setTimeout(() => setNow(Date.now()), Math.max(0, after - Date.now() + 25));
     return () => clearTimeout(timer);
   }, [after]);
+  if (session.recovery) return html`<${ReviewHold} session=${session} />`;
   if (busy || !Number.isFinite(after) || now < after) return null;
   const toggle = async (e) => {
     const enabled = e.target.checked;

@@ -10,6 +10,11 @@ pub struct Handoff {
     input_tokens: u64
 }
 
+priv fn current_preamble(s: Session) -> Vec<Message> {
+    if s.checkpoints.len() > 0 && s.next_preamble is .Some(fresh) { return fresh.clone() }
+    s.preamble.clone()
+}
+
 pub fn Session.context(s: Session) -> Vec<Message> {
     let history: Vec<Message> = []
     let offset: u64 = 0
@@ -24,7 +29,7 @@ pub fn Session.context(s: Session) -> Vec<Message> {
         history.push(checkpoint.summary.clone())
     }
     history.append_move(s.messages.slice(offset, s.messages.len()))
-    let request = s.preamble.clone()
+    let request = current_preamble(s)
     request.append_move(project_interruptions(history))
     close_tool_batches(request)
 }
@@ -44,14 +49,19 @@ priv fn target_text(n: u64) -> str {
 }
 
 /// The handoff is a continuation with the same tools. Publish only a successful checkpoint.
-pub fn compact(mut s: Session, reason: str = "manual") needs { Model } fails { ProviderError } {
+pub fn compact(mut s: Session, reason: str = "manual") needs { Model, Extensions } fails { ProviderError } {
     let request = s.context()
     let retained = retain(request, s.provider)
     let instruction = Message.user(HANDOFF_PROMPT.replace("12,000", target_text(budget(s.provider.context_window).target)))
     let input_tokens = estimate(request, s.provider.model)
     request.push(instruction.clone())
-    let summary = Model.request(projected(s, request), s.tools, { _ => () })?
+    let input = projected(s, request)
+    let summary = Model.request(input, s.tools, { _ => () })?
+    Extensions.observed("compaction",input,s.tools,summary)
     if summary.message.content.trim().len() == 0 { fail .Failed { message: "Compaction provider returned an empty summary." } }
+    if summary.message.role!=.Assistant || summary.message.calls.len()>0 || summary.message.phase==.Some("commentary") {
+        fail .Failed { message: "Compaction requires a final assistant summary without tool calls." }
+    }
     s.checkpoints.push(Handoff {
         offset: s.messages.len(), reason: reason.clone(), instruction, retained, summary: summary.message, input_tokens,
     })
@@ -59,13 +69,12 @@ pub fn compact(mut s: Session, reason: str = "manual") needs { Model } fails { P
 }
 
 /// Run before adding the new prompt. Preserve the previous epoch on any unusable reply.
-pub fn cold_compact(mut s: Session) -> bool needs { Model } {
+pub fn cold_compact(mut s: Session) -> bool needs { Model, Extensions } {
     if s.messages.len()==0 { return false }
     let previous=s.last_usage
     let count=s.checkpoints.len()
     if (try compact(mut s,"cold")).is_err() { return false }
-    let summary=s.checkpoints[count].summary
-    if summary.role!=.Assistant || summary.calls.len()>0 || summary.phase==.Some("commentary") || estimate(s.context(),s.provider.model)>=budget(s.provider.context_window).input {
+    if estimate(s.context(),s.provider.model)>=budget(s.provider.context_window).input {
         s.checkpoints.truncate(count)
         s.last_usage=previous
         return false
@@ -74,7 +83,7 @@ pub fn cold_compact(mut s: Session) -> bool needs { Model } {
 }
 
 /// Call under the current provider layer before binding the replacement.
-pub fn prepare_switch(mut s: Session, target: Provider) needs { Model } fails { ProviderError } {
+pub fn prepare_switch(mut s: Session, target: Provider) needs { Model, Extensions } fails { ProviderError } {
     let limit = budget(target.context_window).input
     if estimate(s.context(), target.model) <= limit { return }
     let previous = s.last_usage
@@ -87,7 +96,7 @@ pub fn prepare_switch(mut s: Session, target: Provider) needs { Model } fails { 
     }
 }
 
-priv fn threshold(mut s: Session) needs { Model } fails { ProviderError } {
+priv fn threshold(mut s: Session) needs { Model, Extensions } fails { ProviderError } {
     let n = estimate(s.context(), s.provider.model)
     let reported = s.last_usage.input
     if reported >= n && reported <= std.num.max(8_000, n * 20) { n = reported }
@@ -108,7 +117,7 @@ priv fn overflow(message: str) -> bool {
     false
 }
 
-priv fn next_reply(mut s: Session, on_event: Event -> ()) -> Reply needs { Model } fails { ProviderError } {
+priv fn next_reply(mut s: Session, on_event: Event -> ()) -> Reply needs { Model, Extensions } fails { ProviderError } {
     threshold(mut s)?
     if s.provider.name == "opencode-go" {
         let i = s.messages.len()
@@ -138,7 +147,7 @@ priv fn next_reply(mut s: Session, on_event: Event -> ()) -> Reply needs { Model
                 i -= 1
                 let m = s.messages[i]
                 if m.role != .User || m.tool_context { continue }
-                let n = estimate(s.preamble, s.provider.model) + message_tokens(m, s.provider.model)
+                let n = estimate(current_preamble(s), s.provider.model) + message_tokens(m, s.provider.model)
                 let limit = budget(s.provider.context_window).input
                 if n > limit { fail .Failed { message: "Newest user message exceeds remaining provider context budget: $n input tokens > $limit." } }
                 break

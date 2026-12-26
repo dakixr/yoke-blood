@@ -27,3 +27,11 @@ test "native session settings retain model effort and compaction threshold" {
     assert s.id=="one" && s.model=="test" && s.provider=="codex" && s.effort=="high"
     assert s.used==123 && s.limit==456 && !s.cold
 }
+
+test "native relative times accept timestamps with offsets" {
+    assert age("1970-01-01T01:00:00+01:00",59)=="now"
+    assert age("1970-01-01T00:00:00Z",60)=="1m"
+    assert age("1970-01-01T00:00:00.123456+00:00",7200)=="2h"
+    assert age("1970-01-01T00:00:00Z",86400)=="1d"
+    assert age("invalid",0)==""
+}

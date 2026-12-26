@@ -43,3 +43,11 @@ test "provider warnings include the affected model and retry timing" {
     let data = json(r#"{"provider":"p","model":"m","attempt":1,"max_retries":3,"wait_seconds":90}"#)
     assert provider_message("session.provider.rate_limited",data) == "p:m rate limited; retry 1/3; waiting 1.5 min"
 }
+
+test "usage distinguishes the delegate subtotal and unknown prices" {
+    let report = json(r#"{"session":{"requests":1,"totalTokens":7,"estimatedCostUSD":null,"unknownCostRequests":1},"subtree":{"requests":2,"totalTokens":20,"estimatedCostUSD":0.001,"unknownCostRequests":1},"sessions":[{},{}],"models":[{"provider":"custom","model":"small","requests":1,"unknownCostRequests":1}]}"#)
+    let lines = usage_text(report).split("\n")
+    assert lines.len()==3 && lines[0].contains("7 total") && !lines[0].contains("USD")
+    assert lines[1].contains("With delegates") && lines[1].contains("0.001000") && lines[1].contains("1 unpriced")
+    assert lines[2].starts_with("custom:small")
+}

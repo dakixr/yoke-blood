@@ -27,6 +27,11 @@ pub struct UsageEvent {
 }
 
 pub fn Store.record_usage(mut s: Store, u: UsageRecord) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    if u.usage is .Some(tokens) {
+        for count in [tokens.input,tokens.output,tokens.cached] {
+            if count > 9_223_372_036_854_775_807 { fail invalid("Usage count exceeds SQLite integer range.") }
+        }
+    }
     let id = random_hex(16)?
     let at = now()
     let o = yoke.Obj.new().num("schema_version", 1).str("event_id", id).str("completed_at", at)
@@ -34,7 +39,9 @@ pub fn Store.record_usage(mut s: Store, u: UsageRecord) needs { std.sys.Fs, std.
     if u.session_id is .Some(x) { o = o.str("session_id", x) }
     for d in u.details { o = o.str(d.0, d.1) }
     o = opt_field(o.str("provider", u.provider), "model", u.model).bool("usage_reported", u.usage.is_some())
-    let data = o.raw("usage", match u.usage { .Some(x) => usage_json(x), .None => "{}" }).done()
+    let data = o.raw("usage", match u.usage { .Some(x) => yoke.Obj.new()
+        .raw("input_tokens","${x.input}").raw("output_tokens","${x.output}").raw("cached_input_tokens","${x.cached}")
+        .raw("cache_creation_input_tokens","${x.cache_creation}").raw("reasoning_tokens","${x.reasoning}").raw("total_tokens","${x.total}").done(), .None => "{}" }).done()
     write(mut s.db, { mut db =>
         insert_usage(mut db, UsageEvent {
             event_id: id.clone(), completed_at: at.clone(), provider: u.provider.clone(), model: u.model.clone(), session_id: u.session_id.clone(),
@@ -61,6 +68,12 @@ pub struct UsageFilter {
 
 /// Usage records, oldest first.
 pub fn Store.usage(mut s: Store, f: UsageFilter = UsageFilter {}) -> Vec<UsageEvent> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<UsageEvent> = []
+    visit_usage(mut s.db,f,{ e => out.push(e.clone()) })?
+    out
+}
+
+priv fn visit_usage(mut db: bsqlite.Database, f: UsageFilter, visit: |UsageEvent| -> ()) needs { std.sys.Fs } fails { Error } {
     let where: Vec<str> = []
     let values: Vec<bsqlite.OwnedVal> = []
     for c in [("provider = ?", f.provider.clone()), ("session_id = ?", f.session.clone()), ("completed_at >= ?", f.since.clone())] {
@@ -69,15 +82,13 @@ pub fn Store.usage(mut s: Store, f: UsageFilter = UsageFilter {}) -> Vec<UsageEv
             values.push(text(v))
         }
     }
-    let out: Vec<UsageEvent> = []
-    each<Error>(mut s.db, "SELECT event_id, completed_at, provider, model, session_id, input_tokens, output_tokens, cached_tokens, data FROM usage_events${where_clause(where)} ORDER BY completed_at, event_id", values, { r =>
-        out.push(UsageEvent {
+    each<Error>(mut db, "SELECT event_id, completed_at, provider, model, session_id, input_tokens, output_tokens, cached_tokens, data FROM usage_events${where_clause(where)} ORDER BY completed_at, event_id", values, { r =>
+        visit(UsageEvent {
             event_id: row_text(r, 0)?, completed_at: row_text(r, 1)?, provider: row_text(r, 2)?, model: row_opt_text(r, 3)?,
             session_id: row_opt_text(r, 4)?, input_tokens: row_opt_int(r, 5)?, output_tokens: row_opt_int(r, 6)?,
             cached_tokens: row_opt_int(r, 7)?, data: row_text(r, 8)?,
         })
     })?
-    out
 }
 
 pub struct Upload { id: str, session_id: Option<str>, name: str, mime: str, size: u64, expires_at: str, durable: bool }

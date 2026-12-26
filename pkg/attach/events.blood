@@ -17,6 +17,13 @@ priv fn runtime(mut s: Session,v: std.json.Value) needs { std.sys.Clock } {
 
 priv fn queue(v: std.json.Value) -> cli.Queue {
     let q = cli.Queue { revision: number(v,"revision") }
+    let review=get(v,"recovery")
+    q.recovery=field(review,"id")
+    if q.recovery!="" {
+        let ids=std.text.join(yoke.str_list(review,"interruptedInputIDs"),", ")
+        q.review=field(review,"message")
+        if ids!="" { q.review.push(" Interrupted: $ids.") }
+    }
     for i in rows(get(v,"items")) {
         q.items.push(cli.QueueItem { id: field(i,"id"), text: field(get(i,"prompt"),"text"), steering: field(i,"delivery") == "steer",
             paused: yoke.flag(i,"paused"), pause_cause: field(i,"pauseCause") })

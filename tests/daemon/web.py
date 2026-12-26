@@ -41,6 +41,27 @@ def run(binary, python_root):
             base / "scripts",
             ignore=shutil.ignore_patterns("__pycache__"),
         )
+        # The upstream browser fixture rejects every route it does not mock.
+        # Add just the two byoke resources for its one synthetic session.
+        fixture = base / "scripts/fixtures/inspector-browser.js"
+        original = fixture.read_text()
+        anchor = "api.request = async (path) => {"
+        assert original.count(anchor) == 1
+        fixture.write_text(
+            original.replace(
+                anchor,
+                anchor
+                + """
+          if (path === `/api/v1/session/${SESSION}/request`) return { data: null };
+          if (path === `/api/v1/session/${SESSION}/usage`) {
+            const row = { requests: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0,
+              cachedInputTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0,
+              estimatedCostUSD: null, unknownCostRequests: 0 };
+            return { data: { session: row, subtree: row, models: [], sessions: [] } };
+          }
+        """,
+            )
+        )
         (base / "package.json").write_text('{"type":"module"}')
         scripts = sorted((base / "scripts").glob("test_web_*.mjs"))
         subprocess.run(

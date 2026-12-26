@@ -1,0 +1,15 @@
+namespace store
+
+/// One bounded preview per session. Never retain a second conversation archive.
+pub fn Store.open_inspector(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    exec(mut s.db,"CREATE TABLE IF NOT EXISTS last_request (session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, snapshot TEXT NOT NULL)")?
+}
+
+pub fn Store.last_request(mut s: Store,id: str) -> str needs { std.sys.Fs } fails { Error } {
+    let r=first(mut s.db,"SELECT snapshot FROM last_request WHERE session=?",[text(id)])? ?? return "null"
+    row_text(r,0)?
+}
+
+pub fn Store.replace_request(mut s: Store,id: str,snapshot: str) needs { std.sys.Fs } fails { Error } {
+    let _=run(mut s.db,"INSERT OR REPLACE INTO last_request(session,snapshot) VALUES (?,?)",[text(id),text(snapshot)])?
+}
