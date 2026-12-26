@@ -1,8 +1,21 @@
 import { delegateTitle, firstTitle } from "./delegation-logic.js";
 
+const ICONS = {
+  read: "eye", extract_file_context: "eye", view_img: "image", image_generation: "image", html_render: "image", html_preview: "image",
+  command_exec: "terminal", python_exec: "terminal", process_read: "terminal", process_input: "terminal", process_cancel: "terminal",
+  rg: "search", fd: "search", edit: "pencil", write: "pencil", apply_patch: "pencil",
+  web_fetch: "globe", web_search: "globe", web_research: "globe", skill: "book", mcp_call: "plug", mcp_inspect: "plug",
+  delegate_task: "robot", task_status: "robot", task_cancel: "robot", task_question: "robot", session_create: "robot", orchestrator_capabilities: "robot",
+  thread_read: "chat", thread_send: "chat", thread_list: "chat",
+};
+
+function toolKind(name) { return String(name || "tool").split(/[.:/]/).at(-1).toLowerCase(); }
+
+export function toolIcon(name) { return ICONS[toolKind(name)] || "tool"; }
+
 // Chat shows the action; retained payloads belong in the tool inspector.
 export function toolPresentation(name, rawArguments, rawResult, status, { sessions, tasks } = {}) {
-  const kind = String(name || "tool").split(/[.:/]/).at(-1).toLowerCase();
+  const kind = toolKind(name);
   const args = toolObject(rawArguments);
   const result = toolObject(rawResult);
   let target = "";
@@ -67,10 +80,12 @@ export function toolPresentation(name, rawArguments, rawResult, status, { sessio
     target = details(args.path || args.query || args.url || args.title || args.question || args.task || args.text || args.name,
       args.caption, args.directory, args.mode);
   }
+  const failure = status === "failed" ? toolFailure(result, rawResult) : "";
   return {
     name: kind.replace(/[_-]+/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase()),
     target: toolText(target, 1024),
-    error: status === "failed" ? toolFailure(result, rawResult) : "",
+    // Some tools answer a missing file with only its path.
+    error: failure && failure === toolText(target, 110) ? "Failed" : failure,
   };
 }
 

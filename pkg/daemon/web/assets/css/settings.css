@@ -12,7 +12,7 @@
 .settings-nav__scope--browser { margin-top: 24px; }
 .settings-nav button { padding: 10px; border-radius: 6px; text-align: left; font-size: 12px; color: var(--muted); }
 .settings-nav button:hover { background: var(--raised); color: var(--text); }
-.settings-nav button[aria-current] { background: var(--accent-bg); color: var(--accent); }
+.settings-nav button[aria-current] { background: var(--accent-bg); color: var(--text); }
 .settings-nav__note { margin: auto 10px 0; padding-top: 22px; color: var(--muted); font-size: 10px; line-height: 1.8; }
 .settings-nav__note code { font-size: 9px; }
 .settings-content { min-width: 0; overflow-y: auto; overscroll-behavior: contain; padding: 24px; }

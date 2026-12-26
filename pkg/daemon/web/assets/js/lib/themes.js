@@ -1,5 +1,5 @@
 export const COLOR_THEMES = Object.freeze([
-  { value: "byoke", label: "byoke", detail: "Original", variants: { dark: "Carbon", light: "Paper" } },
+  { value: "byoke", label: "byoke", detail: "Original", variants: { dark: "Black", light: "White" } },
   { value: "github", label: "GitHub", detail: "Neutral grays · blue", variants: { dark: "Dark", light: "Light" } },
   { value: "nord", label: "Nord", detail: "Arctic blues · frost", variants: { dark: "Polar Night", light: "Snow Storm" } },
   { value: "dracula", label: "Dracula", detail: "Purple · pink", variants: { dark: "Dracula", light: "Alucard" } },

@@ -1,11 +1,12 @@
 import { html, useRef, useState } from "../../vendor/htm-preact.js";
+import { formatClock } from "../lib/duration.js";
 import { copyRichText, copyText } from "../lib/clipboard.js";
 import { Icon } from "../components/icons.js";
 import { controller } from "../state/controller.js";
 import { useStore } from "../state/hooks.js";
 import { markdownHTML } from "./markdown.js";
 
-export function MessageActions({ text, renderedHTML, sessionID, entryID, prompt = false }) {
+export function MessageActions({ text, renderedHTML, sessionID, entryID, time = null, prompt = false }) {
   const [open, setOpen] = useState(false);
   const [forking, setForking] = useState(false);
   const trigger = useRef(null);
@@ -55,6 +56,7 @@ export function MessageActions({ text, renderedHTML, sessionID, entryID, prompt 
       }
     }}
   >
+    ${time ? html`<time>${formatClock(time)}</time>` : null}
     ${canCopy ? html`<button type="button" class="quiet-button" ref=${trigger} title="Copy" aria-label="Copy message" aria-expanded=${open} onClick=${() => setOpen(!open)}><${Icon} name="copy" /></button>` : null}
     ${canFork ? html`<button type="button" class="quiet-button" title="Fork from here" aria-label="Fork from here" disabled=${forking} onClick=${fork}><${Icon} name="fork" /></button>` : null}
     ${canFork && prompt ? html`<button type="button" class="quiet-button" title="Go back to before this prompt" aria-label="Rewind" disabled=${!idle} onClick=${() => void controller.openRewind(sessionID, entryID)}><${Icon} name="rewind" /></button>` : null}

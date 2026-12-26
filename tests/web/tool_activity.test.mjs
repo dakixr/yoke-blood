@@ -229,7 +229,7 @@ test("chat preserves tool outcomes through live, saved, reloaded, and orphaned r
     assert.equal(rows.length, 1, context);
     assert.ok(rows[0].props.class.includes(`tool-line--${expected}`), context);
     const glyph = nodes(rows[0]).find((node) => node.props.class === "tool-line__glyph");
-    assert.equal(content(glyph), { failed: "×", cancelled: "·", completed: "✓", running: "↳", pending: "↳" }[expected], context);
+    assert.equal(content(glyph), { failed: "×", cancelled: "·" }[expected] || "", context);
   };
   for (const [name, result, expected] of cases) {
     const assistant = { id: "a", type: "assistant", toolCalls: [{ id: "c", name, arguments: "{}" }] };

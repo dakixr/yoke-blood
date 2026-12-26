@@ -245,8 +245,8 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
     addFiles,
   });
   const selectionControls = html`<div class="composer-meta-row">
-      <${ModelSelectionControl} key=${`${sessionID}:${session.location.directory}`} directory=${session.location.directory} selection=${session.selection} sessionID=${sessionID} disabled=${unavailable || !connected || running} />
       <${ContextWindowUsage} sessionID=${sessionID} directory=${session.location.directory} selection=${session.selection} usage=${data?.contextUsage ?? session.contextUsage} />
+      <${ModelSelectionControl} key=${`${sessionID}:${session.location.directory}`} directory=${session.location.directory} selection=${session.selection} sessionID=${sessionID} disabled=${unavailable || !connected || running} />
     </div>`;
   const toggleCold = async (enabled) => {
     setColdChoice(enabled);
@@ -285,7 +285,6 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
   ><${Icon} name=${expanded ? "shrink" : "expand"} size=${14} /></button>`;
 
   return html`<div class="composer-region">
-    ${selectionControls}
     ${attentionCount ? html`<div class="composer-attention-note">Resolve the required ${attentionCount === 1 ? "action" : "actions"} above. You can still queue a follow-up here.</div>` : null}
     ${coldControls}
     <div class="composer-shell-wrap">
@@ -311,7 +310,7 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
         aria-controls=${slashMenu.items.length || slashMenu.loading ? "slash-completion-menu" : undefined}
         aria-expanded=${Boolean(slashMenu.items.length || slashMenu.loading)}
         aria-activedescendant=${slashMenu.items[slashMenu.activeIndex] ? `slash-completion-menu-option-${slashMenu.activeIndex}` : undefined}
-        placeholder=${unavailable ? "Draft kept. Restore or relocate the workspace to send." : !connected ? "Reconnect to send work" : "Ask byoke to work…"}
+        placeholder=${unavailable ? "Draft kept. Restore or relocate the workspace to send." : !connected ? "Reconnect to send work" : "Ask anything. @ files, $ skills, / commands, ! shell"}
         readOnly=${busy}
         aria-busy=${busy}
         onInput=${(event) => {
@@ -327,6 +326,7 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
           ${capabilities?.features?.images ? html`<${ImageButton} disabled=${unavailable || !connected || busy} fileInput=${fileInput} />` : null}
           <input ref=${fileInput} class="visually-hidden" type="file" accept="image/*" multiple onChange=${(event) => { void addFiles([...event.currentTarget.files]); event.currentTarget.value = ""; }} />
         </div>
+        ${selectionControls}
         <div class="composer-actions">
           ${running ? html`
             <button

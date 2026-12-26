@@ -1,3 +1,4 @@
+import { Icon } from "../components/icons.js";
 import { html, useEffect, useMemo, useRef, useState } from "../../vendor/htm-preact.js";
 import { controller } from "../state/controller.js";
 import { useStore } from "../state/hooks.js";
@@ -241,11 +242,11 @@ export function ModelSelectionControl({ directory, selection, sessionID = null, 
           <strong>${displayModel}</strong>
           <small class=${undefined}>${displayProvider}</small>
         </span>
-        <span class="model-picker__chevron" aria-hidden="true">${open ? "⌃" : "⌄"}</span>
+        <span class="model-picker__chevron" aria-hidden="true"><${Icon} name="chevron" size=${14} /></span>
       </button>
       ${open ? html`<div class="model-picker__panel" role="dialog" aria-label="Choose model">
         <div class="model-picker__search">
-          <span aria-hidden="true">⌕</span>
+          <${Icon} name="search" />
           <input
             ref=${searchRef}
             type="search"

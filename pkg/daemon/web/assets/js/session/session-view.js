@@ -93,7 +93,7 @@ function SessionHeader({ session, runtime, attentionCount = 0, showConnectionBra
       <button class="icon-button mobile-only" aria-label="Open sessions" onClick=${() => controller.toggleSidebar()}>☰</button>
       ${showConnectionBrand ? html`<${ConnectionBrand} />` : null}
       <div class="session-header__text">
-        <div class="session-header__title-row"><${SessionTitle} session=${session} />${session.pinned ? html`<span class="pin-mark" title="Pinned">◆</span>` : null}${attentionCount ? html`<span class="header-attention" role="status">${attentionCount} ${attentionCount === 1 ? "action" : "actions"} required</span>` : null}</div>
+        <div class="session-header__title-row"><${SessionTitle} session=${session} />${session.pinned ? html`<span class="pin-mark" title="Pinned"><${Icon} name="pin" size=${13} /></span>` : null}${attentionCount ? html`<span class="header-attention" role="status">${attentionCount} ${attentionCount === 1 ? "action" : "actions"} required</span>` : null}</div>
         <div class="session-header__location" title=${session.location.directory}>${location?.name || lastPath(session.location.directory)}${location?.git?.branch ? ` · ${location.git.branch}` : ""}${session.archivedAt ? html`<span class="session-settled-label"> · Settled</span>` : null}</div>
       </div>
     </div>

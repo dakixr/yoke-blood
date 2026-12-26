@@ -16,7 +16,7 @@ import { renderMarkdownDiagrams } from "./mermaid.js";
 import { MessageActions } from "./message-copy.js";
 import { formatTurnSummary } from "./turn-summary.js";
 import { formatClock as formatTime } from "../lib/duration.js";
-import { toolPresentation } from "./tool-presentation.js";
+import { toolIcon, toolPresentation } from "./tool-presentation.js";
 import { projectTimeline } from "./timeline-projection.js";
 import { Icon } from "../components/icons.js";
 import { useRewind } from "./rewind.js";
@@ -117,6 +117,10 @@ export function Timeline({ sessionID, data, runtime }) {
     return () => cancelAnimationFrame(frame);
   }, [sessionID, messages.length, data?.failedPrompts, data?.livePrompt?.id, liveAssistantSignature, liveToolSignature, runtime?.state, runtime?.startedAt, chatActivity, following, data?.pendingSubmissions, data?.hasNewerMessages]);
 
+  // Marking an earlier message stops the view from following. Cancelling may leave it at the end.
+  const rewinding = rewind.active;
+  useEffect(() => { if (!rewinding && restore.current.complete) onScroll(); }, [rewinding]);
+
   async function jumpToLatest() {
     if (latestRequest.current?.sessionID === sessionID) return;
     const request = { sessionID };
@@ -138,7 +142,7 @@ export function Timeline({ sessionID, data, runtime }) {
     }
   }
 
-  const onScroll = () => {
+  function onScroll() {
     const node = viewport.current;
     if (!node) return;
     if (suppressScroll.current) { virtual.sync(); return; }
@@ -152,7 +156,7 @@ export function Timeline({ sessionID, data, runtime }) {
     setScrollAnchor(scrollOwner.current, near ? null : virtual.currentAnchor());
     // Use the actual bottom here so browsing the last older rows doesn't reset the window.
     if (data?.hasNewerMessages && distanceFromBottom(node) <= 1) void jumpToLatest();
-  };
+  }
 
   return html`
     <div class=${`timeline-wrap ${rewind.active ? "is-rewinding" : ""}`}>
@@ -301,26 +305,24 @@ function TimelineMessage({ sessionID, message, persisted, liveToolsByID, toolNam
 
 function UserMessage({ sessionID, message, entryID }) {
   if (message.notification === "delegate_completion") {
-    return html`<div class="control-line" role="status"><span>Delegates</span><span>Delegate results available</span></div>`;
+    return html`<div class="control-line" role="status"><${Icon} name="robot" /><span>Delegate results available</span></div>`;
   }
   const run = parseShellRun(projectedMessageText(message));
-  if (run) return html`<article class="turn turn--user turn--shell">
-    <div class="turn__rail"><span class="turn__label">You</span><time>${formatTime(message.timeCreated)}</time></div>
+  if (run) return html`<article class="turn turn--user turn--shell" aria-label="Command you ran" title=${formatTime(message.timeCreated)}>
     <div class="shell-run">
       <code class="shell-run__command">! ${run.command}</code>
       ${run.output ? html`<pre class="shell-run__output">${run.output}</pre>` : null}
       ${run.status ? html`<span class="shell-run__status">${run.status}</span>` : null}
     </div>
   </article>`;
-  return html`<article class="turn turn--user">
-    <div class="turn__rail"><span class="turn__label">You</span><time>${formatTime(message.timeCreated)}</time></div>
+  return html`<article class="turn turn--user" aria-label="You">
     <div class="turn__copy-area">
       <div class="turn__body user-content">
         ${message.content?.filter((part) => part.type === "text").map((part, index) => html`
           <div key=${index} class="plain-text">${part.text}</div>`)}
         <${MessageImages} images=${(message.content || []).filter((part) => part.type === "image")} sessionID=${sessionID} entryID=${entryID} />
       </div>
-      <${MessageActions} text=${projectedMessageText(message)} sessionID=${sessionID} entryID=${entryID} prompt />
+      <${MessageActions} text=${projectedMessageText(message)} sessionID=${sessionID} entryID=${entryID} time=${message.timeCreated} prompt />
     </div>
   </article>`;
 }
@@ -333,18 +335,16 @@ function AssistantMessage({ sessionID = null, message, entryID, liveToolsByID = 
     [message],
   );
   const commentary = message.phase === "commentary" || Boolean(!message.phase && message.toolCalls?.length && text);
-  const phase = commentary ? "Commentary" : "Assistant";
   const toolOnly = Boolean(message.toolCalls?.length && !text.trim() && !images.length);
   const content = html`
     ${text ? html`<${MarkdownContent} sessionID=${sessionID} renderedText=${renderedText} onMathRendered=${onMathRendered} streaming=${live} />` : null}
     <${MessageImages} images=${images} sessionID=${sessionID} entryID=${entryID} />
   `;
-  return html`<article class=${`turn turn--assistant ${commentary ? "is-commentary" : ""} ${toolOnly ? "is-tool-only" : ""}`}>
-    ${showMetadata ? html`<div class="turn__rail"><span class="turn__label">${phase}</span>${message.timeCreated ? html`<time>${formatTime(message.timeCreated)}</time>` : null}</div>` : null}
+  return html`<article class=${`turn turn--assistant ${commentary ? "is-commentary" : ""} ${toolOnly ? "is-tool-only" : ""}`} aria-label=${toolOnly ? undefined : commentary ? "Commentary" : "Assistant"}>
     <div class="turn__body assistant-content">
       ${!live && !commentary && (text.trim() || images.length) ? html`<div class="turn__copy-area">
         ${content}
-        <${MessageActions} text=${text} sessionID=${sessionID} entryID=${entryID} />
+        <${MessageActions} text=${text} sessionID=${sessionID} entryID=${entryID} time=${message.timeCreated} />
       </div>` : content}
       ${message.toolCalls?.length ? html`<div class="tool-call-list">
         ${message.toolCalls.map((call) => {
@@ -397,7 +397,7 @@ function ToolLine({ sessionID, callID, name, arguments: rawArguments, result, st
   const presentation = toolPresentation(name, rawArguments, result, status, { sessions, tasks });
   const label = [presentation.name, presentation.target, toolStatusLabel(status), presentation.error, "Open tool details"].filter(Boolean).join(" · ");
   return html`<button type="button" data-tool-call-id=${callID} class=${`tool-line tool-line--${status} ${live ? "tool-line--live" : ""}`} aria-label=${label} title=${label} onClick=${() => sessionID && callID && controller.openInspector("tool", { callID })}>
-    <span class="tool-line__glyph" aria-hidden="true">${toolGlyph(status)}</span>
+    <span class="tool-line__glyph" aria-hidden="true">${{ failed: "×", cancelled: "·" }[status] || html`<${Icon} name=${toolIcon(name)} />`}</span>
     <span class="tool-line__name">${presentation.name}</span>
     <code class="tool-line__target">${presentation.target}</code>
     ${presentation.error ? html`<span class="tool-line__summary">${presentation.error}</span>` : null}
@@ -411,13 +411,6 @@ function toolStatusLabel(status) {
   if (status === "failed") return "failed";
   if (status === "cancelled") return "cancelled";
   return "done";
-}
-
-function toolGlyph(status) {
-  if (status === "pending" || status === "running") return "↳";
-  if (status === "failed") return "×";
-  if (status === "cancelled") return "·";
-  return "✓";
 }
 
 function isNearBottom(node) {

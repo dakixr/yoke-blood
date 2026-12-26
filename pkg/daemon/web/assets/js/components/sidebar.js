@@ -157,7 +157,7 @@ export function Sidebar({ peeking = false, onPointerEnter = null, onPointerLeave
         </div>
         <div class="sidebar-inbox-toolbar">
           <label class="sidebar-search">
-            <span class="sidebar-search__icon" aria-hidden="true">⌕</span>
+            <${Icon} name="search" />
             <input
               type="search"
               value=${search}
@@ -167,7 +167,7 @@ export function Sidebar({ peeking = false, onPointerEnter = null, onPointerLeave
             />
             ${searching ? html`<span class="muted tiny">…</span>` : null}
           </label>
-          <button class="new-session-button" aria-label="New session" title="New session" onClick=${() => controller.createDraft()}>＋</button>
+          <button class="new-session-button" aria-label="New session" title="New session" onClick=${() => controller.createDraft()}><${Icon} name="compose" size=${18} /></button>
         </div>
         <label class="sidebar-project-filter">
           <select aria-label="Filter sessions by project" value=${projectScope} onChange=${(event) => setProjectScope(event.currentTarget.value)}>
@@ -291,7 +291,7 @@ function SessionRow({ session, active, attention, selected, done, location, pinn
       <div class=${`session-card-wrap session-card-wrap--slim ${quickSettle ? "has-quick-action" : ""}`}>
       <button ...${details.trigger} class=${`session-row session-row--slim is-settled ${selected ? "is-selected" : ""}`} aria-current=${selected ? "page" : undefined} onClick=${select} onContextMenu=${openMenu} onKeyDown=${menuKeys}>
         <span class="session-row__title">${title}</span>
-        ${session.pinned ? html`<span class="session-pin" aria-label="Pinned" title="Pinned">PIN</span>` : null}
+        ${session.pinned ? html`<span class="session-pin" aria-label="Pinned" title="Pinned"><${Icon} name="pin" size=${12} /></span>` : null}
         ${delegateBadge}
         <span class=${`session-row__meta status--${status.kind}${status.label === age ? " session-row__age" : ""}`} title=${status.title || ageTitle}>${status.label}</span>
       </button>
@@ -312,7 +312,7 @@ function SessionRow({ session, active, attention, selected, done, location, pinn
       >
         <span class="session-card__top">
           <span class="session-card__project" title=${directory}>${projectName}</span>
-          ${(pinned || session.pinned) ? html`<span class="session-pin" aria-label="Pinned" title="Pinned">PIN</span>` : null}
+          ${(pinned || session.pinned) ? html`<span class="session-pin" aria-label="Pinned" title="Pinned"><${Icon} name="pin" size=${12} /></span>` : null}
           ${isSettled ? html`<span class="session-settled-label" title=${ageTitle}>Settled</span>` : null}
           ${delegateBadge}
           <span class="session-card__status-slot" title=${status.title || ageTitle}><${SessionStatus} runtime=${active} attention=${attention} done=${done} queue=${session.queue} age=${age} delegation=${delegation} /></span>

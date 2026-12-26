@@ -5,6 +5,7 @@
   --danger-bg: color-mix(in srgb, var(--danger) 12%, var(--bg));
   --done-bg: color-mix(in srgb, var(--done) 12%, var(--bg));
   --focus: var(--accent);
+  --link: var(--accent);
   --sidebar-text: var(--text);
   --sidebar-muted: var(--muted);
   --sidebar-control: var(--panel);
