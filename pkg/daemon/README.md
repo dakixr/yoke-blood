@@ -46,8 +46,11 @@ captured environment also replaces the worker, so a new owner cannot
 inherit another environment’s connections. Parked workers do not hold
 daemon leases. A worker rebuilds the conversation from committed history
 for each turn and retains commands, web cache, MCP connections and the
-provider. Changing model or effort rebinds the provider. Codex title
-generation uses a separate connection to preserve response continuity.
+provider. Changing model or effort rebinds the provider. A new
+session's title is requested beside its first turn by a separate worker. It sends
+the turn's own request, with the same instructions, tools, messages and cache
+key, plus the title instruction. The turn never waits for it. Codex titles use
+their own connection, so the conversation keeps its response anchor.
 
 The first turn saves the system instructions, AGENTS.md text and available
 skill catalog on the selected branch before dispatch. Ordinary turns,
@@ -164,6 +167,7 @@ python3 -B tests/daemon/uploads.py build/daemonprobe
 # Chrome, Node.js and the html_preview dependency are needed for this browser test.
 python3 -B tests/daemon/artifacts.py build/daemonprobe
 python3 -B tests/daemon/web.py build/daemonprobe
+python3 -B tests/daemon/title.py build/daemonprobe
 python3 -B tests/daemon/settings.py build/daemonprobe
 node --import ./tests/web/setup.mjs --test tests/web/*.test.mjs
 python3 -B tests/daemon/attach.py build/daemonprobe build/attachprobe

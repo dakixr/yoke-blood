@@ -105,16 +105,17 @@ priv fn schedule(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
         if !internal && t.operation=="" { db.remember_mode(id,approval)? }
         t.owner=owner.clone()
         let session = db.load(id)?
-        let epoch = if t.operation.starts_with("title_") { "" } else { std.json.encode(active_epoch(mut db,mut session,s.home)?) }
+        let epoch = std.json.encode(active_epoch(mut db,mut session,s.home)?)
         let messages = session.tree.context()?.map({ m => yoke.Obj.new().str("message",m.message).str("projection",m.projected).done() })
         let info = session.info
         let cold=t.operation=="" && !skip_cold && !internal && !continuation && messages.len()>0 && db.cold(id)?.due
-        let job = yoke.Obj.new().str("epoch",epoch).bool("cold",cold).bool("internal",internal).str("id",id).raw("turn","${t.turn}").str("root",info.workspace ?? "").str("prompt",prompt)
+        let common = yoke.Obj.new().str("epoch",epoch).bool("cold",cold).bool("internal",internal).str("id",id).raw("turn","${t.turn}").str("root",info.workspace ?? "").str("prompt",prompt)
             .raw("mcp",yoke.json_list(s.mcp.lookup(id) ?? [])).raw("skills",info.active_skills).raw("policy",std.json.encode(s.policies.lookup(id) ?? Map.new()))
             .raw("attachments",attachments).bool("continuation",continuation)
-            .bool("attached",interactive).str("mode",approval).str("operation",if t.operation.starts_with("title_") { "title" } else if t.operation!="" { "compaction" } else { "" })
-            .bool("title",!internal && info.title.is_none()).raw("provider",opt(info.provider)).raw("model",opt(info.model)).raw("effort",opt(info.effort))
+            .bool("attached",interactive).str("mode",approval).raw("provider",opt(info.provider)).raw("model",opt(info.model)).raw("effort",opt(info.effort))
             .raw("messages",yoke.json_list(messages)).done()
+        let operation = if t.operation.starts_with("title_") { "title" } else if t.operation!="" { "compaction" } else { "" }
+        let job = "${common[0..common.len()-1]},\"operation\":\"$operation\"}"
         let profile = "${info.workspace ?? ""}\0$env"
         let fd = s.parked.remove(id) ?? -1
         if fd>=0 {
@@ -134,7 +135,9 @@ priv fn schedule(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
         t.worker = fd
         t.activity = if t.operation.starts_with("title_") { "Generating title" } else if t.operation=="" { "Thinking" } else { "Compacting" }
         s.workers.insert(fd,id.clone())
+        let unnamed=t.operation=="" && !internal && info.title.is_none()
         transition(mut s,mut db,id,move t)?
+        if unnamed { start_naming(mut s,id,prompt,common,env) }
     }
 }
 
@@ -221,9 +224,8 @@ priv fn finish_turn(mut s: Server,mut db: store.Store,id: str,result: std.json.V
     if committed {
         db.save(mut session,.Some(store.SavedTurn {input:t.input.clone(),answer:answer.clone()}))?
     } else if session.tree.is_dirty() { db.save(mut session)? }
-    if outcome==.Completed && session.info.title.is_none() && input.skill!=.Some("yoke:coordination") {
-        let title = field(result,"title")
-        let updated = db.set_title(id,if title=="" { store.fallback_title(input.prompt) } else { title })?
+    if outcome==.Completed && session.info.title.is_none() && input.skill!=.Some("yoke:coordination") && !naming(s,id) {
+        let updated = db.set_title(id,store.fallback_title(input.prompt))?
         let _ = publish(s,mut db,id,"session.updated",update_json(updated))?
     }
     let settled = db.settle_input(id,t.input,outcome)?
@@ -333,7 +335,7 @@ priv fn worker_bytes(mut s: Server,mut db: store.Store,fd: i32,id: str,buf: [u8]
             t.usage = identity(t).str("last_model_request_at",store.now()).str("reason","provider_response").raw("input_tokens","$input").raw("provider_reported_input_tokens","$input")
                 .raw("compaction_input_tokens","${yoke.budget(window).input*95/100}").raw("max_total_tokens","$window").raw("usage_percent","${input*100/window}").str("accounting_source","provider")
                 .raw("iteration","$iteration").raw("output_tokens","$output").raw("provider_reported_total_tokens","${input+output}").done()
-            t.activity = "Streaming"
+            t.activity = "Thinking"
             transition(mut s,mut db,id,t.clone())?
             let _ = publish(s,mut db,id,"session.context.updated",t.usage,false)?
         }

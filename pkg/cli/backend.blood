@@ -173,7 +173,7 @@ pub service Backend {
     /// The input being worked on, and its prompt.
     input: str = ""
     prompt: str = ""
-    /// `Thinking`, `Streaming`, `Running tool` and so on.
+    /// `Thinking`, `Compacting`, `Loading session` and so on.
     activity: str = ""
     /// How long the input had been running when this was sent.
     elapsed_ms: u64 = 0

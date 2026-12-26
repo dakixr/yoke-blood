@@ -97,14 +97,33 @@ priv fn wait_readable(fd: std.os.BorrowedFd) needs { std.sys.Poll, std.sys.Clock
     let _ = http.poll.wait_until(mut poll, mut events, .None)?
 }
 
-/// A title request has unrelated history. Never replace the conversation's response anchor.
+/// Asks for a title with the request the conversation itself sends: the same instructions, tools,
+/// messages and cache key. Codex gets its own connection, so the turn keeps its response anchor.
 priv fn title_reply(s: yoke.Session,messages: Vec<yoke.Message>) -> yoke.Reply
     needs { yoke.TurnNeeds,yoke.Model,std.sys.Random,std.sys.Env } fails { yoke.ProviderError } {
-    if s.provider.name!="codex" { return yoke.Model.request(messages,"",{ _ => () })? }
+    if s.provider.name!="codex" { return yoke.Model.request(messages,s.tools,{ _ => () })? }
     let config=codex.Config.from_env("${s.workspace.home}/.byoke",.Some(s.provider.model.clone()),s.provider.effort,{ key => std.sys.Env.var(key) })?
+    config.session_id=.Some(s.provider.session_id.clone())
     let client=codex.open(config)?
     defer codex.Client.close(move client)
-    codex.complete(mut client,messages,"",{ _ => () })?
+    codex.complete(mut client,messages,s.tools,{ _ => () })?
+}
+
+/// `prompt` is the turn that is running now, or empty for a saved conversation.
+priv fn name_session(mut s: yoke.Session,job: std.json.Value) -> Option<str>
+    needs { Net, yoke.TurnNeeds, yoke.Extensions, yoke.Model, std.sys.Random, std.sys.Env } {
+    let files=job.get("attachments") ?? .Null
+    if field(job,"prompt")!="" || files.len()>0 { s.messages.push(with_files(s.workspace.home,field(job,"prompt"),files)?) }
+    let context=yoke.request_messages(s)
+    context.push(yoke.Message.user(store.TITLE_PROMPT.clone()))
+    for attempt in 0..2 {
+        let answer=(try title_reply(s,context)).ok()?
+        yoke.Extensions.observed("title",context,s.tools,answer)
+        if store.generated_title(answer.message.content) is .Some(title) { return .Some(title) }
+        // The model may have called a tool instead of answering.
+        if attempt==0 { context.push(yoke.Message.user(store.TITLE_RETRY_PROMPT.clone())) }
+    }
+    .None
 }
 
 priv fn execute(mut s: yoke.Session,job: std.json.Value,epoch: store.ProviderEpoch) -> u8
@@ -119,11 +138,7 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value,epoch: store.ProviderEpo
         return 0
     }
     if field(job,"operation")=="title" {
-        let context = s.messages.clone()
-        context.push(yoke.Message.user(store.TITLE_PROMPT.clone()))
-        let answer = title_reply(s,context) ?? return 1
-        yoke.Extensions.observed("title",context,"",answer)
-        let title = store.generated_title(answer.message.content) ?? return 1
+        let title=name_session(mut s,job) ?? return 1
         emit(yoke.Obj.new().str("event","done").str("title",title).done())
         return 0
     }
@@ -191,15 +206,7 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value,epoch: store.ProviderEpo
         checkpoints.push(yoke.Obj.new().raw("offset","${c.offset-before}").str("reason",c.reason)
             .str("summary",c.summary.content).raw("retained",std.json.encode(retained)).done())
     }
-    let title: str = ""
-    if yoke.flag(job,"title") {
-        let prompt_messages: Vec<yoke.Message> = [yoke.Message.user(prompt.clone()),yoke.Message.user(store.TITLE_PROMPT.clone())]
-        if (try title_reply(s,prompt_messages)) is .Ok(answer) {
-            yoke.Extensions.observed("title",prompt_messages,"",answer)
-            title = store.generated_title(answer.message.content) ?? ""
-        }
-    }
-    emit(yoke.Obj.new().str("event","done").str("epoch",if checkpoints.len()>0 { std.json.encode(epoch) } else { "" }).str("title",title).raw("checkpoints",yoke.json_list(checkpoints)).raw("messages",yoke.json_list(messages)).done())
+    emit(yoke.Obj.new().str("event","done").str("epoch",if checkpoints.len()>0 { std.json.encode(epoch) } else { "" }).raw("checkpoints",yoke.json_list(checkpoints)).raw("messages",yoke.json_list(messages)).done())
     0
 }
 

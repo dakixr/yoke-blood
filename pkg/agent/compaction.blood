@@ -117,6 +117,9 @@ priv fn overflow(message: str) -> bool {
     false
 }
 
+/// The messages the next model request would send, for a side request that shares its context.
+pub fn request_messages(s: Session) -> Vec<Message> { projected(s, s.context()) }
+
 priv fn next_reply(mut s: Session, on_event: Event -> ()) -> Reply needs { Model, Extensions } fails { ProviderError } {
     threshold(mut s)?
     if s.provider.name == "opencode-go" {

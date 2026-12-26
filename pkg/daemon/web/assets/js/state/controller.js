@@ -1926,7 +1926,7 @@ export class AppController {
           return { handled: true, clear: false };
         }
         const createdID = await this.createSessionFromDraft(draftID, {
-          titleText: prompt || `Use ${skillName}`,
+          titleText: prompt ? null : `Use ${skillName}`,
         });
         try {
           await this.activateSkill(createdID, skillName, prompt || null);

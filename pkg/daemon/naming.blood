@@ -1,0 +1,50 @@
+/// Titles for new sessions. Each has its own worker, so a title never delays, outlives or changes a turn.
+namespace daemon
+
+priv struct Naming { session: str, prompt: str, until: u64 }
+
+priv fn naming(s: Server,id: str) -> bool {
+    for fd in s.naming.keys_view() { if s.naming.get_view(fd) is .Some(n) { if n.session==id { return true } } }
+    false
+}
+
+/// `job` is the turn's own job without its operation, which gives both requests the same context.
+priv fn start_naming(mut s: Server,id: str,prompt: str,job: str,env: str) needs { Needs } {
+    if naming(s,id) || s.naming.len()>=16 { return }
+    let fd=Net.spawn(env)
+    if fd<0 { return }
+    if Net.send(fd,"${job[0..job.len()-1]},\"operation\":\"title\"}\n",0)!=0 { Net.close(fd)
+        return }
+    s.naming.insert(fd,Naming {session:id.clone(),prompt:prompt.clone(),until:tick()+120000})
+}
+
+/// An empty `buf` means that the worker ended or took too long.
+priv fn naming_bytes(mut s: Server,mut db: store.Store,fd: i32,buf: [u8]) needs { Needs } fails { store.Error } {
+    let id=(s.naming.get_view(fd) ?? return).session.clone()
+    let packet=s.packets.remove(fd) ?? Packet {bytes:std.bytes.Bytes.new(),at:tick()}
+    if buf.len==0 || packet.bytes.len()+buf.len>1_048_576 { return finish_naming(mut s,mut db,fd,"")? }
+    for i in 0..buf.len {
+        if buf[i]!=10 { packet.bytes.push_byte(buf[i])
+            continue }
+        let v=std.json.Value.parse_bytes(packet.bytes.view_of()) ?? .Null
+        packet.bytes.clear()
+        let kind=field(v,"event")
+        if kind=="observation" { record_observation(mut db,id,v)? }
+        if kind=="done" || kind=="failed" { return finish_naming(mut s,mut db,fd,field(v,"title"))? }
+    }
+    s.packets.insert(fd,packet)
+}
+
+priv fn finish_naming(mut s: Server,mut db: store.Store,fd: i32,title: str) needs { Needs } fails { store.Error } {
+    let _=s.packets.remove(fd)
+    let done=s.naming.remove(fd) ?? return
+    Net.close(fd)
+    // A title that someone chose in the meantime wins.
+    if db.info(done.session)?.title.is_some() { return }
+    if title=="" {
+        // A running turn sets the plain title itself if it succeeds. After a failed one, the next turn asks again.
+        if occupied(runtime(s,done.session)) || !db.load(done.session)?.tree.branch().any({ e => e.kind==.Assistant }) { return }
+    }
+    let info=db.set_title(done.session,if title=="" { store.fallback_title(done.prompt) } else { title.clone() })?
+    let _=publish(s,mut db,done.session,"session.updated",update_json(info))?
+}

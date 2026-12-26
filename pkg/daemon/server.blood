@@ -1,6 +1,6 @@
 namespace daemon
 
-priv const BUILD: str = "byoke-0.10.0"
+priv const BUILD: str = "byoke-0.10.1"
 priv const FEATURES: str = """
     {"protocolVersion":"3","features":{"globalEvents":true,"promptAdmission":true,"inputLifecycle":true,"steering":true,"queueEditor":true,"sessionTree":true,"toolInspector":true,"processInspector":true,"pty":false,"permissions":true,"questions":true,"mcp":true,"skills":true,"images":true,"sessionArchive":true,"sessionTitleRegeneration":true,"delegation":true,"coldCompaction":true,"inlineHTML":true},"limits":{"maxPromptBytes":1048576,"maxAttachmentBytes":20971520,"historyPageMax":200}}
     """
@@ -30,7 +30,7 @@ priv fn route(mut s: Server,mut db: store.Store,r: Request) -> Response needs { 
     if r.path=="process" || r.path.starts_with("process/") { return processes(mut s,r)? }
     let method = "${r.method} ${r.path}"
     match method {
-        "GET health" => return data(yoke.Obj.new().bool("healthy",true).str("version","0.10.0").str("protocolVersion","3").str("buildID",BUILD).done()),
+        "GET health" => return data(yoke.Obj.new().bool("healthy",true).str("version","0.10.1").str("protocolVersion","3").str("buildID",BUILD).done()),
         "GET openapi.json" => return Response {body:SCHEMA.clone()},
         "GET daemon/identity" => {
             let nonce = param(r,"nonce")
@@ -157,6 +157,14 @@ priv fn disconnect(mut s: Server,fd: i32) needs { Net } {
 priv fn receive(mut s: Server,mut db: store.Store,fd: i32,local: bool,buf: [u8]) needs { Needs } {
     if s.menus.contains(fd) { menu_bytes(mut s,mut db,fd,buf) ?? ()
         return }
+    if s.naming.contains(fd) {
+        naming_bytes(mut s,mut db,fd,buf) catch { e => {
+            std.sys.Stdio.eprintln("Could not save a session title: ${e.message()}")
+            if s.naming.remove(fd).is_some() { Net.close(fd) }
+            let _=s.packets.remove(fd)
+        }}
+        return
+    }
     if s.workers.lookup(fd) is .Some(id) {
         worker_bytes(mut s,mut db,fd,id,buf) catch { e => {
             std.sys.Stdio.eprintln("Could not save turn for $id: ${e.message()}")
@@ -222,7 +230,7 @@ priv fn maintain(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
     let expired: Vec<i32> = []
     for fd in s.packets.keys_view() {
         let p = s.packets.get_view(fd) ?? continue
-        if !s.menus.contains(fd) && !s.workers.contains(fd) && now>p.at+15000 { expired.push(fd) }
+        if !s.menus.contains(fd) && !s.workers.contains(fd) && !s.naming.contains(fd) && now>p.at+15000 { expired.push(fd) }
     }
     for fd in expired { disconnect(mut s,fd) }
     for key in s.menus.keys_view().to_vec() {
@@ -235,10 +243,11 @@ priv fn maintain(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
         let t = runtime(s,id)
         if (t.deadline>0 && now>t.deadline) || now>(s.expires.lookup(fd) ?? now) { overdue.push(fd) }
     }
+    for fd in s.naming.keys_view() { if s.naming.get_view(fd) is .Some(n) { if now>n.until { overdue.push(fd) } } }
     for fd in overdue { receive(mut s,mut db,fd,false,[]) }
     if s.ready.len()>0 { schedule(mut s,mut db)? }
     if busy(s) || leases(s).len()>0 { s.last=now }
-    if s.menus.len()>0 { s.last=now }
+    if s.menus.len()>0 || s.naming.len()>0 { s.last=now }
     if s.exit=="" && s.idle>0 && now>=s.last+s.idle { s.exit="idle" }
     Net.reap()
 }

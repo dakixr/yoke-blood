@@ -47,6 +47,7 @@ priv struct Server {
     mcp: Map<str,Vec<str>> = Map.new()
     menus: Map<i32,Menu> = Map.new()
     parked: Map<str,i32> = Map.new()
+    naming: Map<i32,Naming> = Map.new()
     expires: Map<i32,u64> = Map.new()
     profiles: Map<i32,str> = Map.new()
     workers: Map<i32,str> = Map.new()

@@ -248,7 +248,7 @@ function SessionRow({ session, active, attention, selected, done, locations, pin
   const directory = session.location?.directory || "";
   const location = locations[directory];
   const projectName = location?.name || compactPath(directory);
-  const title = session.title || session.id;
+  const title = session.title || "New session";
   const details = useSessionDetails(session.id);
   const popup = html`<div ...${details.popup} class="session-details" role="tooltip" popover="auto">
     <dl>

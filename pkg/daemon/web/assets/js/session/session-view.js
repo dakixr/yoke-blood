@@ -127,7 +127,7 @@ function SessionTitle({ session }) {
     }
   }, [parentID, Boolean(parent), connected]);
   const title = task || session.parentSessionID
-    ? delegateTitle(task, session.title) : firstTitle(session.title) || session.id;
+    ? delegateTitle(task, session.title) : firstTitle(session.title) || "New session";
   const parentTitle = firstTitle(parent?.title, task?.parentSessionTitle, session.parentTitle) || "Untitled parent session";
   const openParent = (event) => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
