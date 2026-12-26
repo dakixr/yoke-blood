@@ -20,7 +20,12 @@ const chatMarkdown = new Marked({ gfm: true, breaks: false, renderer: {
   },
 } }, mathExtension);
 
-// Outside a browser DOMPurify has no hooks.
+// Passed with each call, the rules would be worked out again every time. Outside a browser DOMPurify has neither.
+DOMPurify.setConfig?.({
+  USE_PROFILES: { html: true },
+  FORBID_TAGS: ["style", "iframe", "object", "embed", "form"],
+  FORBID_ATTR: ["style", "onerror", "onload"],
+});
 DOMPurify.addHook?.("afterSanitizeAttributes", (node) => {
   if (node.nodeName === "A" && /^(?:https?:\/\/|\/\/)/i.test(node.getAttribute("href") || "")) {
     node.setAttribute("target", "_blank");
@@ -65,9 +70,5 @@ export function markdownHTML(text, options = {}) {
 }
 
 function sanitizedHTML(text, { fileActions = false } = {}) {
-  return DOMPurify.sanitize((fileActions ? chatMarkdown : plainMarkdown).parse(text || ""), {
-    USE_PROFILES: { html: true },
-    FORBID_TAGS: ["style", "iframe", "object", "embed", "form"],
-    FORBID_ATTR: ["style", "onerror", "onload"],
-  });
+  return DOMPurify.sanitize((fileActions ? chatMarkdown : plainMarkdown).parse(text || ""));
 }

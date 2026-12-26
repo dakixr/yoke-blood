@@ -25,7 +25,7 @@ function McpServer({ sessionID, server, hidden, search = "", setSearch = () => {
   const dirty = Object.keys(draft).length > 0;
   const change = (key, patch) => {
     if (scope !== "session") { setDraft((value) => ({ ...value, ...patch })); clear(); return; }
-    void run(key, () => controller.patchMcp(sessionID, server.name, { scope: "session", ...patch }));
+    void run(key, () => controller.tools.patchMcp(sessionID, server.name, { scope: "session", ...patch }));
   };
   const tools = (server.tools || []).filter((tool) => matchesSearch(search, tool.name, tool.description));
   const origin = server.scope === "repo" ? "Repository config" : server.scope === "global" ? "Global config" : "Outside known config scopes";
@@ -48,7 +48,7 @@ function McpServer({ sessionID, server, hidden, search = "", setSearch = () => {
       ${!tools.length ? html`<p class="support-empty">${server.tools?.length ? "No capabilities match this search." : "No inspected capabilities available. Connection status above may explain why."}</p>` : null}
     </details>
     ${scope !== "session" ? html`<div class="support-mcp__apply"><span>${dirty ? "Unsaved draft" : "No pending changes"}</span><button disabled=${!dirty || pending} onClick=${() => { setDraft({}); clear(); }}>Discard</button><button class="primary" disabled=${!dirty || pending} onClick=${async () => {
-      if (await run("apply", () => controller.patchMcp(sessionID, server.name, { scope, ...draft }), "Applied")) setDraft({});
+      if (await run("apply", () => controller.tools.patchMcp(sessionID, server.name, { scope, ...draft }), "Applied")) setDraft({});
     }}>Apply to ${scope === "repo" ? "repository" : "global config"}</button><${Feedback} state=${feedback.apply} pendingLabel="Applying…" /></div>` : null}
   </section>`;
 }

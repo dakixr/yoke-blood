@@ -49,7 +49,7 @@ export function SessionContextMenu({ session, location, runtime, capabilities, p
     try {
       await action();
     } catch (error) {
-      controller.notice(error?.message || String(error));
+      controller.report(error);
     }
   };
   const rename = () => {
@@ -65,7 +65,7 @@ export function SessionContextMenu({ session, location, runtime, capabilities, p
       const updated = await controller.regenerateTitle(session.id);
       if (updated) controller.notice(`Title updated to “${updated.title}”.`);
     } catch (error) {
-      if (controller.ownsLifecycle(lifecycleEpoch)) controller.notice(error?.message || String(error));
+      if (controller.ownsLifecycle(lifecycleEpoch)) controller.report(error);
     }
   };
   const copy = (value, label) => void run(async () => {
@@ -82,7 +82,7 @@ export function SessionContextMenu({ session, location, runtime, capabilities, p
       style=${`left:${left}px;top:${top}px;width:${MENU_WIDTH}px`}
       onContextMenu=${(event) => event.preventDefault()}
     >
-      <button role="menuitem" onClick=${() => void run(() => Promise.resolve(controller.createDraft({ location: directory })))}>
+      <button role="menuitem" onClick=${() => void run(() => Promise.resolve(controller.drafts.create({ location: directory })))}>
         <span>New session here</span>
       </button>
       <button role="menuitem" onClick=${() => void run(() => controller.patchSession(session.id, { pinned: !session.pinned }))}>

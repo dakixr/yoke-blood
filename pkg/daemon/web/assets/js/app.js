@@ -55,7 +55,7 @@ export function App() {
         controller.togglePalette(false);
         controller.toggleSettings(false);
         controller.closeInspector();
-        controller.createDraft();
+        controller.drafts.create();
       },
       toggleSidebar: () => controller.toggleSidebar(),
       escape: () => controller.escape(),
@@ -66,7 +66,10 @@ export function App() {
   }, []);
 
   if (authRequired) return html`<${AuthScreen} />`;
-  if (!capabilities) return html`<div class="boot-screen"><div class="boot-mark">b</div><div>Connecting to byoke…</div>${connection.error ? html`<div class="inline-error">${connection.error}</div>` : null}</div>`;
+  if (!capabilities) return html`<div class="app-shell">
+    <aside class="sidebar is-open"></aside>
+    <div class="boot-screen" role="status"><div>Connecting to byoke…</div>${connection.error ? html`<div class="inline-error">${connection.error}</div>` : null}</div>
+  </div>`;
 
   return html`<div class="app-shell">
     

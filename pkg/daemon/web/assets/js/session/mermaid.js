@@ -1,6 +1,6 @@
 import { createDiagramViewer } from "./mermaid-viewer.js";
 
-const rendererURL = new URL("../../vendor/mermaid-renderer.html", import.meta.url);
+const RENDERER = "/assets/vendor/mermaid-renderer.html";
 let renderer;
 
 function loadRenderer() {
@@ -11,7 +11,7 @@ function loadRenderer() {
     frame.setAttribute("sandbox", "allow-scripts");
     frame.setAttribute("aria-hidden", "true");
     frame.tabIndex = -1;
-    frame.src = rendererURL;
+    frame.src = RENDERER;
     frame.onload = () => resolve(frame.contentWindow);
     document.body.append(frame);
   });

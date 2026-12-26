@@ -67,7 +67,7 @@ export function useRewind({ sessionID, items, messages, viewport, virtual, follo
         onDone();
         return;
       }
-    } catch (error) { controller.notice(error?.message || String(error)); }
+    } catch (error) { controller.report(error); }
     setLeaving(false);
   };
 
@@ -150,7 +150,7 @@ export function useRewind({ sessionID, items, messages, viewport, virtual, follo
       const at = latest.current.stops.indexOf(latest.current.key);
       const next = rewindMove(event.key, at, latest.current.stops.length);
       if (next === null) return;
-      if (next === at && at === 0) void controller.loadOlderMessages(sessionID).catch(() => {});
+      if (next === at && at === 0) void controller.conversation.loadOlder(sessionID).catch(() => {});
       choose(latest.current.stops[next]);
     };
     // Anything outside the conversation is a way out.

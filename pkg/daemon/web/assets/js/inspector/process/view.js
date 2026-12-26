@@ -1,3 +1,4 @@
+import { errorMessage } from "../../lib/errors.js";
 import { html, useEffect, useLayoutEffect, useRef, useState } from "../../../vendor/htm-preact.js";
 import { controller } from "../../state/controller.js";
 import { useStore } from "../../state/hooks.js";
@@ -60,7 +61,7 @@ export function ProcessView({ sessionID, data, capabilities, inspector, preferen
       try {
         await (metadata ? controller.refreshProcess(detail.processID) : controller.refreshProcessOutput(detail.processID));
       } catch (error) {
-        if (active) setPollError(error?.message || String(error));
+        if (active) setPollError(errorMessage(error));
       } finally {
         if (metadata) metadataBusy = false; else outputBusy = false;
       }

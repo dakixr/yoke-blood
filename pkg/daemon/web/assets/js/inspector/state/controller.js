@@ -188,7 +188,7 @@ export class InspectorStateController {
     if (incomingRevision > currentRevision) {
       const lifecycleEpoch = this.lifecycleEpoch();
       void this.refreshTree(sessionID).catch((error) => {
-        if (this.lifecycleEpoch() === lifecycleEpoch) this.notice(errorMessage(error));
+        if (this.lifecycleEpoch() === lifecycleEpoch) this.report(error);
       });
       return;
     }
@@ -385,11 +385,4 @@ function mergeTreeEntry(tree, entry, revision) {
     revision,
     entries: tree.entries.map((item) => item.id === entry.id ? entry : item),
   };
-}
-
-function errorMessage(error) {
-  if (error instanceof ApiError) {
-    return `${error.message}${error.requestID ? ` (${error.requestID})` : ""}`;
-  }
-  return error?.message || String(error);
 }

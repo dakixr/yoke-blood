@@ -19,8 +19,8 @@ function PermissionRequest({ sessionID, request }) {
     <div class="attention-panel__text">${request.message}</div>
     <input value=${message} placeholder="Optional reply" aria-label="Optional permission reply" onInput=${(event) => setMessage(event.currentTarget.value)} />
     <div class="attention-panel__actions">
-      <button class="primary small" onClick=${() => controller.replyPermission(sessionID, request.id, "allow", message)}>Allow</button>
-      <button onClick=${() => controller.replyPermission(sessionID, request.id, "deny", message)}>Deny</button>
+      <button class="primary small" onClick=${() => controller.requests.replyPermission(sessionID, request.id, "allow", message)}>Allow</button>
+      <button onClick=${() => controller.requests.replyPermission(sessionID, request.id, "deny", message)}>Deny</button>
     </div>
   </div>`;
 }
@@ -40,8 +40,8 @@ function QuestionRequest({ sessionID, request }) {
       ${request.options.map((option) => html`<label><input type=${request.multiple ? "checkbox" : "radio"} name=${request.id} checked=${answers.includes(option)} onChange=${() => toggle(option)} /> <span>${option}</span></label>`)}
     </div>` : html`<input value=${custom} placeholder="Your answer" aria-label="Question answer" onInput=${(event) => setCustom(event.currentTarget.value)} />`}
     <div class="attention-panel__actions">
-      <button class="primary small" disabled=${!resolved.length} onClick=${() => controller.replyQuestion(sessionID, request.id, resolved)}>Answer</button>
-      <button onClick=${() => controller.rejectQuestion(sessionID, request.id)}>Reject</button>
+      <button class="primary small" disabled=${!resolved.length} onClick=${() => controller.requests.replyQuestion(sessionID, request.id, resolved)}>Answer</button>
+      <button onClick=${() => controller.requests.rejectQuestion(sessionID, request.id)}>Reject</button>
     </div>
   </div>`;
 }

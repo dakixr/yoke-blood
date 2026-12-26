@@ -1,3 +1,4 @@
+import { errorMessage } from "../lib/errors.js";
 import { html, useEffect, useState } from "../../vendor/htm-preact.js";
 import { controller } from "../state/controller.js";
 import { useStore } from "../state/hooks.js";
@@ -27,7 +28,7 @@ export function WorkspaceNotice({ session, runtime }) {
       const result = await controller.workspace.relocate(session.id, directory, expectedDirectory);
       if (result) setChoosing(false);
     } catch (failure) {
-      setError(failure?.message || String(failure));
+      setError(errorMessage(failure));
       if (failure?.code === "session_workspace_conflict") {
         await controller.refreshSessionSummary(session.id).catch(() => {});
       }

@@ -1,3 +1,4 @@
+import { errorMessage } from "../../lib/errors.js";
 import { html, useEffect, useLayoutEffect, useRef, useState } from "../../../vendor/htm-preact.js";
 
 // Feedback is view-local. The controller still owns optimistic state and rollback.
@@ -19,7 +20,7 @@ export function useActions() {
       if (owns()) setFeedback((state) => ({ ...state, [key]: { success } }));
       return owns();
     } catch (error) {
-      if (owns()) setFeedback((state) => ({ ...state, [key]: { error: error?.message || String(error) } }));
+      if (owns()) setFeedback((state) => ({ ...state, [key]: { error: errorMessage(error) } }));
       return false;
     } finally {
       if (generations.current.get(key) === generation) pending.current.delete(key);

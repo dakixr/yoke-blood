@@ -17,7 +17,7 @@ export function CopyButton({ value, label = "Copy", title = "Copy content" }) {
         window.clearTimeout(timer.current);
         timer.current = window.setTimeout(() => setCopied(false), 1200);
       } catch (error) {
-        controller.notice(error?.message || String(error));
+        controller.report(error);
       }
     }}
   >${copied ? "Copied" : label}</button>`;

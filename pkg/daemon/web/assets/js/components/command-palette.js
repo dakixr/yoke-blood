@@ -1,3 +1,4 @@
+import { runPaletteCommand } from "../state/slash-commands.js";
 import { html, useEffect, useMemo, useRef, useState } from "../../vendor/htm-preact.js";
 import { trapFocus } from "../lib/focus.js";
 import { useModalFocus } from "../lib/modal-focus.js";
@@ -8,7 +9,7 @@ export function CommandPalette() {
   const open = useStore((state) => state.ui.commandPaletteOpen);
   const commands = useStore((state) => state.commands);
   const results = useStore((state) => state.ui.searchResults);
-  const sessions = useStore((state) => state.sessions);
+  const sessions = useStore((state) => open ? state.sessions : null);
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const dialog = useRef(null);
@@ -50,7 +51,7 @@ export function CommandPalette() {
       return;
     }
     const command = filteredCommands[index - sessionResults.length];
-    if (command) controller.runPaletteCommand(command).catch?.((error) => controller.notice(error?.message || String(error)));
+    if (command) void runPaletteCommand(controller, command).catch(controller.report);
   };
   const onKeyDown = (event) => {
     if (event.key === "ArrowDown" && totalResults) {

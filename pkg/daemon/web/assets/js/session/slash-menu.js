@@ -1,3 +1,4 @@
+import { errorMessage } from "../lib/errors.js";
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from "../../vendor/htm-preact.js";
 import { controller } from "../state/controller.js";
 import { useStore } from "../state/hooks.js";
@@ -54,8 +55,8 @@ export function useSlashCompletions({ text, cursorPosition = null, enabled = tru
       ? setTimeout(() => abort.abort(), SKILL_COMPLETION_TIMEOUT_MS) : null;
     setResult({ key: requestKey, data: [], loading: true });
     const request = kind === "file" ? workspaceFiles(directory) : isSkill
-      ? controller.slashSkillCompletions(directory, token, { signal: abort.signal })
-      : controller.slashMcpCompletions(sessionID, directory, token);
+      ? controller.tools.findSkills(directory, token, { signal: abort.signal })
+      : controller.tools.findServers(sessionID, directory, token);
     void request
       .then((data) => {
         if (!cancelled) setResult({ key: requestKey, data, loading: false });
@@ -65,7 +66,7 @@ export function useSlashCompletions({ text, cursorPosition = null, enabled = tru
           setResult({ key: requestKey, data: [], loading: false });
           controller.notice(abort.signal.aborted
             ? "Skill completions timed out. Reopen the picker to retry."
-            : error?.message || String(error));
+            : errorMessage(error));
         }
       })
       .finally(() => clearTimeout(timeout));

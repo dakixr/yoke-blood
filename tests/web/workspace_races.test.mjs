@@ -195,8 +195,8 @@ for (const rootless of [false, true]) {
       t.mock.method(api, "tools", () => tools.promise),
       t.mock.method(api, "listSessions", () => lists.promise),
     ];
-    const old = [controller.refreshSessionSummary("s"), controller.loadModels(f.oldDirectory, "p"),
-      controller.loadProviders(f.oldDirectory), controller.refreshTools("s"), controller.refreshSessionLists()];
+    const old = [controller.refreshSessionSummary("s"), controller.selection.loadModels(f.oldDirectory, "p"),
+      controller.selection.loadProviders(f.oldDirectory), controller.tools.refreshTools("s"), controller.refreshSessionLists()];
     for (const mock of oldMocks) mock.mock.restore();
     // The remote tab changes server metadata. This tab receives only events,
     // never the initiating tab's relocation response.

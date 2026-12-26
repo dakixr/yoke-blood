@@ -1,3 +1,4 @@
+import { errorMessage } from "../../lib/errors.js";
 import { html, useLayoutEffect, useRef, useState } from "../../../vendor/htm-preact.js";
 import { controller } from "../../state/controller.js";
 import { destinationText, entryText, formatTreeTime, kindLabel, navigationConsequence } from "./model.js";
@@ -71,7 +72,7 @@ function TreeLabelEditor({ sessionID, entry, disabled }) {
       if (result) close();
       else setError("Label was not saved. Review the current label and try again.");
     } catch (error) {
-      setError(error?.message || String(error));
+      setError(errorMessage(error));
     } finally {
       setSaving(false);
     }

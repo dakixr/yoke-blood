@@ -1,15 +1,18 @@
-import { Icon } from "./icons.js";
+import { compactPath } from "../lib/path.js";
 import { html, useEffect, useMemo, useRef, useState } from "../../vendor/htm-preact.js";
-import { formatDateTime, workingDuration, shortAge } from "../lib/duration.js";
-import { currentRoute, draftPath, navigate } from "../router/router.js";
+import { errorMessage } from "../lib/errors.js";
+import { currentRoute } from "../router/router.js";
+import { childTaskIndex, isDelegatedSession } from "../session/delegation-logic.js";
 import { controller } from "../state/controller.js";
 import { useStore } from "../state/hooks.js";
 import { sidebarSessionGroups } from "../state/session-order.js";
-import { SessionContextMenu } from "./session-context-menu.js";
-import { sessionStatusDescriptor } from "./sidebar-status.js";
 import { ConnectionDot } from "./connection-dot.js";
-import { canSettleSession } from "./session-eligibility.js";
-import { activeDelegates, childTaskIndex, isDelegatedSession } from "../session/delegation-logic.js";
+import { Icon } from "./icons.js";
+import { SessionContextMenu } from "./session-context-menu.js";
+import { DraftRow, SessionRow } from "./session-row.js";
+
+const FIRST_ROWS = 30;
+const ROWS_ADDED = 60;
 
 export function Sidebar({ peeking = false, onPointerEnter = null, onPointerLeave = null, onTransientClose = null }) {
   const open = useStore((state) => state.ui.sidebarOpen);
@@ -37,6 +40,7 @@ export function Sidebar({ peeking = false, onPointerEnter = null, onPointerLeave
   const setProjectScope = (value) => controller.setSidebarView({ sidebarProjectScope: value });
   const [scopedSettledTotal, setScopedSettledTotal] = useState(null);
   const [contextMenu, setContextMenu] = useState(null);
+  const [drawnRows, setDrawnRows] = useState(FIRST_ROWS);
   const scrollRef = useRef(null);
   const closeDetails = () => scrollRef.current?.querySelector(".session-details:popover-open")?.hidePopover();
   useEffect(() => {
@@ -152,7 +156,7 @@ export function Sidebar({ peeking = false, onPointerEnter = null, onPointerLeave
       <div class="sidebar__top">
         <div class="brand-row">
           <button class="icon-button mobile-only" aria-label="Close sessions" onClick=${() => peeking ? onTransientClose?.() : controller.toggleSidebar()}>×</button>
-          <button class="brand" type="button" title="New session" onClick=${() => controller.createDraft()}>byoke</button>
+          <button class="brand" type="button" title="New session" onClick=${() => controller.drafts.create()}>byoke</button>
           ${open || peeking ? html`<${ConnectionDot} />` : null}
         </div>
         <div class="sidebar-inbox-toolbar">
@@ -167,7 +171,7 @@ export function Sidebar({ peeking = false, onPointerEnter = null, onPointerLeave
             />
             ${searching ? html`<span class="muted tiny">…</span>` : null}
           </label>
-          <button class="new-session-button" aria-label="New session" title="New session" onClick=${() => controller.createDraft()}><${Icon} name="compose" size=${18} /></button>
+          <button class="new-session-button" aria-label="New session" title="New session" onClick=${() => controller.drafts.create()}><${Icon} name="compose" size=${18} /></button>
         </div>
         <label class="sidebar-project-filter">
           <select aria-label="Filter sessions by project" value=${projectScope} onChange=${(event) => setProjectScope(event.currentTarget.value)}>
@@ -186,8 +190,9 @@ export function Sidebar({ peeking = false, onPointerEnter = null, onPointerLeave
             ${scopedDrafts.map((draft) => html`<${DraftRow} key=${draft.id} draft=${draft} location=${locations[draft.location]} selected=${selectedDraftID === draft.id} />`)}
             ${pinned.map((session) => row(session, { pinned: true, outsideScope: Boolean(projectScope && !matchesScope(session)) }))}
             ${pinned.length && inbox.length ? html`<div class="pinned-divider" aria-hidden="true"></div>` : null}
-            ${inbox.map((session) => row(session, { outsideScope: Boolean(projectScope && !matchesScope(session)) }))}
-            ${sessionCursor ? html`<${OlderSessions} cursor=${sessionCursor} scrollRef=${scrollRef} enabled=${connected && (open || peeking)} />` : null}
+            ${inbox.slice(0, drawnRows).map((session) => row(session, { outsideScope: Boolean(projectScope && !matchesScope(session)) }))}
+            ${inbox.length > drawnRows ? html`<${MoreRows} key=${drawnRows} scrollRef=${scrollRef} onNear=${() => setDrawnRows((count) => count + ROWS_ADDED)} />`
+              : sessionCursor ? html`<${OlderSessions} cursor=${sessionCursor} scrollRef=${scrollRef} enabled=${connected && (open || peeking)} />` : null}
             ${!scopedDrafts.length && !pinned.length && !inbox.length ? html`<div class="sidebar-empty">No sessions yet</div>` : null}
           </div>
           ${settledTotal > 0 ? html`
@@ -224,6 +229,18 @@ export function Sidebar({ peeking = false, onPointerEnter = null, onPointerLeave
   `;
 }
 
+/** Draws more of the rows that are loaded once the end of the drawn ones comes near. */
+function MoreRows({ scrollRef, onNear }) {
+  const sentinel = useRef(null);
+  useEffect(() => {
+    const observer = new IntersectionObserver((entries) => { if (entries.some((entry) => entry.isIntersecting)) onNear(); },
+      { root: scrollRef.current, rootMargin: "0px 0px 600px 0px" });
+    observer.observe(sentinel.current);
+    return () => observer.disconnect();
+  }, []);
+  return html`<div ref=${sentinel} class="sidebar-page-loader"></div>`;
+}
+
 function OlderSessions({ cursor, scrollRef, enabled }) {
   const sentinel = useRef(null);
   const [loading, setLoading] = useState(false);
@@ -241,7 +258,7 @@ function OlderSessions({ cursor, scrollRef, enabled }) {
       observer.disconnect();
       setLoading(true);
       void controller.loadMoreSessions(false)
-        .catch((failure) => { if (owned) setError(failure?.message || String(failure)); })
+        .catch((failure) => { if (owned) setError(errorMessage(failure)); })
         .finally(() => { if (owned) setLoading(false); });
     }, { root: scrollRef.current, rootMargin: "0px 0px 200px 0px" });
     observer.observe(sentinel.current);
@@ -251,176 +268,6 @@ function OlderSessions({ cursor, scrollRef, enabled }) {
     ${loading ? html`<p role="status">Loading sessions...</p>` : null}
     ${error ? html`<p role="alert">${error}</p><button class="quiet-button" onClick=${() => setAttempt((value) => value + 1)}>Try again</button>` : null}
   </div>`;
-}
-
-function SessionRow({ session, active, attention, selected, done, location, pinned = false, settled = false, outsideScope = false, settleSupported = false, connected = true, onOpenMenu }) {
-  const delegation = useStore((state) => state.delegation[session.id]);
-  const waiting = activeDelegates(delegation).length > 0;
-  // Only the names of waiting delegates need the other sessions.
-  const sessions = useStore((state) => waiting ? state.sessions : null);
-  const directory = session.location?.directory || "";
-  const projectName = location?.name || compactPath(directory);
-  const title = session.title || "New session";
-  const details = useSessionDetails(session.id);
-  const popup = html`<div ...${details.popup} class="session-details" role="tooltip" popover="auto">
-    <dl>
-      <dt>Folder</dt><dd>${directory || "Unknown"}</dd>
-      <dt>Model</dt><dd>${session.selection?.model || "Not set"}</dd>
-      <dt>Branch</dt><dd>${location?.git?.branch || "Unavailable"}</dd>
-    </dl>
-    ${outsideScope ? html`<span class="session-details__scope">Outside the project filter</span>` : null}
-  </div>`;
-  const isSettled = Boolean(session.archivedAt);
-  const ageTime = isSettled ? session.archivedAt : session.time?.lastUserMessage || session.time?.created || session.time?.updated;
-  const age = shortAge(ageTime);
-  const attentionCount = (attention?.permissions || 0) + (attention?.questions || 0);
-  const working = active?.state === "running" && attentionCount === 0;
-  const status = sessionStatusDescriptor({ runtime: active, attention, done, queue: session.queue, age, delegation, sessions });
-  const delegateCount = activeDelegates(delegation).length;
-  const delegateBadge = delegateCount ? html`<span class="session-delegate-count" title=${`${delegateCount} active ${delegateCount === 1 ? "delegate" : "delegates"}`} aria-label=${`${delegateCount} active ${delegateCount === 1 ? "delegate" : "delegates"}`}><${Icon} name="robot" size=${13} />${delegateCount}</span>` : null;
-  const quickSettle = Boolean(settleSupported && canSettleSession(session, active, delegation));
-  const ageKind = isSettled ? "Settled" : session.time?.lastUserMessage ? "Last message" : "Session created";
-  const ageTitle = ageTime ? `${ageKind}: ${formatDateTime(ageTime)}` : "";
-  const select = () => { details.close(); controller.selectSession(session.id); };
-  const openMenu = (event) => { details.close(); onOpenMenu?.(event, session); };
-  const menuKeys = (event) => {
-    if (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) openMenu(event);
-  };
-  if (settled) {
-    return html`
-      <div class=${`session-card-wrap session-card-wrap--slim ${quickSettle ? "has-quick-action" : ""}`}>
-      <button ...${details.trigger} class=${`session-row session-row--slim is-settled ${selected ? "is-selected" : ""}`} aria-current=${selected ? "page" : undefined} onClick=${select} onContextMenu=${openMenu} onKeyDown=${menuKeys}>
-        <span class="session-row__title">${title}</span>
-        ${session.pinned ? html`<span class="session-pin" aria-label="Pinned" title="Pinned"><${Icon} name="pin" size=${12} /></span>` : null}
-        ${delegateBadge}
-        <span class=${`session-row__meta status--${status.kind}${status.label === age ? " session-row__age" : ""}`} title=${status.title || ageTitle}>${status.label}</span>
-      </button>
-      ${quickSettle ? html`<${SettleAction} session=${session} connected=${connected} />` : null}
-      ${popup}
-      </div>
-    `;
-  }
-  return html`
-    <div class=${`session-card-wrap ${quickSettle ? "has-quick-action" : ""}`} role="listitem">
-      <button
-        ...${details.trigger}
-        class=${`session-row session-card ${selected ? "is-selected" : ""} ${working ? "is-working" : ""} ${outsideScope ? "is-outside-scope" : ""}`}
-        aria-current=${selected ? "page" : undefined}
-        onClick=${select}
-        onContextMenu=${openMenu}
-        onKeyDown=${menuKeys}
-      >
-        <span class="session-card__top">
-          <span class="session-card__project" title=${directory}>${projectName}</span>
-          ${(pinned || session.pinned) ? html`<span class="session-pin" aria-label="Pinned" title="Pinned"><${Icon} name="pin" size=${12} /></span>` : null}
-          ${isSettled ? html`<span class="session-settled-label" title=${ageTitle}>Settled</span>` : null}
-          ${delegateBadge}
-          <span class="session-card__status-slot" title=${status.title || ageTitle}><${SessionStatus} runtime=${active} attention=${attention} done=${done} queue=${session.queue} age=${age} delegation=${delegation} /></span>
-        </span>
-        <span class="session-row__title">${title}</span>
-      </button>
-      ${quickSettle ? html`<${SettleAction} session=${session} connected=${connected} />` : null}
-      ${popup}
-    </div>
-  `;
-}
-
-function useSessionDetails(sessionID) {
-  const id = `session-details-${sessionID}`;
-  const panel = useRef(null);
-  const timer = useRef(null);
-  const intent = useRef(null);
-  const close = () => {
-    clearTimeout(timer.current);
-    panel.current?.hidePopover?.();
-  };
-  const show = (row) => {
-    clearTimeout(timer.current);
-    const popup = panel.current;
-    if (!popup?.showPopover || !row.isConnected) return;
-    popup.showPopover();
-    const { left, right, top, bottom } = row.getBoundingClientRect();
-    const { offsetWidth: width, offsetHeight: height } = popup;
-    const fitsBeside = right + width + 16 <= window.innerWidth;
-    const x = fitsBeside ? right + 8 : Math.min(left, window.innerWidth - width - 8);
-    const y = fitsBeside ? top : bottom + height + 16 <= window.innerHeight ? bottom + 8 : top - height - 8;
-    popup.style.left = `${Math.max(8, x)}px`;
-    popup.style.top = `${Math.max(8, Math.min(y, window.innerHeight - height - 8))}px`;
-  };
-  const leave = () => {
-    clearTimeout(timer.current);
-    timer.current = setTimeout(close, 130);
-  };
-  useEffect(() => () => { clearTimeout(timer.current); clearTimeout(intent.current); }, []);
-  return {
-    close,
-    trigger: {
-      "aria-describedby": id,
-      onPointerEnter: (event) => {
-        if (event.pointerType === "touch") return;
-        const row = event.currentTarget;
-        clearTimeout(timer.current);
-        clearTimeout(intent.current);
-        // Skips the rows that the pointer only passes.
-        intent.current = setTimeout(() => controller.prefetchSession(sessionID), 40);
-        timer.current = setTimeout(() => { if (row.matches(":hover")) show(row); }, 350);
-      },
-      onPointerLeave: () => { clearTimeout(intent.current); leave(); },
-      onPointerDown: () => controller.prefetchSession(sessionID),
-      onFocus: (event) => { if (event.currentTarget.matches(":focus-visible")) show(event.currentTarget); },
-      onBlur: close,
-    },
-    popup: { id, ref: panel, onPointerEnter: () => clearTimeout(timer.current), onPointerLeave: leave },
-  };
-}
-
-function SettleAction({ session, connected }) {
-  const settled = Boolean(session.archivedAt);
-  const label = settled ? "Unsettle" : "Settle";
-  return html`<button
-    class=${`session-quick-action ${settled ? "is-unsettle" : ""}`}
-    type="button"
-    title=${`${label} session`}
-    aria-label=${`${label} ${session.title || "session"}`}
-    disabled=${!connected}
-    onClick=${(event) => {
-      event.stopPropagation();
-      controller.patchSession(session.id, { archived: !settled }).catch((error) => controller.notice(error?.message || String(error)));
-    }}
-  >
-    <svg aria-hidden="true" viewBox="0 0 16 16" width="13" height="13"><path d=${settled ? "M6 3 2.5 6.5 6 10M3 6.5h6a4 4 0 0 1 0 8" : "m3 8.2 3 3L13 4.7"} fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"></path></svg>
-    ${settled ? null : html`<span>Settle</span>`}
-  </button>`;
-}
-
-function SessionStatus({ runtime, attention, done, queue, age, delegation }) {
-  const [, tick] = useState(0);
-  useEffect(() => {
-    if (runtime?.state !== "running") return;
-    const id = setInterval(() => tick((value) => value + 1), 1000);
-    return () => clearInterval(id);
-  }, [runtime?.state, runtime?.startedAt]);
-  const status = sessionStatusDescriptor({ runtime, attention, done, queue, age, delegation });
-  if (status.kind === "working") {
-    return html`<span class="status status--working"><span class="working-glyph" aria-hidden="true"></span><span role="status">Working</span><span class="working-duration" aria-hidden="true">${workingDuration(runtime.startedAt).replace("Working ", "")}</span></span>`;
-  }
-  return html`<span class=${`status status--${status.kind}${status.label === age ? " session-row__age" : ""}`}>${status.label}</span>`;
-}
-
-function DraftRow({ draft, location, selected }) {
-  const preview = (draft.text || "Untitled draft").trim().replace(/\s+/g, " ").slice(0, 72);
-  const projectName = location?.name || compactPath(draft.location);
-  return html`<button class=${`session-row session-card draft-row ${selected ? "is-selected" : ""}`} aria-current=${selected ? "page" : undefined} onClick=${() => navigate(draftPath(draft.id))}>
-    <span class="session-card__top">
-      <span class="session-card__project">${projectName}</span>
-      <span class="status status--draft">Draft</span>
-    </span>
-    <span class="session-row__title">${preview}</span>
-    <span class="draft-row__details">
-      <span class="draft-row__summary">${draft.attachments?.length ? `${draft.attachments.length} attachment${draft.attachments.length === 1 ? "" : "s"}` : compactPath(draft.location)}</span>
-      <span class="session-row__meta">${shortAge(draft.updatedAt)}</span>
-    </span>
-  </button>`;
 }
 
 function SidebarResizeHandle() {
@@ -451,10 +298,4 @@ function projectOptions(sessions, drafts, locations) {
   return [...directories]
     .map((directory) => ({ directory, name: locations[directory]?.name || compactPath(directory) }))
     .sort((left, right) => left.name.localeCompare(right.name) || left.directory.localeCompare(right.directory));
-}
-
-function compactPath(path) {
-  if (!path) return "Unknown project";
-  const parts = path.split(/[\\/]/).filter(Boolean);
-  return parts.at(-1) || path;
 }

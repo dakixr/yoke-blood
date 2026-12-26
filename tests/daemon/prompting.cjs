@@ -127,10 +127,11 @@ const { chromium, firefox } = require(modules);
     assert.equal(await input.inputValue(), "");
 
     // A running delegate shows its step and opens.
-    await page.evaluate(async () => {
-      const { api } = await import("/assets/js/api/client.js");
-      await api.json("/api/v1/session/demo/coordinate", "POST", { command: "/delegate", argument: "Check the parser" });
+    const delegated = await page.request.post(new URL("/api/v1/session/demo/coordinate", process.env.UI_URL).href, {
+      headers: { Authorization: `Bearer ${new URL(process.env.UI_URL).hash.slice("#token=".length)}` },
+      data: { command: "/delegate", argument: "Check the parser" },
     });
+    assert.equal(delegated.status(), 200);
     const row = page.locator(".delegate-live__row");
     await row.filter({ hasText: "Check the parser" }).waitFor();
     await row.filter({ hasText: "Command Exec sleep 5" }).waitFor();

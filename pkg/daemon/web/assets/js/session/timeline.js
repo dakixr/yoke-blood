@@ -1,26 +1,18 @@
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from "../../vendor/htm-preact.js";
-import { callOutcome } from "../lib/tool-outcome.js";
-import { workingDuration } from "../lib/duration.js";
-import { projectedMessageText } from "../lib/messages.js";
+import { Icon } from "../components/icons.js";
 import { controller } from "../state/controller.js";
 import { useStore } from "../state/hooks.js";
 import { getScroll, getScrollAnchor, setScroll, setScrollAnchor } from "../state/local-state.js";
 import { pendingSubmissionLabel } from "../state/pending-submissions.js";
 import { chatActivityForRuntime } from "./activity.js";
 import { DelegateLink, delegateTaskFromResult } from "./delegate-link.js";
-import { FileReferencePopup } from "./file-reference.js";
 import { HtmlToolArtifact } from "./inline-html.js";
-import { MessageImages } from "./image-preview.js";
-import { markdownHTML, renderMarkdownMath } from "./markdown.js";
-import { renderMarkdownDiagrams } from "./mermaid.js";
-import { MessageActions } from "./message-copy.js";
-import { formatTurnSummary } from "./turn-summary.js";
-import { formatClock as formatTime } from "../lib/duration.js";
-import { toolIcon, toolPresentation } from "./tool-presentation.js";
-import { projectTimeline } from "./timeline-projection.js";
-import { Icon } from "../components/icons.js";
+import { ActivityIndicator, AssistantMessage, TimelineMessage } from "./messages.js";
 import { useRewind } from "./rewind.js";
-import { parseShellRun } from "./shell-run.js";
+import { projectTimeline } from "./timeline-projection.js";
+import { ToolLine } from "./tool-line.js";
+import { toolPresentation } from "./tool-presentation.js";
+import { formatTurnSummary } from "./turn-summary.js";
 import { useVirtualTimeline } from "./virtual-timeline.js";
 
 export function Timeline({ sessionID, data, runtime }) {
@@ -51,16 +43,15 @@ export function Timeline({ sessionID, data, runtime }) {
     }).join("|"),
     [sessionID, liveTools],
   );
-  const delegation = useStore((state) => state.delegation[sessionID]);
-  const sessions = useStore((state) => state.sessions);
   const attention = { permissions: data?.permissions?.length || 0, questions: data?.questions?.length || 0 };
-  const chatActivity = chatActivityForRuntime(runtime, { entry: delegation, attention, queue: data?.queue || {}, sessions });
+  // The text alone, so that news about other sessions does not draw the conversation again.
+  const chatActivity = useStore((state) => chatActivityForRuntime(runtime, { entry: state.delegation[sessionID], attention, queue: data?.queue || {}, sessions: state.sessions }));
   const projection = useMemo(() => projectTimeline(data, runtime, chatActivity), [data, runtime, chatActivity]);
   const savedMessageIDs = useMemo(() => new Set(messages.map((message) => message.id)), [messages]);
   const virtual = useVirtualTimeline({
     sessionID, items: projection.items, viewport, followingRef, savedMessageIDs, hasNewerMessages: data?.hasNewerMessages,
     onAnchor: (id) => {
-      if (savedMessageIDs.has(id)) controller.setVisibleMessageAnchor?.(sessionID, followingRef.current && !data?.hasNewerMessages ? null : id);
+      if (savedMessageIDs.has(id)) controller.conversation.setAnchor?.(sessionID, followingRef.current && !data?.hasNewerMessages ? null : id);
     },
   });
   const rewind = useRewind({
@@ -99,7 +90,7 @@ export function Timeline({ sessionID, data, runtime }) {
     const near = !data?.hasNewerMessages && isNearBottom(node);
     followingRef.current = near;
     setFollowing(near);
-    if (near) controller.setVisibleMessageAnchor?.(sessionID, null);
+    if (near) controller.conversation.setAnchor?.(sessionID, null);
     restore.current.complete = true;
     const frame = requestAnimationFrame(() => {
       if (scrollOwner.current === sessionID) suppressScroll.current = false;
@@ -126,17 +117,17 @@ export function Timeline({ sessionID, data, runtime }) {
     const request = { sessionID };
     latestRequest.current = request;
     try {
-      if (data?.hasNewerMessages) await controller.loadLatestMessages(sessionID);
+      if (data?.hasNewerMessages) await controller.conversation.loadLatest(sessionID);
       if (restore.current.sessionID !== sessionID) return;
       followingRef.current = true;
       setFollowing(true);
-      controller.setVisibleMessageAnchor?.(sessionID, null);
+      controller.conversation.setAnchor?.(sessionID, null);
       requestAnimationFrame(() => {
         const node = viewport.current;
         if (node && restore.current.sessionID === sessionID && followingRef.current) node.scrollTop = node.scrollHeight;
       });
     } catch (error) {
-      if (restore.current.sessionID === sessionID) controller.notice(error?.message || String(error));
+      if (restore.current.sessionID === sessionID) controller.report(error);
     } finally {
       if (latestRequest.current === request) latestRequest.current = null;
     }
@@ -150,7 +141,7 @@ export function Timeline({ sessionID, data, runtime }) {
     followingRef.current = near;
     setFollowing(near);
     virtual.sync();
-    if (near) controller.setVisibleMessageAnchor?.(sessionID, null);
+    if (near) controller.conversation.setAnchor?.(sessionID, null);
     // Zero is also the local-state sentinel for a session with no saved position.
     setScroll(scrollOwner.current, Math.max(1, node.scrollTop));
     setScrollAnchor(scrollOwner.current, near ? null : virtual.currentAnchor());
@@ -186,7 +177,7 @@ function OlderTurns({ sessionID, viewport, loading }) {
     let active = true;
     const load = async () => {
       try {
-        await controller.loadOlderMessages(sessionID);
+        await controller.conversation.loadOlder(sessionID);
       } catch {
         if (active) setFailed(true);
       }
@@ -235,8 +226,8 @@ function SubmissionStatus({ sessionID, item }) {
   const label = pendingSubmissionLabel(item);
   return label ? html`<div class="pending-submission__status" role="status">
       <span title=${item.error || undefined}>${label}</span>
-      ${item.status === "checking" ? html`<button type="button" onClick=${() => void controller.retryPendingPrompt(sessionID, item.id).catch((error) => controller.notice(error?.message || String(error)))}>Retry</button>` : null}
-      ${["failed", "outcome-unknown"].includes(item.status) ? html`<button type="button" onClick=${() => controller.editFailedSubmission(sessionID, item.id)}>Edit</button>` : null}
+      ${item.status === "checking" ? html`<button type="button" onClick=${() => void controller.submissions.retry(sessionID, item.id).catch(controller.report)}>Retry</button>` : null}
+      ${["failed", "outcome-unknown"].includes(item.status) ? html`<button type="button" onClick=${() => controller.submissions.edit(sessionID, item.id)}>Edit</button>` : null}
     </div>` : null;
 }
 
@@ -272,145 +263,6 @@ function renderLiveItem(item, sessionID, showMetadata, onMathRendered) {
     <${DelegateLink} sessionID=${sessionID} toolName=${item.value.name} status=${item.value.status} result=${item.value.result} />
     <${HtmlToolArtifact} sessionID=${sessionID} callID=${item.value.callID} toolName=${item.value.name} status=${item.value.status} result=${item.value.result} />
   </div>`;
-}
-
-function ActivityIndicator({ startedAt, activity, waiting = false }) {
-  const [, tick] = useState(0);
-  useEffect(() => {
-    if (waiting) return;
-    const id = window.setInterval(() => tick((value) => value + 1), 1000);
-    return () => window.clearInterval(id);
-  }, [startedAt, waiting]);
-  const duration = workingDuration(startedAt).replace("Working ", "");
-  return html`
-    <div class=${`chat-working ${waiting ? "chat-working--waiting" : ""}`} role="status" aria-label=${`Assistant status: ${activity}`}>
-      <span class="chat-working__mark" aria-hidden="true"></span>
-      <span class="chat-working__label">${activity}</span>
-      ${!waiting ? html`<span class="chat-working__duration" aria-hidden="true">${duration}</span>` : null}
-    </div>
-  `;
-}
-
-function TimelineMessage({ sessionID, message, persisted, liveToolsByID, toolNames, toolResults, showAssistantMetadata = false, onMathRendered }) {
-  let body = null;
-  const entryID = persisted ? message.id : null;
-  if (message.type === "user") body = html`<${UserMessage} sessionID=${sessionID} message=${message} entryID=${entryID} />`;
-  else if (message.type === "assistant") body = html`<${AssistantMessage} sessionID=${sessionID} message=${message} entryID=${entryID} liveToolsByID=${liveToolsByID} toolResults=${toolResults} showMetadata=${showAssistantMetadata} onMathRendered=${onMathRendered} />`;
-  else if (message.type === "tool" && !toolNames.has(message.callID)) body = html`<${ToolMessage} sessionID=${sessionID} message=${message} toolName=${toolNames.get(message.callID) || null} />`;
-  else if (message.type !== "tool") body = message.control === "interrupted"
-    ? html`<div class="turn-interruption" role="status">${message.text || "Previous turn interrupted"}</div>`
-    : html`<div class="control-line"><span>${message.control || "Control"}</span>${message.text ? html`<span>${message.text}</span>` : null}</div>`;
-  return body;
-}
-
-function UserMessage({ sessionID, message, entryID }) {
-  if (message.notification === "delegate_completion") {
-    return html`<div class="control-line" role="status"><${Icon} name="robot" /><span>Delegate results available</span></div>`;
-  }
-  const run = parseShellRun(projectedMessageText(message));
-  if (run) return html`<article class="turn turn--user turn--shell" aria-label="Command you ran" title=${formatTime(message.timeCreated)}>
-    <div class="shell-run">
-      <code class="shell-run__command">! ${run.command}</code>
-      ${run.output ? html`<pre class="shell-run__output">${run.output}</pre>` : null}
-      ${run.status ? html`<span class="shell-run__status">${run.status}</span>` : null}
-    </div>
-  </article>`;
-  return html`<article class="turn turn--user" aria-label="You">
-    <div class="turn__copy-area">
-      <div class="turn__body user-content">
-        ${message.content?.filter((part) => part.type === "text").map((part, index) => html`
-          <div key=${index} class="plain-text">${part.text}</div>`)}
-        <${MessageImages} images=${(message.content || []).filter((part) => part.type === "image")} sessionID=${sessionID} entryID=${entryID} />
-      </div>
-      <${MessageActions} text=${projectedMessageText(message)} sessionID=${sessionID} entryID=${entryID} time=${message.timeCreated} prompt />
-    </div>
-  </article>`;
-}
-
-function AssistantMessage({ sessionID = null, message, entryID, liveToolsByID = {}, toolResults = new Map(), showMetadata = false, onMathRendered, live = false }) {
-  const text = useMemo(() => projectedMessageText(message), [message]);
-  const renderedText = useMemo(() => text ? markdownHTML(text, { fileActions: true }) : "", [text]);
-  const images = useMemo(
-    () => (message.content || []).filter((part) => part.type === "image"),
-    [message],
-  );
-  const commentary = message.phase === "commentary" || Boolean(!message.phase && message.toolCalls?.length && text);
-  const toolOnly = Boolean(message.toolCalls?.length && !text.trim() && !images.length);
-  const content = html`
-    ${text ? html`<${MarkdownContent} sessionID=${sessionID} renderedText=${renderedText} onMathRendered=${onMathRendered} streaming=${live} />` : null}
-    <${MessageImages} images=${images} sessionID=${sessionID} entryID=${entryID} />
-  `;
-  return html`<article class=${`turn turn--assistant ${commentary ? "is-commentary" : ""} ${toolOnly ? "is-tool-only" : ""}`} aria-label=${toolOnly ? undefined : commentary ? "Commentary" : "Assistant"}>
-    <div class="turn__body assistant-content">
-      ${!live && !commentary && (text.trim() || images.length) ? html`<div class="turn__copy-area">
-        ${content}
-        <${MessageActions} text=${text} sessionID=${sessionID} entryID=${entryID} time=${message.timeCreated} />
-      </div>` : content}
-      ${message.toolCalls?.length ? html`<div class="tool-call-list">
-        ${message.toolCalls.map((call) => {
-          const live = liveToolsByID[call.id] || null;
-          const result = toolResults.get(call.id) || null;
-          const status = result
-            ? callOutcome({ toolName: call.name, status: "completed", result: result.result }).state
-            : live?.status || "pending";
-          return html`<div key=${call.id} class="tool-call-item">
-            <${ToolLine} callID=${call.id} name=${call.name} arguments=${call.arguments} result=${result ? result.result : live?.resultPreview ?? live?.result} status=${status} sessionID=${sessionID} />
-            <${DelegateLink} sessionID=${sessionID} toolName=${call.name} status=${status} result=${result ? result.result : live?.result} />
-            <${HtmlToolArtifact} sessionID=${sessionID} callID=${call.id} toolName=${call.name} status=${status} result=${result ? result.result : live?.result} />
-          </div>`;
-        })}
-      </div>` : null}
-    </div>
-  </article>`;
-}
-
-function MarkdownContent({ sessionID, renderedText, onMathRendered, streaming }) {
-  const root = useRef(null);
-  const directory = useStore((state) => state.sessions[sessionID]?.location?.directory);
-  const [file, setFile] = useState(null);
-  useLayoutEffect(() => {
-    const controller = new AbortController();
-    const options = { signal: controller.signal, onRendered: onMathRendered };
-    void renderMarkdownMath(root.current, options);
-    if (!streaming) void renderMarkdownDiagrams(root.current, options);
-    return () => controller.abort();
-  }, [sessionID, renderedText, onMathRendered, streaming]);
-  return html`<div ref=${root} class="markdown" onClick=${(event) => {
-    const trigger = event.target.closest("button.chat-file-reference[data-file-reference]");
-    if (trigger) setFile(file?.trigger === trigger ? null : { path: trigger.dataset.fileReference, trigger, sessionID });
-  }} dangerouslySetInnerHTML=${{ __html: renderedText }}></div>
-  ${file && file.sessionID === sessionID ? html`<${FileReferencePopup} key=${file.path} path=${file.path} directory=${directory} trigger=${file.trigger}
-    onClose=${() => setFile((current) => current === file ? null : current)} />` : null}`;
-}
-
-function ToolMessage({ sessionID, message, toolName = null }) {
-  const status = callOutcome({ toolName, status: "completed", result: message.result }).state;
-  return html`<div class="tool-result-row">
-    <${ToolLine} callID=${message.callID} name=${toolName} result=${message.result} status=${status} sessionID=${sessionID} />
-  </div>`;
-}
-
-function ToolLine({ sessionID, callID, name, arguments: rawArguments, result, status, live = false }) {
-  const sessions = useStore((state) => state.sessions);
-  const entry = useStore((state) => state.delegation[sessionID]);
-  const tasks = [...(entry?.activeTasks || []), ...(entry?.tasks || []), entry?.parent];
-  const presentation = toolPresentation(name, rawArguments, result, status, { sessions, tasks });
-  const label = [presentation.name, presentation.target, toolStatusLabel(status), presentation.error, "Open tool details"].filter(Boolean).join(" · ");
-  return html`<button type="button" data-tool-call-id=${callID} class=${`tool-line tool-line--${status} ${live ? "tool-line--live" : ""}`} aria-label=${label} title=${label} onClick=${() => sessionID && callID && controller.openInspector("tool", { callID })}>
-    <span class="tool-line__glyph" aria-hidden="true">${{ failed: "×", cancelled: "·" }[status] || html`<${Icon} name=${toolIcon(name)} />`}</span>
-    <span class="tool-line__name">${presentation.name}</span>
-    <code class="tool-line__target">${presentation.target}</code>
-    ${presentation.error ? html`<span class="tool-line__summary">${presentation.error}</span>` : null}
-    <span class="tool-line__details" aria-hidden="true">›</span>
-  </button>`;
-}
-
-function toolStatusLabel(status) {
-  if (status === "pending") return "queued";
-  if (status === "running") return "working";
-  if (status === "failed") return "failed";
-  if (status === "cancelled") return "cancelled";
-  return "done";
 }
 
 function isNearBottom(node) {

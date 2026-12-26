@@ -1,3 +1,4 @@
+import { errorMessage } from "../../lib/errors.js";
 import { html, useEffect, useLayoutEffect, useRef, useState } from "../../../vendor/htm-preact.js";
 import { randomUUID } from "../../lib/id.js";
 import { controller } from "../../state/controller.js";
@@ -35,7 +36,7 @@ async function run(key, item) {
     flushCompleted(key);
   } catch (error) {
     if (!entries(key).includes(item)) return;
-    item.error = error?.message || String(error);
+    item.error = errorMessage(error);
     install(key, [...entries(key)]);
   }
 }

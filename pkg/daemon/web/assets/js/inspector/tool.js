@@ -1,3 +1,4 @@
+import { errorMessage } from "../lib/errors.js";
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from "../../vendor/htm-preact.js";
 import { controller } from "../state/controller.js";
 import { useInspectorPreferences } from "./state/preferences.js";
@@ -41,7 +42,7 @@ function ActivityInspector({ sessionID, inspector, data }) {
     if (restoredSelection.current) return;
     restoredSelection.current = true;
     if (!inspector.callID && preferences.callID) {
-      void controller.selectToolCall(sessionID, preferences.callID).catch((error) => setDetailError({ id: preferences.callID, message: error?.message || String(error) }));
+      void controller.selectToolCall(sessionID, preferences.callID).catch((error) => setDetailError({ id: preferences.callID, message: errorMessage(error) }));
     }
   }, [sessionID]);
 
@@ -73,7 +74,7 @@ function ActivityInspector({ sessionID, inspector, data }) {
     void controller.loadToolCall(sessionID, inspector.callID, {
       outputOnly: Boolean(detail && !terminal), outputTarget: row?.output?.latestSeq || 0,
     }).catch((error) => {
-      if (active) setDetailError({ id: inspector.callID, message: error?.message || String(error) });
+      if (active) setDetailError({ id: inspector.callID, message: errorMessage(error) });
     });
     return () => { active = false; };
   }, [sessionID, inspector.callID, detail?.id, calls]);
@@ -83,18 +84,18 @@ function ActivityInspector({ sessionID, inspector, data }) {
     setBusy(kind);
     setListError("");
     try { await action(); }
-    catch (error) { setListError(error?.message || String(error)); }
+    catch (error) { setListError(errorMessage(error)); }
     finally { setBusy(""); }
   };
   const refresh = () => request("refresh", () => controller.listToolCalls(sessionID));
   const select = (callID) => {
     patchPreferences({ callID, pane: "detail", ...(callID !== calls.at(-1)?.id ? { following: false } : {}) });
     setDetailError(null);
-    void controller.selectToolCall(sessionID, callID).catch((error) => setDetailError({ id: callID, message: error?.message || String(error) }));
+    void controller.selectToolCall(sessionID, callID).catch((error) => setDetailError({ id: callID, message: errorMessage(error) }));
   };
   const retryDetail = () => {
     setDetailError(null);
-    void controller.loadToolCall(sessionID, selectedID, { retry: true }).catch((error) => setDetailError({ id: selectedID, message: error?.message || String(error) }));
+    void controller.loadToolCall(sessionID, selectedID, { retry: true }).catch((error) => setDetailError({ id: selectedID, message: errorMessage(error) }));
   };
 
   if (!data?.toolCalls && !selectedID) return html`<div class="activity-empty" aria-live="polite">

@@ -32,7 +32,7 @@ export function MessageActions({ text, renderedHTML, sessionID, entryID, time = 
       controller.notice(`Copied as ${format}.`);
     } catch (error) {
       close();
-      controller.notice(error?.message || String(error));
+      controller.report(error);
     }
   };
   const fork = async () => {
@@ -41,7 +41,7 @@ export function MessageActions({ text, renderedHTML, sessionID, entryID, time = 
     try {
       await controller.forkSession(sessionID, { fromEntryID: entryID });
     } catch (error) {
-      controller.notice(error?.message || String(error));
+      controller.report(error);
     } finally {
       setForking(false);
     }

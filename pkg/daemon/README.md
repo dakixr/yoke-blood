@@ -116,6 +116,7 @@ Use the authenticated `/api/v1/session/{id}` routes below.
   Other views return the latest 50 `tasks` and all `activeTasks`. Rows carry the
   role, model, times, live `progress`, the running tool as `step` and a 180-byte `summary`. Without `view`,
   the result is the smaller list that the model's `task_status` tool reads.
+- `GET /api/v1/task/running` returns the running tasks of every session.
 - `POST create` starts an independent session with an optional `prompt`.
 - `POST mailbox` accepts `session_id` and `text`. `GET mailbox` supports
   `peer` and `before`. Reading from the UI leaves model delivery pending.
@@ -129,8 +130,28 @@ client environments take precedence and are never stored in the ledger.
 
 ## Regeneration and checks
 
-`pkg/daemon/web` is the whole web client. It has no build step: run
-`python3 pkg/daemon/gen_assets.py` after editing it to embed the files. Also run
+`pkg/daemon/web` is the whole web client. Run `python3 pkg/daemon/gen_assets.py`
+after editing it: that bundles it with a pinned esbuild, which needs Node.js, and embeds
+the result. Bundled files have a hash in their names and browsers keep them for good.
+Everything else is sent anew each time. `--out DIR` writes the served files somewhere
+instead, and `UI_ROOT=DIR` makes `tests/daemon/speed.py` use them without a new build.
+
+`js/state/controller.js` starts the client and applies events. Each part of the state has
+its own module that alone keeps the requests on their way: `conversation`, `submissions`,
+`queue`, `requests` (permissions and questions), `drafts`, `selection`, `tools`,
+`delegation` and `workspace`. Pure steps on messages are in `message-snapshot.js`, and
+commands are a table in `slash-commands.js`. Both composers are built on
+`session/composer/prompt-input.js`. Components should read the smallest value they show
+from the store, because every change of it draws them again. After moving code, run
+
+```sh
+npx --yes eslint@9.17.0 -c tests/web/eslint.config.mjs pkg/daemon/web/assets/js
+```
+
+`python3 -B tests/daemon/speed.py build/daemonprobe firefox` measures loading, switching,
+typing, scrolling and a long turn.
+
+Also run
 `python3 scripts/gen_assets.py` after editing `document.js`, which the HTML
 preview tool shares. Preserve the vendor licences in `licenses` along with the
 embedded copies, and keep the inventory in `web/assets/vendor/README.md` current.

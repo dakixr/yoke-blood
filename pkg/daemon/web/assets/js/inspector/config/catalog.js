@@ -25,7 +25,7 @@ export function ToolsView({ sessionID, data, preferences, patchPreferences }) {
           </details>
           <div class="support-row__control"><label><input type="checkbox" aria-label=${`Enable ${tool.name} for this session`} checked=${tool.enabled} disabled=${feedback[tool.name]?.pending} onChange=${(event) => {
             const enabled = event.currentTarget.checked;
-            void run(tool.name, () => controller.toggleTool(sessionID, tool.name, enabled));
+            void run(tool.name, () => controller.tools.toggle(sessionID, tool.name, enabled));
           }} /><span>${tool.enabled ? "Enabled" : "Disabled"}</span></label><${Feedback} state=${feedback[tool.name]} /></div>
         </div>`)}
       </section>`)}
@@ -44,7 +44,7 @@ export function SkillsView({ sessionID, data, preferences, patchPreferences }) {
         void run(`preview:${skill.name}`, () => controller.openInspector("file", { path: skill.sourcePath, from: { mode: "skills" } }), "");
       }}>Preview current instructions</button><${Feedback} state=${feedback[`preview:${skill.name}`]} pendingLabel="Opening…" /><details><summary>Source path</summary><code>${skill.sourcePath}</code></details></div>` : html`<span class="support-secondary">No instruction file path available.</span>`}
     </div>
-    <div class="support-row__control">${active ? html`<span>Active</span>` : html`<button disabled=${feedback[skill.name]?.pending} onClick=${() => { void run(skill.name, () => controller.activateSkill(sessionID, skill.name), "Activated"); }}>Activate</button>`}<${Feedback} state=${feedback[skill.name]} pendingLabel="Activating…" /></div>
+    <div class="support-row__control">${active ? html`<span>Active</span>` : html`<button disabled=${feedback[skill.name]?.pending} onClick=${() => { void run(skill.name, () => controller.tools.activateSkill(sessionID, skill.name), "Activated"); }}>Activate</button>`}<${Feedback} state=${feedback[skill.name]} pendingLabel="Activating…" /></div>
   </div>`;
   return html`<div class="support-config">
     <p class="support-scope">Activate adds a skill to this session. Preview reads its current instruction file without activating it, where filesystem access permits. Deactivation is not available here.</p>

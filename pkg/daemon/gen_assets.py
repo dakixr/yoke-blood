@@ -1,9 +1,60 @@
-"""Embed pkg/daemon/web in the binary as an exact-path asset table."""
+"""Bundle pkg/daemon/web and embed it in the binary as an exact-path asset table.
 
+    python3 pkg/daemon/gen_assets.py              # writes assets.h
+    python3 pkg/daemon/gen_assets.py --out DIR    # only writes the served files, to look at
+
+Needs Node.js. The first run downloads esbuild.
+"""
+
+import json
 import mimetypes
 from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parent
+WEB = ROOT / "web"
+ESBUILD = "esbuild@0.25.0"
+# Only what the page asks for by name. The rest of vendor is inside the bundle.
+KEPT = ["mermaid-renderer.html", "mermaid-renderer.js", "mermaid.min.js", "katex/katex.min.css", "katex/fonts/*", "LICENSE*", "README.md"]
+
+
+def bundle(out):
+    """Writes the files the daemon serves. Bundled names carry a hash, so browsers may keep them."""
+    vendor = WEB / "assets/vendor"
+    with tempfile.TemporaryDirectory() as tmp:
+        meta = Path(tmp) / "meta.json"
+        subprocess.run(
+            [
+                "npx", "--yes", ESBUILD, "assets/js/main.js", "assets/css/app.css",
+                "--bundle", "--splitting", "--format=esm", "--minify", "--log-level=warning", "--legal-comments=none",
+                "--target=chrome120,firefox121,safari17", "--entry-names=[name]-[hash]", "--chunk-names=[name]-[hash]",
+                f"--alias:preact={vendor / 'preact.module.js'}", f"--alias:preact/hooks={vendor / 'hooks.module.js'}",
+                f"--outdir={out / 'assets/app'}", f"--metafile={meta}",
+            ],
+            cwd=WEB,
+            check=True,
+        )
+        made = json.loads(meta.read_text())["outputs"]
+    names = {info.get("entryPoint"): Path(path).name for path, info in made.items()}
+    main = next(path for path, info in made.items() if info.get("entryPoint") == "assets/js/main.js")
+    early = [Path(item["path"]).name for item in made[main]["imports"] if item["kind"] == "import-statement"]
+    page = (WEB / "index.html").read_text()
+    for source, target in {
+        "/assets/js/main.js": names["assets/js/main.js"],
+        "/assets/css/app.css": names["assets/css/app.css"],
+    }.items():
+        assert source in page, source
+        page = page.replace(source, f"/assets/app/{target}")
+    links = "".join(f'    <link rel="modulepreload" href="/assets/app/{name}" />\n' for name in early)
+    (out / "index.html").write_text(page.replace("  </head>", f"{links}  </head>"))
+    for path in [WEB / "assets/favicon.svg", *(p for kept in KEPT for p in vendor.glob(kept))]:
+        if path.is_file():
+            target = out / path.relative_to(WEB)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
 
 
 def literal(data):
@@ -35,4 +86,9 @@ def generate(web):
 
 
 if __name__ == "__main__":
-    (ROOT / "assets.h").write_text(generate(ROOT / "web"))
+    if sys.argv[1:2] == ["--out"]:
+        bundle(Path(sys.argv[2]).resolve())
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle(Path(tmp))
+            (ROOT / "assets.h").write_text(generate(Path(tmp)))

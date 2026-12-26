@@ -1,3 +1,5 @@
+import { errorMessage } from "../lib/errors.js";
+
 export function defaultProvider(providers = []) {
   const ready = (item) => item.ready && item.currentModel;
   return providers.find((item) => item.isDefault && ready(item))
@@ -49,7 +51,7 @@ export function resolveModelEffort(model, currentEffort = "", providerEffort = "
 }
 
 export function modelSelectionErrorMessage(error) {
-  const message = error?.message || String(error);
+  const message = errorMessage(error);
   if (error?.code === "model_context_too_small") return message;
   return `Could not change the model. ${message}`;
 }

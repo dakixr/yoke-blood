@@ -7,24 +7,19 @@
     <meta name="theme-color" content="#000000" />
     <title>byoke</title>
     <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/assets/css/base.css" />
-    <link rel="stylesheet" href="/assets/css/themes.css" />
-    <link rel="stylesheet" href="/assets/css/layout.css" />
-    <link rel="stylesheet" href="/assets/css/settings.css" />
-    <link rel="stylesheet" href="/assets/vendor/katex/katex.min.css" />
-    <link rel="stylesheet" href="/assets/css/session.css" />
-    <link rel="stylesheet" href="/assets/css/inspector.css" />
-    <script type="importmap">
-      {
-        "imports": {
-          "preact": "/assets/vendor/preact.module.js",
-          "preact/hooks": "/assets/vendor/hooks.module.js"
-        }
-      }
+    <script>
+      // The saved colors, before anything is drawn. preferences.js does this again and follows changes.
+      try {
+        const saved = JSON.parse(localStorage.getItem("yoke.web.preferences.v1")) || {};
+        const light = saved.theme === "light" || (saved.theme === "system" && matchMedia("(prefers-color-scheme: light)").matches);
+        document.documentElement.dataset.theme = light ? "light" : "dark";
+        document.documentElement.dataset.colorTheme = saved.colorTheme || "byoke";
+      } catch {}
     </script>
+    <link rel="stylesheet" href="/assets/css/app.css" />
+    <script type="module" src="/assets/js/main.js"></script>
   </head>
   <body>
-    <div id="app"></div>
-    <script type="module" src="/assets/js/main.js"></script>
+    <div id="app"><div class="app-shell"><aside class="sidebar is-open"></aside></div></div>
   </body>
 </html>

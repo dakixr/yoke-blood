@@ -1,3 +1,5 @@
+import { errorMessage } from "../lib/errors.js";
+
 // @ts-check
 
 export class SseClient {
@@ -58,7 +60,7 @@ export class SseClient {
       } catch (error) {
         abort.abort();
         if (!owns()) return;
-        this.onState?.("disconnected", error?.message || String(error));
+        this.onState?.("disconnected", errorMessage(error));
       } finally {
         clearTimeout(watchdog);
         abort.abort();

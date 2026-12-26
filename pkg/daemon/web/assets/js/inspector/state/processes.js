@@ -1,3 +1,4 @@
+import { errorMessage } from "../../lib/errors.js";
 import { api } from "../../api/client.js";
 import { store } from "../../state/store.js";
 
@@ -50,7 +51,7 @@ export class ProcessInspectorState {
     } catch (error) {
       if (error?.name === "AbortError") return;
       if (!owner.ownsRequest(request) || !owner.ownsSelection(sessionID, "process", selection)) return;
-      if (sessionID) owner.setSessionField(sessionID, "processDetailError", error?.message || String(error));
+      if (sessionID) owner.setSessionField(sessionID, "processDetailError", errorMessage(error));
       throw error;
     }
   }

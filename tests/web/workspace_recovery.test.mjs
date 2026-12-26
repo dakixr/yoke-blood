@@ -58,9 +58,9 @@ test("workspace absence remains backward compatible and all unavailable statuses
   for (const status of ["missing", "not_directory", "unreadable", "unconfigured", "invalid"]) {
     reset({ status, message: "Unavailable" });
     for (const action of [
-      () => controller.submitPrompt("s", { text: "Do work" }),
+      () => controller.submissions.submit("s", { text: "Do work" }),
       () => controller.compact("s"),
-      () => controller.setSelection("s", "p", "m", "low"),
+      () => controller.selection.set("s", "p", "m", "low"),
     ]) await assert.rejects(action, { code: "session_workspace_unavailable" });
   }
 });
@@ -98,8 +98,8 @@ test("missing workspace leaves transcript loading independent of failing catalog
   t.mock.method(api, "questions", async () => ({ data: [] }));
   t.mock.method(api, "history", async () => ({ data: [], hasMore: false }));
   t.mock.method(api, "tools", async () => { throw missingError(); });
-  await controller.loadSession("s");
-  await assert.rejects(() => controller.refreshTools("s"));
+  await controller.conversation.load("s");
+  await assert.rejects(() => controller.tools.refreshTools("s"));
   assert.equal(store.getState().sessionData.s.loaded, true);
   assert.equal(store.getState().sessionData.s.loadError, null);
   assert.equal(store.getState().sessionData.s.messages[0].content, "Readable");
@@ -114,7 +114,7 @@ function rejectPrompt(t) {
 test("typed deletion errors update workspace even after optimistic prompt rollback", async (t) => {
   reset();
   rejectPrompt(t);
-  await assert.rejects(() => controller.submitPrompt("s", { text: "Keep this" }), { code: "session_workspace_unavailable" });
+  await assert.rejects(() => controller.submissions.submit("s", { text: "Keep this" }), { code: "session_workspace_unavailable" });
   assert.equal(store.getState().sessions.s.workspace.status, "missing");
   assert.deepEqual(store.getState().sessionData.s.pendingSubmissions, {});
   assert.equal(store.getState().sessionData.s.messages[0].id, "historical");
@@ -130,8 +130,8 @@ test("relocation keeps same ID and draft, clears root caches and rejects old in-
   t.mock.method(api, "models", () => oldModels.promise);
   t.mock.method(api, "providers", () => oldProviders.promise);
   t.mock.method(api, "getSession", () => oldSummary.promise);
-  const pending = [controller.refreshTools("s"), controller.loadModels("/old", "p"),
-    controller.loadProviders("/old"), controller.refreshSessionSummary("s")];
+  const pending = [controller.tools.refreshTools("s"), controller.selection.loadModels("/old", "p"),
+    controller.selection.loadProviders("/old"), controller.refreshSessionSummary("s")];
   updateSessionComposerDraft("s", { text: "Retain draft", attachments: [{ uri: "upload:test" }] });
   store.setState((state) => ({ ...state,
     models: { "/old:p:": ["old"], "/new:p:": ["cached"], "/other:p:": ["unrelated"] },
@@ -246,7 +246,7 @@ test("unavailable view retains timeline and editable draft, disables send/model/
   updateSessionComposerDraft("s", { text: "Draft still readable" });
   const props = { sessionID: "s", session: session(missing), runtime: null, data: store.getState().sessionData.s };
   const tree = driver(SessionComposer, props)();
-  assert.equal(nodes(tree).find((node) => node.props?.["aria-label"] === "Send message").props.disabled, true);
+  assert.equal(nodes(tree).find((node) => node.props?.label === "Send message").props.disabled, true);
   assert.equal(nodes(tree).find((node) => node.type?.name === "ModelSelectionControl").props.disabled, true);
   const input = nodes(tree).find((node) => node.type === "textarea");
   assert.equal(input.props.value, "Draft still readable");
@@ -266,7 +266,7 @@ test("rejected prompt restores exact composer text and attachments", async (t) =
   updateSessionComposerDraft("s", { text: "Keep my prompt", attachments });
   rejectPrompt(t);
   const render = driver(SessionComposer, { sessionID: "s", session: session(), data: store.getState().sessionData.s });
-  await nodes(render()).find((node) => node.props?.["aria-label"] === "Send message").props.onClick();
+  await nodes(render()).find((node) => node.props?.label === "Send message").props.onClick();
   assert.equal(getSessionComposerDraft("s").text, "Keep my prompt");
   assert.deepEqual(getSessionComposerDraft("s").attachments.map((item) => item.uri), ["upload:test"]);
   assert.equal(store.getState().sessions.s.workspace.status, "missing");
@@ -275,9 +275,9 @@ test("rejected prompt restores exact composer text and attachments", async (t) =
 test("a rejected slash command never duplicates a draft still owned by the composer", async (t) => {
   reset();
   updateSessionComposerDraft("s", { text: "/skill historical", attachments: [] });
-  t.mock.method(controller, "runSlashCommand", async () => { throw missingError(); });
+  t.mock.method(controller.tools, "activateSkill", async () => { throw missingError(); });
   const render = driver(SessionComposer, { sessionID: "s", session: session(), data: store.getState().sessionData.s });
-  await nodes(render()).find((node) => node.props?.["aria-label"] === "Send message").props.onClick();
+  await nodes(render()).find((node) => node.props?.label === "Send message").props.onClick();
   assert.equal(getSessionComposerDraft("s").text, "/skill historical");
 });
 

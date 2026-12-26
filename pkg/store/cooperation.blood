@@ -290,6 +290,13 @@ pub fn Store.task_page(mut s: Store,owner: str,status: str,before: u64,limit: u6
     page
 }
 
+/// Every running task of every session, newest first.
+pub fn Store.running_tasks(mut s: Store) -> Vec<TaskView> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<TaskView> = []
+    for r in rows(mut s.db,"${VIEW}state IN ('running','waiting_for_children') ORDER BY rowid DESC LIMIT 1000",[])? { out.push(task_view(r)?) }
+    out
+}
+
 /// The task that created this session, if it is a delegate.
 pub fn Store.parent_task(mut s: Store,child: str) -> Option<TaskView> needs { std.sys.Fs } fails { Error } {
     let r=first(mut s.db,"${VIEW}child=?",[text(child)])? ?? return .None

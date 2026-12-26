@@ -97,7 +97,7 @@ test("watched process exit preserves detail, while a different requested ID hide
 // Isolated component tests use real HTM templates with a small hook driver.
 // No controller, store, network, browser storage, or live sessions are imported.
 globalThis.fetch = () => { throw new Error("Network access forbidden in support tests"); };
-globalThis.__supportController = {};
+globalThis.__supportController = { tools: {} };
 let activeDriver;
 globalThis.__supportHooks = {
   useState(initial) {
@@ -181,7 +181,7 @@ function mcpFixture() {
 
 test("MCP persistent edits stage until Apply and scope changes discard the draft", async () => {
   const writes = [];
-  globalThis.__supportController.patchMcp = async (...args) => { writes.push(args); };
+  globalThis.__supportController.tools.patchMcp = async (...args) => { writes.push(args); };
   const view = mcpFixture();
   change(labelled(view.tree, "Apply scope for fixture"), "repo"); view.render();
   change(labelled(view.tree, "Enable server fixture"), null, false); view.render();
@@ -198,7 +198,7 @@ test("MCP persistent edits stage until Apply and scope changes discard the draft
 
 test("MCP session changes are immediate with pending feedback and failure leaves retry available", async () => {
   const request = pending(), writes = [];
-  globalThis.__supportController.patchMcp = (...args) => { writes.push(args); return request.promise; };
+  globalThis.__supportController.tools.patchMcp = (...args) => { writes.push(args); return request.promise; };
   const view = mcpFixture();
   change(labelled(view.tree, "Allow read on fixture"), null, false); view.render();
   assert.deepEqual(writes[0][2], { scope: "session", disabledTools: ["read"], enabledTools: ["outside-page"] });
@@ -211,7 +211,7 @@ test("MCP session changes are immediate with pending feedback and failure leaves
 
 test("MCP failed Apply keeps the staged policy for retry", async () => {
   let attempts = 0;
-  globalThis.__supportController.patchMcp = async () => { attempts += 1; throw new Error("Session is busy"); };
+  globalThis.__supportController.tools.patchMcp = async () => { attempts += 1; throw new Error("Session is busy"); };
   const view = mcpFixture();
   change(labelled(view.tree, "Apply scope for fixture"), "repo"); view.render();
   change(labelled(view.tree, "Enable server fixture"), null, false); view.render();
@@ -225,7 +225,7 @@ test("MCP failed Apply keeps the staged policy for retry", async () => {
 });
 
 test("tool toggle calls controller unchanged and exposes a local failure", async () => {
-  globalThis.__supportController.toggleTool = async (...args) => { assert.deepEqual(args, ["fixture-only", "read", false]); throw new Error("offline"); };
+  globalThis.__supportController.tools.toggle = async (...args) => { assert.deepEqual(args, ["fixture-only", "read", false]); throw new Error("offline"); };
   const view = driver(ToolsView, { sessionID: "fixture-only", data: { tools: [{ name: "read", enabled: true, source: "built-in" }] }, preferences: preferences({ filter: "enabled" }).value, patchPreferences() {} });
   change(labelled(view.tree, "Enable read for this session"), null, false); await tick(); view.render();
   assert.ok(nodes(view.tree).some((node) => node.props?.state?.error === "offline"));
@@ -234,7 +234,7 @@ test("tool toggle calls controller unchanged and exposes a local failure", async
 test("skill preview opens current-file drilldown without activation", async () => {
   const opens = [];
   globalThis.__supportController.openInspector = async (...args) => { opens.push(args); };
-  globalThis.__supportController.activateSkill = () => { throw new Error("Preview must not activate"); };
+  globalThis.__supportController.tools.activateSkill = () => { throw new Error("Preview must not activate"); };
   const view = driver(SkillsView, { sessionID: "fixture-only", data: { skills: { available: [{ name: "skill", sourcePath: "/repo/SKILL.md" }] } }, preferences: preferences().value, patchPreferences() {} });
   button(view.tree, "Preview current instructions").props.onClick(); await tick();
   assert.deepEqual(opens, [["file", { path: "/repo/SKILL.md", from: { mode: "skills" } }]]);

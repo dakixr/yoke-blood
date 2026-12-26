@@ -95,6 +95,12 @@ export const mathExtension = {
 export async function renderMarkdownMath(element, { signal, onRendered } = {}) {
   const nodes = () => [...element.querySelectorAll("span[data-byoke-math]")].filter((node) => !node.closest("pre, code, script, style, textarea, .katex"));
   if (!element?.isConnected || signal?.aborted || !nodes().length) return false;
+  if (!mathLibrary) {
+    const style = document.createElement("link");
+    style.rel = "stylesheet";
+    style.href = "/assets/vendor/katex/katex.min.css";
+    document.head?.append(style);
+  }
   mathLibrary ||= import("../../../vendor/katex/katex.mjs").then((module) => module.default).catch(() => null);
   const katex = await mathLibrary;
   if (!katex || signal?.aborted || !element.isConnected) return false;

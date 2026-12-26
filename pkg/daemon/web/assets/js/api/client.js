@@ -53,7 +53,9 @@ export class ByokeApi {
     const reportError = this.captureError?.(path);
     const cached = options.conditional ? this.conditionalResponses.get(path) : null;
     const token = this.token;
-    const { conditional, priority, responseType, ...fetchOptions } = options;
+    const { conditional, responseType, ...fetchOptions } = options;
+    // Our own order of reads, not a browser hint.
+    delete fetchOptions.priority;
     const response = await fetch(path, {
       ...fetchOptions,
       headers: this.headers({ ...options.headers, ...(cached ? { "If-None-Match": cached.etag } : {}) }),
@@ -234,6 +236,7 @@ export class ByokeApi {
   }
   processStdin(id, text) { return this.json(`/api/v1/process/${encodeURIComponent(id)}/stdin`, "POST", { text }); }
   processSignal(id, signal) { return this.json(`/api/v1/process/${encodeURIComponent(id)}/signal`, "POST", { signal }); }
+  runningTasks() { return this.request("/api/v1/task/running"); }
   fsList(directory, path = null) {
     return this.request(`/api/v1/fs/list${queryString({ directory, path })}`);
   }

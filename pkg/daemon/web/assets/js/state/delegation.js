@@ -1,15 +1,14 @@
+import { errorMessage } from "../lib/errors.js";
 import { api } from "../api/client.js";
 import { childTaskIndex, firstTitle } from "../session/delegation-logic.js";
 import { store } from "./store.js";
 import { sidebarSessionGroups } from "./session-order.js";
-import { BackgroundReads } from "./background-reads.js";
 
 export class DelegationController {
   constructor(controller) {
     this.controller = controller;
     this.generations = new Map();
     this.visibleLoads = new Set();
-    this.visibleReads = new BackgroundReads();
     this.requests = new Map();
     this.seenMailboxNotices = new Set();
     // Do not reuse a revision after retirement: reset and recovery can render together.
@@ -71,7 +70,7 @@ export class DelegationController {
         if (owns()) this.patch(sessionID, { loading: false });
         return false;
       }
-      if (owns()) this.patch(sessionID, { loading: false, error: error?.message || String(error) });
+      if (owns()) this.patch(sessionID, { loading: false, error: errorMessage(error) });
     }
   }
 
@@ -82,13 +81,28 @@ export class DelegationController {
     const visible = groups.search ?? [...groups.pinned, ...groups.inbox,
       ...(state.ui.sidebarSettledOpen ? groups.archived : [])];
     const ids = [...new Set(visible)].filter((id) => !this.visibleLoads.has(id) && (force || !state.delegation[id]?.loaded));
+    if (!ids.length) return;
     for (const id of ids) this.visibleLoads.add(id);
-    // Paired with two location workers, keep room for SSE and foreground
-    // requests in the browser's six-connection HTTP/1.1 pool.
+    const generations = new Map(ids.map((id) => [id, this.generations.get(id)]));
     try {
-      await Promise.all(ids.map((id) => this.visibleReads.run(`${epoch}:${id}`, () => {
-        if (this.controller.ownsLifecycle(epoch)) return this.refresh(id, { compact: id !== store.getState().ui.selectedSessionID });
-      })));
+      const { data } = await api.runningTasks();
+      if (!this.controller.ownsLifecycle(epoch)) return;
+      const running = new Map();
+      for (const task of data.tasks) running.set(task.parentSessionID, [...(running.get(task.parentSessionID) || []), task]);
+      // One update for the whole list. A session read or changed meanwhile has newer news.
+      store.setState((current) => {
+        const delegation = { ...current.delegation };
+        for (const id of ids) {
+          if (id === current.ui.selectedSessionID || this.generations.get(id) !== generations.get(id)) continue;
+          const known = delegation[id];
+          const activeTasks = running.get(id) || (known?.activeTasks?.length === 0 ? known.activeTasks : []);
+          delegation[id] = { ...known, activeTasks, loaded: true, compact: true, loading: false, error: null };
+        }
+        return { ...current, delegation };
+      });
+      if (force && ids.includes(state.ui.selectedSessionID)) await this.refresh(state.ui.selectedSessionID);
+    } catch (error) {
+      if (this.controller.ownsLifecycle(epoch)) this.controller.report(error);
     } finally {
       if (this.controller.ownsLifecycle(epoch)) for (const id of ids) this.visibleLoads.delete(id);
     }

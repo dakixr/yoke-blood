@@ -63,9 +63,24 @@ function restoredSessionData() {
   return data;
 }
 
-function pendingSubmissionsChanged(previous, next) {
-  const ids = new Set([...Object.keys(previous), ...Object.keys(next)]);
-  return [...ids].some((id) => previous[id]?.pendingSubmissions !== next[id]?.pendingSubmissions);
+// Parts of a session's data that outlive the page.
+const SAVED = [
+  { field: "pendingSubmissions", filled: (value) => Object.keys(value || {}).length > 0, write: writePendingSubmissions },
+  { field: "turnBoundaries", filled: (value) => Object.keys(value || {}).length > 0, write: writeTurnBoundaries },
+  { field: "submissionOrder", filled: (value) => value?.length > 0, write: writeSubmissionOrder },
+];
+
+/** Every event passes here, so it looks only at the sessions that changed. */
+function saveSessionData(previous, next) {
+  const changed = new Set();
+  for (const id of new Set([...Object.keys(previous), ...Object.keys(next)])) {
+    if (previous[id] === next[id]) continue;
+    for (const part of SAVED) if (previous[id]?.[part.field] !== next[id]?.[part.field]) changed.add(part);
+  }
+  for (const { field, filled, write } of changed) {
+    // Without storage the state in memory still counts.
+    try { write(Object.fromEntries(Object.entries(next).filter(([, data]) => filled(data?.[field])).map(([id, data]) => [id, data[field]]))); } catch { /* See above. */ }
+  }
 }
 
 const initialState = () => ({
@@ -118,26 +133,7 @@ export const store = {
   setState(updater) {
     const next = updater(state);
     if (next === state) return;
-    if (next.sessionData !== state.sessionData && pendingSubmissionsChanged(state.sessionData, next.sessionData)) {
-      const pending = Object.fromEntries(Object.entries(next.sessionData)
-        .filter(([, data]) => Object.keys(data?.pendingSubmissions || {}).length)
-        .map(([id, data]) => [id, data.pendingSubmissions]));
-      try { writePendingSubmissions(pending); } catch { /* Keep the in-memory submission visible. */ }
-    }
-    if (next.sessionData !== state.sessionData && [...new Set([...Object.keys(state.sessionData), ...Object.keys(next.sessionData)])]
-      .some((id) => state.sessionData[id]?.turnBoundaries !== next.sessionData[id]?.turnBoundaries)) {
-      const boundaries = Object.fromEntries(Object.entries(next.sessionData)
-        .filter(([, data]) => Object.keys(data?.turnBoundaries || {}).length)
-        .map(([id, data]) => [id, data.turnBoundaries]));
-      try { writeTurnBoundaries(boundaries); } catch { /* Keep in-memory boundaries. */ }
-    }
-    if (next.sessionData !== state.sessionData && [...new Set([...Object.keys(state.sessionData), ...Object.keys(next.sessionData)])]
-      .some((id) => state.sessionData[id]?.submissionOrder !== next.sessionData[id]?.submissionOrder)) {
-      const order = Object.fromEntries(Object.entries(next.sessionData)
-        .filter(([, data]) => data?.submissionOrder?.length)
-        .map(([id, data]) => [id, data.submissionOrder]));
-      try { writeSubmissionOrder(order); } catch { /* Keep in-memory order. */ }
-    }
+    if (next.sessionData !== state.sessionData) saveSessionData(state.sessionData, next.sessionData);
     state = next;
     for (const listener of listeners) listener();
   },

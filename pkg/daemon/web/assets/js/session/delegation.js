@@ -1,3 +1,4 @@
+import { errorMessage } from "../lib/errors.js";
 import { html, useEffect, useRef, useState } from "../../vendor/htm-preact.js";
 import { api } from "../api/client.js";
 import { trapFocus } from "../lib/focus.js";
@@ -124,7 +125,7 @@ function DelegatedTasks({ sessionID, onNavigate }) {
       panel.current.data = snapshot;
       setData(snapshot);
     }).catch((failure) => {
-      if (owns() && failure?.name !== "AbortError") setError(failure?.message || String(failure));
+      if (owns() && failure?.name !== "AbortError") setError(errorMessage(failure));
     }).finally(() => {
       request.updates.clear();
       if (panel.current.request === request) panel.current.request = null;
@@ -249,7 +250,7 @@ function TaskRow({ sessionID, task, now, connected, onNavigate, onChanged }) {
         await Promise.all([controller.delegation.refresh(sessionID), controller.delegation.refresh(task.childSessionID)]);
       }
     } catch (failure) {
-      if (owns()) setError(failure?.message || String(failure));
+      if (owns()) setError(errorMessage(failure));
     } finally {
       if (owns()) setAction(null);
     }

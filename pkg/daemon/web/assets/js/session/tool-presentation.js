@@ -11,6 +11,9 @@ const ICONS = {
 
 function toolKind(name) { return String(name || "tool").split(/[.:/]/).at(-1).toLowerCase(); }
 
+/** Whether the line for this tool shows the title of a session or delegate. */
+export function namesSessions(name) { return ["robot", "chat"].includes(ICONS[toolKind(name)]); }
+
 export function toolIcon(name) { return ICONS[toolKind(name)] || "tool"; }
 
 // Chat shows the action; retained payloads belong in the tool inspector.

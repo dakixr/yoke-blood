@@ -1,3 +1,4 @@
+import { errorMessage } from "../../lib/errors.js";
 import { ApiError, api } from "../../api/client.js";
 import { store } from "../../state/store.js";
 
@@ -249,7 +250,7 @@ export class ToolActivityState {
         this.detailAbort.abort();
         this.detailAbort = new AbortController();
       }
-      owner.setSessionField(sessionID, "toolDetailError", error?.message || String(error));
+      owner.setSessionField(sessionID, "toolDetailError", errorMessage(error));
       owner.setSessionField(sessionID, "toolDetailUnavailable", error instanceof ApiError && error.status === 404 ? callID : null);
       throw error;
     }

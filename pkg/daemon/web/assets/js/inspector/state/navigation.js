@@ -1,3 +1,4 @@
+import { errorMessage } from "../../lib/errors.js";
 import { api } from "../../api/client.js";
 import { store } from "../../state/store.js";
 
@@ -86,9 +87,9 @@ export async function openInspector(host, mode, payload = {}) {
         if (latest) await host.selectToolCall(sessionID, latest.id);
       }
     }
-    if (mode === "tools") await host.refreshTools(sessionID);
-    if (mode === "skills") await host.refreshSkills(sessionID);
-    if (mode === "mcp") await host.refreshMcp(sessionID);
+    if (mode === "tools") await host.tools.refreshTools(sessionID);
+    if (mode === "skills") await host.tools.refreshSkills(sessionID);
+    if (mode === "mcp") await host.tools.refreshMcp(sessionID);
     if (mode === "context") {
       const response = await api.context(sessionID);
       if (owns()) host.setSessionField(sessionID, "context", response.data);
@@ -98,7 +99,7 @@ export async function openInspector(host, mode, payload = {}) {
     }
     return owns() ? selection : null;
   } catch (error) {
-    if (owns()) updateViewStatus(sessionID, mode, { error: error?.message || String(error) });
+    if (owns()) updateViewStatus(sessionID, mode, { error: errorMessage(error) });
     return null;
   } finally {
     if (owns()) updateViewStatus(sessionID, mode, { pending: false });

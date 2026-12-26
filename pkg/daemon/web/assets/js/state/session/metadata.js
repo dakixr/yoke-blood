@@ -38,7 +38,7 @@ export async function patchSession(host, sessionID, patch) {
     const reconcile = (summary, owns, remaining) => {
       let visible = host.workspace.reconcileMetadata(sessionID, preserveTitle(summary), owns);
       for (const item of remaining) visible = optimisticSessionPatch(visible, item.patch);
-      const pendingSelection = host.pendingSelections.get(sessionID);
+      const pendingSelection = host.selection.pending.get(sessionID);
       return pendingSelection ? { ...visible, selection: pendingSelection } : visible;
     };
     try {

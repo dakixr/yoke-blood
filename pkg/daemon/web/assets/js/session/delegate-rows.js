@@ -21,9 +21,9 @@ export function delegateStep(task) {
 /** One row for each running delegate, above the prompt. */
 export function DelegateRows({ sessionID }) {
   const entry = useStore((state) => state.delegation[sessionID]);
-  const sessions = useStore((state) => state.sessions);
   const connected = useStore((state) => state.connection.current);
   const tasks = activeDelegates(entry).filter((task) => task.childSessionID !== sessionID);
+  const sessions = useStore((state) => tasks.length ? state.sessions : null);
   const live = connected && tasks.length > 0;
   useEffect(() => {
     if (!live) return undefined;
@@ -40,7 +40,7 @@ export function DelegateRows({ sessionID }) {
       const waiting = task.hasPendingQuestion || task.hasPendingPermission;
       return html`<button key=${task.taskID} type="button" class=${`delegate-live__row ${waiting ? "is-waiting" : ""}`} title=${step} onClick=${() => void controller.selectSession(task.childSessionID)}>
         <${Icon} name="robot" size=${15} />
-        <span class="delegate-live__title">${delegateTitle(task, sessions[task.childSessionID]?.title)}</span>
+        <span class="delegate-live__title">${delegateTitle(task, sessions?.[task.childSessionID]?.title)}</span>
         <span class="delegate-live__step">${step}</span>
         <time>${taskElapsed(task)}</time>
       </button>`;

@@ -1,6 +1,6 @@
 // @ts-check
 
-import { ApiError, api } from "../api/client.js";
+import { api } from "../api/client.js";
 import { store } from "./store.js";
 import { transitionInput } from "./input-lifecycle.js";
 
@@ -48,12 +48,9 @@ export class BrowserLifecycle {
     if (controller.liveFrame !== null) cancelAnimationFrame(controller.liveFrame);
     controller.liveFrame = null;
     controller.pendingLiveEvents.clear();
-    controller.liveReconcileRunning.clear();
-    controller.lastMessageRecovery.clear();
-    controller.humanInputReads.clear();
-    controller.prefetch.clear();
     controller.deferredResync = null;
-    for (const map of mutationOwnershipMaps(controller)) map.clear();
+    for (const part of [controller.conversation, controller.submissions, controller.queue, controller.requests, controller.selection, controller.tools]) part.retire();
+    for (const map of [controller.optimisticSessionGeneration, controller.titleMutationGeneration, controller.titleRequests, controller.sessionMutationChains, controller.sessionPendingMutations]) map.clear();
     controller.inspectorState.invalidateLifecycle();
     controller.delegation.invalidateLifecycle();
   }
@@ -118,40 +115,8 @@ class OwnedScheduler {
       await task();
     } catch (error) {
       if (this.lifecycle.owns(epoch) && error?.name !== "AbortError") {
-        this.lifecycle.controller.notice(errorMessage(error));
+        this.lifecycle.controller.report(error);
       }
     }
   }
-}
-
-function mutationOwnershipMaps(controller) {
-  return [
-    controller.messageRefreshGeneration,
-    controller.promptSnapshotGeneration,
-    controller.liveToolRefreshGeneration,
-    controller.optimisticSessionGeneration,
-    controller.titleMutationGeneration,
-    controller.titleRequests,
-    controller.sessionMutationChains,
-    controller.sessionPendingMutations,
-    controller.queueMutationChains,
-    controller.queueServerRevisions,
-    controller.queueMutationGeneration,
-    controller.queuePendingMutations,
-    controller.humanInputGeneration,
-    controller.selectionGeneration,
-    controller.selectionMutationChains,
-    controller.pendingSelections,
-    controller.toolMutationChains,
-    controller.toolMutationGeneration,
-    controller.mcpMutationChains,
-    controller.mcpMutationGeneration,
-  ];
-}
-
-function errorMessage(error) {
-  if (error instanceof ApiError) {
-    return `${error.message}${error.requestID ? ` (${error.requestID})` : ""}`;
-  }
-  return error?.message || String(error);
 }

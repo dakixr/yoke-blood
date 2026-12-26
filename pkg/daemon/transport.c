@@ -183,7 +183,9 @@ int32_t yb_asset(int32_t i,const char *p,size_t n) {
         const struct asset *a=assets+j;
         if(n!=strlen(a->path) || memcmp(p,a->path,n)) continue;
         char h[256];
-        int len=snprintf(h,sizeof(h),"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Type: %s\r\nContent-Length: %zu\r\n\r\n",a->mime,a->len);
+        int len=snprintf(h,sizeof(h),"HTTP/1.1 200 OK\r\nCache-Control: %s\r\nConnection: close\r\nContent-Type: %s\r\nContent-Length: %zu\r\n\r\n",
+            // The names of bundled files change with their content.
+            strncmp(a->path,"/assets/app/",12) ? "no-store" : "private, max-age=31536000, immutable",a->mime,a->len);
         if(len<=0 || len>=(int)sizeof(h) || yb_send(i,h,len,0) || yb_send(i,a->data,a->len,1)) yb_close(i);
         return 1;
     }

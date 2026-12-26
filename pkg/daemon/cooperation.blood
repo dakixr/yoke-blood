@@ -69,6 +69,13 @@ priv fn task_view(s: Server,mut db: store.Store,id: str,r: Request) -> Response 
     data(out.raw("activeTasks",yoke.json_list(active)).done())
 }
 
+/// The running delegates of all sessions, so a list of sessions needs one request.
+priv fn running_tasks(s: Server,mut db: store.Store) -> Response needs { Needs } fails { store.Error } {
+    let items: Vec<str> = []
+    for t in db.running_tasks()? { items.push(task_row(s,mut db,t)?.done()) }
+    data(yoke.Obj.new().raw("tasks",yoke.json_list(items)).done())
+}
+
 priv fn task_list(s: Server,mut db: store.Store,id: str) -> Response needs { Needs } fails { store.Error } {
     let items: Vec<str> = []
     let parent: str=""

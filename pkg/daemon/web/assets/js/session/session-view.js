@@ -75,17 +75,17 @@ function SessionHeader({ session, runtime, attentionCount = 0, showConnectionBra
     const title = window.prompt("Session title", session.title || "");
     if (title === null) return;
     try { await controller.patchSession(session.id, { title }); }
-    catch (error) { controller.notice(error?.message || String(error)); }
+    catch (error) { controller.report(error); }
   };
   const archive = async () => {
     try { await controller.patchSession(session.id, { archived: !session.archivedAt }); }
-    catch (error) { controller.notice(error?.message || String(error)); }
+    catch (error) { controller.report(error); }
   };
   const compact = async () => {
     if (compacting) return;
     setCompacting(true);
     try { await controller.compact(session.id); }
-    catch (error) { controller.notice(error?.message || String(error)); }
+    catch (error) { controller.report(error); }
     finally { setCompacting(false); }
   };
   return html`<header class="session-header">
@@ -100,7 +100,7 @@ function SessionHeader({ session, runtime, attentionCount = 0, showConnectionBra
     <div class="session-header__actions">
       <${DelegatesButton} key=${session.id} sessionID=${session.id} />
       <button class="header-action desktop-session-action" title="Rename session" aria-label="Rename" disabled=${!connected} onClick=${rename}><${Icon} name="pencil" /></button>
-      <button class=${`header-action desktop-session-action ${session.pinned ? "is-on" : ""}`} title=${session.pinned ? "Unpin session" : "Pin session"} aria-label=${session.pinned ? "Unpin" : "Pin"} disabled=${!connected} onClick=${() => controller.patchSession(session.id, { pinned: !session.pinned }).catch((error) => controller.notice(error?.message || String(error)))}><${Icon} name="pin" /></button>
+      <button class=${`header-action desktop-session-action ${session.pinned ? "is-on" : ""}`} title=${session.pinned ? "Unpin session" : "Pin session"} aria-label=${session.pinned ? "Unpin" : "Pin"} disabled=${!connected} onClick=${() => controller.patchSession(session.id, { pinned: !session.pinned }).catch(controller.report)}><${Icon} name="pin" /></button>
       <${InspectMenu} capabilities=${capabilities} inspector=${inspector} />
       <button class="header-action desktop-session-action" title=${compacting ? "Compacting the conversation" : "Compact the conversation"} aria-label=${compacting ? "Compacting" : "Compact"} disabled=${unavailable || !connected || Boolean(busy) || compacting} onClick=${compact}>
         ${compacting ? html`<span class="pending-spinner" aria-hidden="true"></span>` : html`<${Icon} name="compact" />`}
@@ -110,7 +110,7 @@ function SessionHeader({ session, runtime, attentionCount = 0, showConnectionBra
         <summary class="header-action" title="More" aria-label="More"><${Icon} name="more" /></summary>
         <div class="session-more-menu__popup">
           <button disabled=${!connected} onClick=${() => closeDetailsAnd(rename)}>Rename</button>
-          <button disabled=${!connected} onClick=${() => closeDetailsAnd(() => controller.patchSession(session.id, { pinned: !session.pinned }).catch((error) => controller.notice(error?.message || String(error))))}>${session.pinned ? "Unpin" : "Pin"}</button>
+          <button disabled=${!connected} onClick=${() => closeDetailsAnd(() => controller.patchSession(session.id, { pinned: !session.pinned }).catch(controller.report))}>${session.pinned ? "Unpin" : "Pin"}</button>
           <button disabled=${unavailable || !connected || Boolean(busy) || compacting} onClick=${() => closeDetailsAnd(compact)}>${compacting ? "Compacting…" : "Compact"}</button>
           ${capabilities?.features?.sessionArchive ? html`<button disabled=${settleDisabled} onClick=${() => closeDetailsAnd(archive)}>${session.archivedAt ? "Unsettle" : "Settle"}</button>` : null}
         </div>

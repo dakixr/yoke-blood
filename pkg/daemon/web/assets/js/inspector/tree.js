@@ -145,7 +145,7 @@ function TreeSession({ sessionID, data, entryID }) {
           }
         });
       } catch (error) {
-        if (aliveRef.current) controller.notice(error?.message || String(error));
+        if (aliveRef.current) controller.report(error);
       }
     };
     void restore();
@@ -166,7 +166,7 @@ function TreeSession({ sessionID, data, entryID }) {
       focusEntry(loaded.leafID);
       void destination.select(loaded.leafID, loaded);
     } catch (error) {
-      if (aliveRef.current && generation === jumpGeneration.current) controller.notice(error?.message || String(error));
+      if (aliveRef.current && generation === jumpGeneration.current) controller.report(error);
     } finally {
       if (aliveRef.current && generation === jumpGeneration.current) setRevealing(false);
     }
@@ -187,7 +187,7 @@ function TreeSession({ sessionID, data, entryID }) {
         else keepTreeEntryVisible(scroller, buttonRefs.current.get(focusRef.current));
       });
     } catch (error) {
-      if (aliveRef.current) controller.notice(error?.message || String(error));
+      if (aliveRef.current) controller.report(error);
     } finally {
       if (aliveRef.current) setLoadingOlder(false);
     }

@@ -1,3 +1,5 @@
+import { errorMessage } from "../../lib/errors.js";
+
 // Selection is synchronous. Only the latest completed preview may authorize a move.
 // The controller still owns HTTP request generations and server revision checks.
 export class TreeDestination {
@@ -33,7 +35,7 @@ export class TreeDestination {
       this.update({ preview, pending: false });
     } catch (error) {
       if (generation === this.generation) {
-        this.update({ pending: false, error: error?.message || String(error) });
+        this.update({ pending: false, error: errorMessage(error) });
       }
     }
   }
@@ -69,7 +71,7 @@ export class TreeDestination {
       return result;
     } catch (error) {
       if (generation !== this.generation) return null;
-      this.update({ preview: null, moving: false, error: error?.message || String(error) });
+      this.update({ preview: null, moving: false, error: errorMessage(error) });
       return null;
     }
   }

@@ -56,12 +56,12 @@ export function ModelSelectionControl({ directory, selection, sessionID = null, 
 
   useEffect(() => {
     if (!directory || disabled) return;
-    void controller.loadProviders(directory).catch(() => {});
+    void controller.selection.loadProviders(directory).catch(() => {});
   }, [directory, disabled]);
 
   useEffect(() => {
     if (!directory || !provider || disabled) return;
-    void controller.loadModels(directory, provider).catch(() => {});
+    void controller.selection.loadModels(directory, provider).catch(() => {});
   }, [directory, provider, disabled]);
 
   useEffect(() => {
@@ -69,7 +69,7 @@ export function ModelSelectionControl({ directory, selection, sessionID = null, 
     let cancelled = false;
     setLoading(true);
     setError("");
-    void controller.loadModels(directory)
+    void controller.selection.loadModels(directory)
       .catch((loadError) => {
         if (!cancelled) setError(loadError?.message || String(loadError));
       })
@@ -152,7 +152,7 @@ export function ModelSelectionControl({ directory, selection, sessionID = null, 
     if (sessionID) {
       const generation = selectionGenerationRef.current + 1;
       selectionGenerationRef.current = generation;
-      void controller.setSelection(sessionID, choice.provider, choice.id, nextEffort)
+      void controller.selection.set(sessionID, choice.provider, choice.id, nextEffort)
         .then(() => {
           if (selectionGenerationRef.current !== generation) return;
           setOpen(false);
@@ -176,7 +176,7 @@ export function ModelSelectionControl({ directory, selection, sessionID = null, 
     if (sessionID && provider && model) {
       const generation = selectionGenerationRef.current + 1;
       selectionGenerationRef.current = generation;
-      void controller.setSelection(sessionID, provider, model, nextEffort)
+      void controller.selection.set(sessionID, provider, model, nextEffort)
         .catch((selectionFailure) => {
           if (selectionGenerationRef.current !== generation) return;
           const message = modelSelectionErrorMessage(selectionFailure);

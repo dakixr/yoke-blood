@@ -35,7 +35,7 @@
 .sidebar__footer .quiet-button:hover, .sidebar__footer .icon-button:hover { color: var(--sidebar-text); background: var(--sidebar-hover); }
 .sidebar-settings { flex: none; color: var(--sidebar-muted); }
 .inbox-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; }
-.session-card-wrap { position: relative; min-width: 0; }
+.session-card-wrap { position: relative; min-width: 0; content-visibility: auto; contain-intrinsic-height: auto 58px; }
 .session-row { position: relative; width: 100%; min-width: 0; color: var(--sidebar-text); text-align: left; }
 .session-row:focus-visible { outline: none; }
 .session-row:focus-visible .session-row__title { text-decoration: underline 2px; text-underline-offset: 2px; }
