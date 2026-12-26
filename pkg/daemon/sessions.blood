@@ -3,28 +3,25 @@ namespace daemon
 priv fn selection(i: store.SessionInfo) -> str {
     yoke.Obj.new().raw("provider",opt(i.provider)).raw("model",opt(i.model)).raw("reasoningEffort",opt(i.effort)).done()
 }
-priv fn session_json(mut db: store.Store,i: store.SessionInfo,snippet: str = "") -> str needs { Needs } fails { store.Error } {
+priv fn session_json(mut db: store.Store,i: store.SessionInfo) -> str needs { Needs } fails { store.Error } {
+    let all=db.summaries([i.id.clone()])?
+    let more=all.get_view(i.id) ?? fail store.Error.SessionNotFound {id:i.id.clone()}
+    session_row(db.path,i,more,Net.directory(i.workspace ?? "")!=0,"")
+}
+priv fn session_row(database: str,i: store.SessionInfo,more: store.Summary,exists: bool,snippet: str) -> str {
     let dir = i.workspace ?? ""
-    let space = if Net.directory(dir)!=0 { "available" } else if dir=="" { "unconfigured" } else { "missing" }
+    let space = if exists { "available" } else if dir=="" { "unconfigured" } else { "missing" }
     let status = yoke.Obj.new().str("status",space).raw("message","null").done()
     let time = yoke.Obj.new().str("created",i.created_at).str("updated",i.updated_at).raw("lastUserMessage",opt(i.last_user_at)).done()
     let tree = yoke.Obj.new().raw("leafID",opt(i.leaf_id)).raw("entryCount","${i.entry_count}").done()
-    let queue = db.queue(i.id)?
-    let steer: u64 = 0
-    let paused: u64 = 0
-    for item in queue.items {
-        if item.phase is .Paused(_) { paused+=1 } else if item.delivery==.Steer { steer+=1 }
-    }
-    let cold=db.cold(i.id)?
-    let (active,parent,parent_title)=db.task_header(i.id)?
-    let summary = yoke.Obj.new().raw("total","${queue.items.len()}").raw("steering","$steer")
-        .raw("queued","${queue.items.len()-steer-paused}").raw("paused","$paused").raw("revision","${queue.revision}").done()
+    let summary = yoke.Obj.new().raw("total","${more.waiting}").raw("steering","${more.steering}")
+        .raw("queued","${more.waiting-more.steering-more.paused}").raw("paused","${more.paused}").raw("revision","${more.queue.revision}").done()
     yoke.Obj.new().str("id",i.id).str("origin",i.origin).raw("searchSnippet",nullable(snippet)).raw("title",opt(i.title))
         .bool("pinned",i.pinned).raw("archivedAt",opt(i.archived_at)).raw("location",location(dir)).raw("workspace",status)
         .raw("time",time).raw("selection",selection(i)).raw("contextUsage",i.context_usage ?? "null")
-        .raw("recovery",recovery_json(queue)).raw("activeDelegates","$active").raw("parentSessionID",nullable(parent)).raw("parentTitle",nullable(parent_title))
-        .raw("coldCompaction",yoke.Obj.new().bool("enabled",cold.enabled).raw("eligibleAfter",nullable(cold.after)).done())
-        .str("databasePath",db.path).raw("contextWindowTokens",std.json.encode(i.context_window)).raw("tree",tree).raw("queue",summary).done()
+        .raw("recovery",recovery_json(more.queue)).raw("activeDelegates","${more.delegates}").raw("parentSessionID",nullable(more.parent)).raw("parentTitle",nullable(more.parent_title))
+        .raw("coldCompaction",yoke.Obj.new().bool("enabled",more.cold.enabled).raw("eligibleAfter",nullable(more.cold.after)).done())
+        .str("databasePath",database).raw("contextWindowTokens",std.json.encode(i.context_window)).raw("tree",tree).raw("queue",summary).done()
 }
 priv fn list_sessions(mut db: store.Store,r: Request) -> Response needs { Needs } fails { store.Error } {
     let order = param(r,"order")
@@ -36,8 +33,14 @@ priv fn list_sessions(mut db: store.Store,r: Request) -> Response needs { Needs 
     })?
     let items: Vec<str> = []
     let next: str = ""
+    let all = db.summaries(page.sessions.map({ item => item.info.id.clone() }))?
+    let folders: Map<str,bool> = Map.new()
     for item in page.sessions {
-        items.push(session_json(mut db,item.info,item.excerpt)?)
+        let more = all.get_view(item.info.id) ?? continue
+        let dir = item.info.workspace ?? ""
+        // Many sessions share a folder.
+        if !folders.contains(dir) { folders.insert(dir.clone(),Net.directory(dir)!=0) }
+        items.push(session_row(db.path,item.info,more,folders.lookup(dir) ?? false,item.excerpt))
         if page.more { next = item.info.id.clone() }
     }
     Response {body:yoke.Obj.new().raw("data",yoke.json_list(items)).raw("cursor",cursor(r,next)).raw("total","${page.total}").done()}

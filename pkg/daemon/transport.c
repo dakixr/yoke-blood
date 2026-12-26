@@ -471,6 +471,27 @@ int32_t yb_control(int32_t i,const char *data,size_t len) {
     if(i<2 || i>=LIMIT || !peers[i].control || len>65536) return -1;
     return send(peers[i].control,data,len,MSG_DONTWAIT|MSG_NOSIGNAL)==(ssize_t)len?0:-1;
 }
+// A worker without work or processes sleeps until its owner speaks or a job starts.
+static _Atomic int working;
+static int bell[2]={-1,-1};
+void yb_working(int32_t on) {
+    atomic_store(&working,on);
+    if(on && bell[1]>=0) { ssize_t n=write(bell[1],"",1); (void)n; }
+}
+// 1 after sleeping, 0 when the caller must keep watching.
+int32_t yb_rest(void) {
+    if(bell[0]<0) {
+        if(pipe(bell)) return 0;
+        for(int i=0;i<2;i++) { fcntl(bell[i],F_SETFD,FD_CLOEXEC); fcntl(bell[i],F_SETFL,O_NONBLOCK); }
+    }
+    if(atomic_load(&working)) return 0;
+    struct pollfd wait[2]={{.fd=3,.events=POLLIN},{.fd=bell[0],.events=POLLIN}};
+    if(poll(wait,2,-1)<0) return 0;
+    char drop[16];
+    while(read(bell[0],drop,sizeof(drop))>0) {}
+    // A closed owner stays readable. Its end is noticed elsewhere.
+    return !(wait[0].revents&(POLLHUP|POLLERR|POLLNVAL));
+}
 int32_t yb_instruction(char *buf,size_t len) {
     ssize_t n=recv(3,buf,len,MSG_DONTWAIT);
     if(n==(ssize_t)sizeof(uint64_t)) {

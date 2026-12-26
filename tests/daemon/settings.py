@@ -85,6 +85,15 @@ def control(rec):
     assert active["executionID"] == "slow"
     assert call(rec, "session/s/queue?view=browser")[1]["data"]["activeInput"]["id"] == "slow"
     assert call(rec, "session/s/input/slow")[1]["data"]["state"] == "promoted"
+    # The list counts waiting work the way the queue itself does.
+    for name in ("one", "two"):
+        call(rec, "session/s/prompt", dict(id=name, delivery="queue", prompt=dict(text=name)))
+    edit = lambda *ops: call(rec, "session/s/queue", dict(expectedRevision=call(rec, "session/s/queue")[1]["data"]["revision"], operations=list(ops)), "PATCH")
+    assert edit(dict(op="setPaused", id="two", paused=True))[0] == 200
+    row = next(r for r in call(rec, "session")[1]["data"] if r["id"] == "s")
+    assert {k: row["queue"][k] for k in ("total", "queued", "paused", "steering")} == dict(total=2, queued=1, paused=1, steering=0)
+    assert row["queue"]["revision"] == call(rec, "session/s/queue")[1]["data"]["revision"]
+    edit(dict(op="remove", id="one"), dict(op="remove", id="two"))
     late = call(rec, "session/s/interrupt", dict(executionID="earlier"))[1]["data"]
     assert late["interrupted"] is False and late["reason"] == "execution_changed"
     assert call(rec, "session/s/interrupt", dict(executionID="slow"))[1]["data"]["interrupted"]

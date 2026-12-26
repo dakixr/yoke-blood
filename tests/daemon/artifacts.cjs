@@ -74,7 +74,10 @@ const { chromium } = require(modules);
     assert.match(await panel.locator(".task-result pre").innerText(), /\S/);
     assert.equal(await panel.locator("textarea").count(), 0);
     await shot("delegates");
+    // Losing focus must not send Escape to the page behind the dialog.
+    await page.evaluate(() => document.activeElement.blur());
     await page.keyboard.press("Escape");
+    assert.equal(await panel.count(), 0);
     assert.equal(await rows.count(), 1);
     await link.click();
     await page.waitForURL(/session\/(?!demo)/);

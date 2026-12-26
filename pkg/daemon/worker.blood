@@ -72,6 +72,7 @@ priv fn work() -> u8 needs { Net, yoke.TurnNeeds, std.sys.Env, std.sys.Stdio, st
             code
         }
         token.cancel()
+        Net.working(1)
         std.tasks.Task.join_ok(move monitor)
         std.tasks.Task.join_ok(move watcher)
         status
@@ -329,7 +330,9 @@ priv fn jobs(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclie
         let provider=session.provider.name.clone()
         let model=session.provider.model.clone()
         let effort=session.provider.effort ?? ""
+        Net.working(1)
         let code=provide { Human(move mode,move handle,move provider,move model,move effort) } { execute(mut session,job,epoch) }
+        Net.working(0)
         if code!=0 { emit(yoke.Obj.new().str("event","failed").done()) }
         job=std.json.Value.parse(read_line()) ?? return 0
         let (fresh,next) = prepare(job, session.workspace.search_binary) ?? return 1

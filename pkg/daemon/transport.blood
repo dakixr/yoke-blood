@@ -6,6 +6,8 @@ pub shareable extern service Net {
     priv fn emit(data: [u8]) = "yb_emit";
     priv fn control(id: i32,data: [u8]) -> i32 = "yb_control";
     priv fn instruction(mut buf: [u8]) -> i32 = "yb_instruction";
+    priv fn working(on: i32) = "yb_working";
+    priv fn rest() -> i32 = "yb_rest";
     priv fn worker_init() -> i32 = "yb_worker_init";
     priv fn warn() = "yb_warn";
     priv fn connect(path: [u8], request: [u8]) -> i32 = "yb_connect";

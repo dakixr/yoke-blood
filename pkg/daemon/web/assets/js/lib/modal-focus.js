@@ -20,7 +20,17 @@ export function useModalFocus(ref, enabled = true) {
     }
     // A child such as Tree can choose its own initial row in the next frame.
     dialog.focus({ preventScroll: true });
+    // Disabling a focused button drops focus to the page. Keys pressed then still belong to the
+    // dialog: a lost Escape would count towards stopping the turn behind it.
+    const recapture = (event) => {
+      if (modalStack.at(-1) !== dialog || dialog.contains(event.target) || event.target !== document.body) return;
+      event.stopImmediatePropagation();
+      dialog.focus({ preventScroll: true });
+      if (!dialog.dispatchEvent(new KeyboardEvent("keydown", event))) event.preventDefault();
+    };
+    window.addEventListener("keydown", recapture, true);
     return () => {
+      window.removeEventListener("keydown", recapture, true);
       const index = modalStack.indexOf(dialog);
       if (index >= 0) modalStack.splice(index, 1);
       for (const release of releases) release();

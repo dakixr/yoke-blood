@@ -55,6 +55,6 @@ priv fn observe_processes() needs { Net,yoke.Processes,std.tasks.Tasks } {
         }
         if n>0 {
             emit(yoke.Obj.new().str("event","controlled").str("key",field(request,"key")).raw("status","$status").done())
-        } else { std.tasks.sleep(std.time.millis(75)) ?? break }
+        } else if seen.len()>0 || Net.rest()==0 { std.tasks.sleep(std.time.millis(75)) ?? break }
     }
 }

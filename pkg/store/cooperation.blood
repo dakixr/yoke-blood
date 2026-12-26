@@ -66,25 +66,67 @@ pub fn Store.set_cold(mut s: Store,id: str,on: bool) needs { std.sys.Fs } fails 
 
 pub struct Cold { enabled: bool = true, after: str = "", due: bool = false }
 
-pub fn Store.cold(mut s: Store,id: str) -> Cold needs { std.sys.Fs,std.sys.Clock } fails { Error } {
-    let r=first(mut s.db,"SELECT completed,enabled FROM model_clock WHERE session=?",[text(id)])? ?? return Cold {}
-    let c=Cold {enabled:row_int(r,1)?==1}
-    let at=parse_time(row_opt_text(r,0)? ?? "") ?? return c
+priv fn cold_at(completed: str,enabled: bool) -> Cold needs { std.sys.Clock } {
+    let c=Cold {enabled}
+    let at=parse_time(completed) ?? return c
     let after=std.time.Timestamp {ns:at.ns+1_800_000_000_000}
     c.after=format_time(after)
     c.due=c.enabled && std.sys.Clock.wall().ns>=after.ns
     c
 }
 
-/// Only the count and immediate parent are needed by session headers.
-pub fn Store.task_header(mut s: Store,id: str) -> (u64,str,str) needs { std.sys.Fs } fails { Error } {
-    let r=first(mut s.db,"""
-        SELECT (SELECT count(*) FROM delegated WHERE owner=? AND state IN ('running','waiting_for_children')),
-               d.owner,p.title
-        FROM sessions s LEFT JOIN delegated d ON d.child=s.id
-        LEFT JOIN sessions p ON p.id=d.owner WHERE s.id=?
-        """,[text(id),text(id)])? ?? return (0,"","")
-    (row_int(r,0)?,row_opt_text(r,1)? ?? "",row_opt_text(r,2)? ?? "")
+pub fn Store.cold(mut s: Store,id: str) -> Cold needs { std.sys.Fs,std.sys.Clock } fails { Error } {
+    let r=first(mut s.db,"SELECT completed,enabled FROM model_clock WHERE session=?",[text(id)])? ?? return Cold {}
+    cold_at(row_opt_text(r,0)? ?? "",row_int(r,1)?==1)
+}
+
+/// What a session list shows besides the session itself.
+pub struct Summary {
+    /// Without its items. Only their numbers are known.
+    queue: Queue
+    waiting: u64
+    steering: u64
+    paused: u64
+    cold: Cold
+    delegates: u64
+    parent: str
+    parent_title: str
+}
+
+priv const SUMMARY: str = """
+    SELECT s.id, q.revision, q.input_revision, q.held_reason, h.token, h.inputs, c.completed, c.enabled, d.owner, p.title,
+        (SELECT count(*) FROM inputs i WHERE i.session_id=s.id AND i.phase='queued' AND i.delivery='steer'),
+        (SELECT count(*) FROM inputs i WHERE i.session_id=s.id AND i.phase='queued'),
+        (SELECT count(*) FROM inputs i WHERE i.session_id=s.id AND i.phase='paused'),
+        (SELECT count(*) FROM delegated t WHERE t.owner=s.id AND t.state IN ('running','waiting_for_children'))
+    FROM sessions s
+    LEFT JOIN queues q ON q.session_id=s.id
+    LEFT JOIN recovery_holds h ON h.session=s.id
+    LEFT JOIN model_clock c ON c.session=s.id
+    LEFT JOIN delegated d ON d.child=s.id
+    LEFT JOIN sessions p ON p.id=d.owner
+    WHERE s.id IN (
+    """
+
+/// One statement for the whole page, so that a long list costs little more than a short one.
+pub fn Store.summaries(mut s: Store,ids: Vec<str>) -> Map<str,Summary> needs { std.sys.Fs,std.sys.Clock } fails { Error } {
+    let out: Map<str,Summary> = Map.new()
+    if ids.len()==0 { return out }
+    let marks=std.text.join(ids.map({ _ => "?" }),",")
+    for r in rows(mut s.db,"$SUMMARY$marks)",ids.map({ id => text(id) }))? {
+        let held=row_opt_text(r,3)?
+        let review=held==.Some("review")
+        let queued=row_int(r,11)?
+        let paused=row_int(r,12)?
+        out.insert(row_text(r,0)?,Summary {
+            queue:Queue {revision:row_opt_int(r,1)? ?? 0,input_revision:row_opt_int(r,2)? ?? 0,held,pending_images:"[]",items:[],
+                recovery:if review { row_opt_text(r,4)? ?? "" } else { "" },interrupted:if review { row_opt_text(r,5)? ?? "[]" } else { "[]" }}
+            waiting:queued+paused,steering:row_int(r,10)?,paused,
+            cold:cold_at(row_opt_text(r,6)? ?? "",(row_opt_int(r,7)? ?? 1)==1),
+            delegates:row_int(r,13)?,parent:row_opt_text(r,8)? ?? "",parent_title:row_opt_text(r,9)? ?? "",
+        })
+    }
+    out
 }
 
 pub struct TaskRecord {

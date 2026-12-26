@@ -167,6 +167,7 @@ python3 -B tests/daemon/uploads.py build/daemonprobe
 # Chrome, Node.js and the html_preview dependency are needed for this browser test.
 python3 -B tests/daemon/artifacts.py build/daemonprobe
 python3 -B tests/daemon/web.py build/daemonprobe
+python3 -B tests/daemon/idle.py build/daemonprobe
 python3 -B tests/daemon/title.py build/daemonprobe
 python3 -B tests/daemon/settings.py build/daemonprobe
 node --import ./tests/web/setup.mjs --test tests/web/*.test.mjs
