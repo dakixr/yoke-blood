@@ -3,7 +3,7 @@
   "type": "function",
   "function": {
    "name": "read",
-   "description": "Read UTF-8 lines, 150 by default. Page with offset and limit.",
+   "description": "Read UTF-8 lines, 400 by default. Page with offset and limit.",
    "parameters": {
     "properties": {
      "path": {
@@ -1297,34 +1297,6 @@
     "properties": {
      "task_id": {
       "type": "string"
-     }
-    },
-    "required": [
-     "task_id"
-    ],
-    "additionalProperties": false
-   }
-  }
- },
- {
-  "type": "function",
-  "function": {
-   "name": "task_question",
-   "description": "Read a child question or reply. Cannot grant permissions.",
-   "parameters": {
-    "type": "object",
-    "properties": {
-     "task_id": {
-      "type": "string"
-     },
-     "question_id": {
-      "type": "string"
-     },
-     "answers": {
-      "type": "array",
-      "items": {
-       "type": "string"
-      }
      }
     },
     "required": [

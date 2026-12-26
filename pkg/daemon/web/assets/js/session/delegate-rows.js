@@ -10,7 +10,7 @@ const REFRESH_MS = 2000;
 
 /** What a delegate does now, in a few words. */
 export function delegateStep(task) {
-  if (task.hasPendingQuestion || task.hasPendingPermission) return "needs an answer";
+  if (task.hasPendingPermission) return "needs an answer";
   if (task.step?.name) {
     const { name, target } = toolPresentation(task.step.name, task.step.arguments, null, "running");
     return [name, target].filter(Boolean).join(" ");
@@ -37,7 +37,7 @@ export function DelegateRows({ sessionID }) {
   return html`<div class="delegate-live" role="group" aria-label="Running delegates">
     ${tasks.slice(0, SHOWN).map((task) => {
       const step = delegateStep(task);
-      const waiting = task.hasPendingQuestion || task.hasPendingPermission;
+      const waiting = task.hasPendingPermission;
       return html`<button key=${task.taskID} type="button" class=${`delegate-live__row ${waiting ? "is-waiting" : ""}`} title=${step} onClick=${() => void controller.selectSession(task.childSessionID)}>
         <${Icon} name="robot" size=${15} />
         <span class="delegate-live__title">${delegateTitle(task, sessions?.[task.childSessionID]?.title)}</span>

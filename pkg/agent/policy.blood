@@ -115,9 +115,8 @@ pub fn Config.allows(c: Config, capability: str, tool: str) -> bool {
 }
 
 /// What decides which tools exist, before policy.
-pub struct ToolContext {
-    /// The model without its provider, such as `gpt-6.1-sol`.
-    model: str
+@derive(Copy) pub struct ToolContext {
+    patches: bool = false
     cooperation: bool = false
     generation: bool = false
     media: bool = false
@@ -134,15 +133,13 @@ pub struct ToolSet {
 }
 
 priv fn inventory(x: ToolContext) -> Vec<(str, str, str, bool)> {
-    // GPT models are trained on patches.
-    let patches = std.text.ascii_lower_str(x.model).contains("gpt")
     let all: Vec<(str, str, str, bool)> = [
         ("html", "html_preview", TOOL_HTML_PREVIEW, x.images),
         ("html", "html_render", TOOL_HTML_RENDER, true),
         ("file.read", "read", TOOL_READ, true),
-        ("file.write", "apply_patch", TOOL_APPLY_PATCH, patches),
-        ("file.write", "edit", TOOL_EDIT, !patches),
-        ("file.write", "write", TOOL_WRITE, !patches),
+        ("file.write", "apply_patch", TOOL_APPLY_PATCH, x.patches),
+        ("file.write", "edit", TOOL_EDIT, !x.patches),
+        ("file.write", "write", TOOL_WRITE, !x.patches),
         ("shell", "command_exec", TOOL_COMMAND_EXEC, true),
         ("shell", "python_exec", TOOL_PYTHON_EXEC, true),
         ("shell", "process_input", TOOL_PROCESS_INPUT, true),
@@ -162,7 +159,6 @@ priv fn inventory(x: ToolContext) -> Vec<(str, str, str, bool)> {
         ("session.cooperate", "session_create", TOOL_SESSION_CREATE, x.cooperation),
         ("session.cooperate", "task_status", TOOL_TASK_STATUS, x.cooperation),
         ("session.cooperate", "task_cancel", TOOL_TASK_CANCEL, x.cooperation),
-        ("session.cooperate", "task_question", TOOL_TASK_QUESTION, x.cooperation),
         ("session.cooperate", "thread_list", TOOL_THREAD_LIST, x.cooperation),
         ("session.cooperate", "thread_read", TOOL_THREAD_READ, x.cooperation),
         ("session.cooperate", "thread_send", TOOL_THREAD_SEND, x.cooperation),
@@ -172,7 +168,7 @@ priv fn inventory(x: ToolContext) -> Vec<(str, str, str, bool)> {
 
 pub fn tool_policies(c: Config) -> Vec<(str, str, bool)> {
     let rows: Vec<(str, str, bool)> = []
-    for (capability, name, _, _) in inventory(ToolContext { model: "" }) {
+    for (capability, name, _, _) in inventory(ToolContext {}) {
         rows.push((capability.clone(), name.clone(), c.allows(capability, name)))
     }
     for name in ["mcp_inspect", "mcp_call"] { rows.push(("mcp", name.clone(), c.allows("mcp", name))) }

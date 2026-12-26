@@ -14,7 +14,19 @@ pub struct Provider {
     context_window: u64 = 400_000
     /// Whether the model takes images. Without this, it gets a note in place of each one.
     images: bool = true
+    /// Whether the model accepts inline tool media (audio and video frames).
+    audio: bool = false
+    /// Whether the model prefers `apply_patch` over `edit` and `write`.
+    patch_mode: bool = false
+    /// Maximum images allowed in one user message, or 0 for unlimited.
+    max_user_images: u64 = 0
+    /// Explicit token budget override, when the model does not use the default window formula.
+    budget_override: Option<Budget> = .None
+    /// Token pricing for tiled image inputs.
+    image_pricing: ImagePricing = ImagePricing {}
 }
+
+pub fn Provider.budget(p: Provider) -> Budget { p.budget_override ?? budget(p.context_window) }
 
 @derive(Show) pub enum ProviderError {
     /// The request failed and will not be retried.

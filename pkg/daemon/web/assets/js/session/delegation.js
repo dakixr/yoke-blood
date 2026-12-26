@@ -263,7 +263,6 @@ function TaskRow({ sessionID, task, now, connected, onNavigate, onChanged }) {
       <button class="quiet-button" aria-label=${`Open child: ${title}`} onClick=${() => onNavigate(task.childSessionID)}>Open child</button>
       ${terminal ? html`<button ref=${readButtonRef} class="quiet-button" disabled=${!connected || Boolean(action)} onClick=${() => runAction("read")}>${action === "read" ? "Reading result..." : "Read result"}</button>` : html`<button class="quiet-button danger-text" disabled=${!connected || Boolean(action)} aria-label=${`Cancel task: ${title}`} onClick=${() => runAction("cancel")}>${action === "cancel" ? "Cancelling..." : "Cancel"}</button>`}
     </div>
-    ${task.hasPendingQuestion ? html`<p class="task-question">Open the child to answer its question. Permission decisions remain yours.</p>` : null}
     ${error ? html`<div class="task-error" role="alert">${error}</div>` : null}
     ${detail ? html`<section ref=${resultRef} class="task-result" tabindex="-1" aria-label=${`Full task result: ${title}`}>
       <div class="task-result__heading"><strong>Exact result · ${taskStatusLabel(detail)}</strong><button class="quiet-button" onClick=${() => { setDetail(null); readButtonRef.current?.focus(); }}>Close result</button></div>

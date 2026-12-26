@@ -133,7 +133,7 @@ priv fn tool_target(kind: str, v: std.json.Value) -> str {
             let what = first_of(v, ["title", "prompt", "search"])
             details([if what.len() > 0 { what } else { "Sessions" }, arg(v, "directory"), model_name(v)])
         },
-        "task_status" | "task_cancel" | "task_question" => details([if arg(v, "task_id").len() > 0 { "Delegated task" } else { "Recent tasks" }, arg(v, "reason"), list_text(v, "answers")]),
+        "task_status" | "task_cancel" => details([if arg(v, "task_id").len() > 0 { "Delegated task" } else { "Recent tasks" }, arg(v, "reason")]),
         "delegate_task" => details([arg(v, "title"), arg(v, "task"), arg(v, "role"), model_name(v), arg(v, "directory")]),
         "orchestrator_capabilities" => {
             let p = arg(v, "provider")

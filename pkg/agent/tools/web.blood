@@ -13,6 +13,11 @@ priv const USER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWeb
 /// What a request through `http.HttpStream` needs.
 pub bundle WebNeeds = { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
 
+/// Shareable HTTP GET transport so parallel tools and `web_research` can fetch across tasks.
+pub shareable service WebTransport {
+    fn get_page(address: str, timeout_s: u64) -> WebPage fails { WebError };
+}
+
 @derive(Show) pub struct WebError { message: str }
 
 /// A page after redirects, with its body decompressed.
@@ -84,6 +89,14 @@ struct CachedPage { key: str, content: str, chars: u64, details: str, expires: u
 /// Pages fetched recently, so that reading on does not fetch again. The latest is last.
 pub struct WebCache { priv pages: Vec<CachedPage> = [] }
 
+priv fn lookup_cached(cache: WebCache, key: str) -> Option<CachedPage> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for p in cache.pages {
+        if p.expires > now && p.key == key { return .Some(p.clone()) }
+    }
+    .None
+}
+
 priv fn cached(mut cache: WebCache, key: str) -> Option<CachedPage> needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     cache.pages.retain({ p => p.expires > now })
@@ -109,20 +122,29 @@ priv fn remember(mut cache: WebCache, page: CachedPage) {
     cache.pages.push(page.clone())
 }
 
-pub fn web_fetch(mut cache: WebCache, args: std.json.Value) -> ToolResult needs { WebNeeds } fails { BadArgs } {
+pub fn web_fetch(mut cache: WebCache, args: std.json.Value) -> ToolResult needs { WebTransport, std.sys.Clock } fails { BadArgs } {
+    let (result, fresh) = web_fetch_parallel(cache, args)?
+    if fresh is .Some(page) { remember(mut cache, page) }
+    result
+}
+
+priv fn web_fetch_parallel(cache: WebCache, args: std.json.Value) -> (ToolResult, Option<CachedPage>) needs { WebTransport, std.sys.Clock } fails { BadArgs } {
     let url = filled_arg(args, "url")?
     if char_count(url) > 4096 { fail BadArgs { message: "url: String should have at most 4096 characters" } }
     let mode = choice_arg(args, "mode", ["main_content", "raw"])?
     let offset = int_arg(args, "offset", 1, 1_000_000_000_000)? ?? 1
     let limit = int_arg(args, "limit", 1, MAX_FETCH_LIMIT)? ?? FETCH_LIMIT
     let timeout = int_arg(args, "timeout_s", 1, 180)? ?? 30
-    if std.tasks.scope_cancelled() { return cancelled_web() }
-    ToolResult.of(fetch_json(mut cache, url, mode == "raw", offset, limit, timeout))
+    if std.tasks.scope_cancelled() { return (cancelled_web(), .None) }
+    match (try fetch_page_readonly(cache, url, mode == "raw", offset, timeout)) {
+        .Ok((page, fresh)) => (ToolResult.of(page_window(page, url, offset, limit)), if fresh { .Some(page) } else { .None }),
+        .Err(e) => (ToolResult.of(failure(e.message).str("url", url).done()), .None),
+    }
 }
 
 priv fn cancelled_web() -> ToolResult { ToolResult.of(Obj.new().bool("ok", false).bool("cancelled", true).done()) }
 
-priv fn fetch_json(mut cache: WebCache, address: str, raw: bool, offset: u64, limit: u64, timeout: u64) -> str needs { WebNeeds } {
+priv fn fetch_json(mut cache: WebCache, address: str, raw: bool, offset: u64, limit: u64, timeout: u64) -> str needs { WebTransport, std.sys.Clock } {
     match (try fetch_page(mut cache, address, raw, offset, timeout)) {
         .Ok(page) => page_window(page, address, offset, limit),
         .Err(e) => failure(e.message).str("url", address).done(),
@@ -143,7 +165,7 @@ priv fn page_window(page: CachedPage, address: str, offset: u64, limit: u64) -> 
 }
 
 priv fn fetch_page(mut cache: WebCache, address: str, raw: bool, offset: u64, timeout: u64) -> CachedPage
-    needs { WebNeeds } fails { WebError } {
+    needs { WebTransport, std.sys.Clock } fails { WebError } {
     let url = strip(address)
     let scheme = std.text.ascii_lower_str(url[0..url.find("://") ?? 0].clone())
     if !one_of(["http", "https"], scheme) || net_location(url).len() == 0 {
@@ -151,7 +173,21 @@ priv fn fetch_page(mut cache: WebCache, address: str, raw: bool, offset: u64, ti
     }
     let key = "$raw $url"
     if offset > 1 { if cached(mut cache, key) is .Some(page) { return page } }
-    let page = get_page(url, timeout)?
+    let (kept, _) = fetch_page_readonly(cache, address, raw, 1, timeout)?
+    remember(mut cache, kept.clone())
+    kept
+}
+
+priv fn fetch_page_readonly(cache: WebCache, address: str, raw: bool, offset: u64, timeout: u64) -> (CachedPage, bool)
+    needs { WebTransport, std.sys.Clock } fails { WebError } {
+    let url = strip(address)
+    let scheme = std.text.ascii_lower_str(url[0..url.find("://") ?? 0].clone())
+    if !one_of(["http", "https"], scheme) || net_location(url).len() == 0 {
+        fail WebError { message: "url must use http/https and include a host" }
+    }
+    let key = "$raw $url"
+    if offset > 1 { if lookup_cached(cache, key) is .Some(page) { return (page, false) } }
+    let page = WebTransport.get_page(url, timeout)?
     let kind = std.text.ascii_lower_str(page.content_type)
     let markup = kind.contains("html") || kind.contains("xml")
     let text = page.text()
@@ -166,8 +202,7 @@ priv fn fetch_page(mut cache: WebCache, address: str, raw: bool, offset: u64, ti
         .num("status_code", page.status.to_i64()).bool("markitdown_used", !raw && markup && !kind.contains("json"))
         .str("title", if markup { first_chars(page_title(text), 500) } else { "" }).str("source_type", source_type(page.url)).done()
     let kept = CachedPage { key, chars: char_count(content), content, details, expires: std.sys.Clock.now() + CACHE_NS }
-    remember(mut cache, kept)
-    kept
+    (kept, true)
 }
 
 priv fn strip_bom(s: str) -> str { if s.starts_with("\u{feff}") { s[3..s.len()].clone() } else { s.clone() } }

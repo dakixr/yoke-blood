@@ -3,11 +3,14 @@ namespace codex
 
 pub const NAME: str = "codex"
 pub const DEFAULT_MODEL: str = "gpt-6.1-sol"
+pub const ASTRA: str = "gpt-6.3-astra"
 
-priv fn model(id: str, name: str, efforts: str, default_effort: str = "medium") -> upstream.Model {
+priv fn model(id: str, name: str, efforts: str, default_effort: str = "medium", audio: bool = false) -> upstream.Model {
     upstream.Model {
         id: id.clone(), name: name.clone(), context_window: 400_000,
         efforts: efforts.split(" "), default_effort: default_effort.clone(), images: true,
+        audio, patch_mode: true, image_generation: true,
+        budget_override: .Some(yoke.STANDARD_400K_BUDGET),
     }
 }
 
@@ -17,7 +20,7 @@ priv const FULL: str = "none low medium high xhigh max"
 /// Models offered for selection.
 pub fn models() -> Vec<upstream.Model> {
     [
-        model(yoke.ASTRA, "GPT-6.3 Astra", SOL, "low"),
+        model(ASTRA, "GPT-6.3 Astra", SOL, "low", true),
         model("gpt-6.2-sol", "GPT-6.2 Sol", SOL),
         model("gpt-6.1-sol", "GPT-6.1 Sol", SOL),
         model("gpt-6.1-terra", "GPT-6.1 Terra", FULL),
@@ -69,7 +72,7 @@ pub fn Config.from_env(data_dir: str, model_id: Option<str>, effort: Option<str>
     }
     c.api_key = full(env("YOKE_CODEX_API_KEY"))
     c.originator = full(env("YOKE_CODEX_ORIGINATOR")) ?? "yoke"
-    c.verbosity = full(env("YOKE_CODEX_TEXT_VERBOSITY")) ?? (if id == yoke.ASTRA { "low" } else { "medium" })
+    c.verbosity = full(env("YOKE_CODEX_TEXT_VERBOSITY")) ?? (if id == ASTRA { "low" } else { "medium" })
     if full(env("YOKE_CODEX_TIMEOUT_SECONDS")) is .Some(t) {
         c.timeout_ms = (number(t, "YOKE_CODEX_TIMEOUT_SECONDS")? * 1000.0).to_u64()
     }

@@ -41,8 +41,10 @@ pub const TOOL_NAMES: [str; 19] = [
     "process_input", "process_read", "process_cancel", "view_img", "listen_audio", "view_video", "image_generation", "web_fetch", "web_search", "web_research", "skill",
 ]
 
-/// Tools that change nothing and keep no state, so calls next to each other can run together.
-priv fn runs_in_parallel(name: str) -> bool { one_of(["read", "rg", "fd"], name) }
+/// Tools that change nothing and keep no shared mutable state, so calls next to each other can run together.
+priv fn runs_in_parallel(name: str) -> bool {
+    one_of(["read", "rg", "fd", "web_fetch", "web_search", "listen_audio", "view_video"], name)
+}
 
 /// The arguments as a JSON object, or the result that explains why they are not one.
 priv fn parse_arguments(call: ToolCall) -> Result<std.json.Value, ToolResult> {

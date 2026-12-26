@@ -348,7 +348,7 @@ export class AppController {
         if (event.sessionID && event.type.startsWith("session.prompt.")) {
           this.submissions.generation.set(event.sessionID, (this.submissions.generation.get(event.sessionID) || 0) + 1);
         }
-        if ((event.type.startsWith("session.permission.") || event.type.startsWith("session.question.")) &&
+        if (event.type.startsWith("session.permission.") &&
           (event.data?.id || event.data?.requestID)) {
           const key = `${event.type.split(".")[1]}:${event.data.id || event.data.requestID}`;
           for (const read of this.requests.reads) {
@@ -498,7 +498,7 @@ export class AppController {
     if (event.type === "session.tree.updated") {
       this.schedule(`tree:${id}`, SUMMARY_REFRESH_MS, () => this.refreshTree(id));
     }
-    if ((event.type.startsWith("session.permission.") || event.type.startsWith("session.question.")) &&
+    if (event.type.startsWith("session.permission.") &&
       !(event.data?.id || event.data?.requestID)) {
       this.schedule(`human:${id}`, 80, () => this.requests.refresh(id));
     }

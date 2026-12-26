@@ -10,8 +10,8 @@ priv struct Request { fields: Vec<Field>, input: Vec<str> }
 
 priv fn build_request(c: Config, key: str, turn_state: Option<str>, messages: Vec<yoke.Message>, tools: str) -> Request
     fails { yoke.ProviderError } {
-    let (instructions, input) = yoke.responses_messages(messages, true, c.model == yoke.ASTRA)
-    let lite = c.model == yoke.ASTRA
+    let (instructions, input) = yoke.responses_messages(messages, true, c.model == ASTRA)
+    let lite = c.model == ASTRA
     let reasoning = yoke.Obj.new().str("effort", c.effort).str("summary", "auto")
     reasoning = reasoning.str("context", "all_turns")
     let fields: Vec<Field> = []
@@ -56,7 +56,7 @@ priv fn stable_fields(r: Request) -> Vec<Field> {
 
 priv fn request_headers(c: Config, key: str, turn_state: Option<str>, credentials: Credentials) -> Vec<upstream.Header>
     needs { std.sys.Random } fails { yoke.ProviderError } {
-    let lite = c.model == yoke.ASTRA
+    let lite = c.model == ASTRA
     let originator = if lite && c.originator == "yoke" { "codex_cli_rs" } else { c.originator.clone() }
     let out: Vec<upstream.Header> = [
         header("Authorization", "Bearer ${credentials.access}"),

@@ -10,7 +10,8 @@ priv struct Endpoint {
 
 priv fn go_model(id: str, efforts: str) -> upstream.Model {
     upstream.Model { id: id.clone(), name: id.clone(), context_window: 400_000, images: true,
-        efforts: efforts.split(" "), default_effort: "high" }
+        efforts: efforts.split(" "), default_effort: "high", max_user_images: 50,
+        budget_override: .Some(yoke.STANDARD_400K_BUDGET) }
 }
 
 priv fn catalog(config: yoke.Config) -> Vec<Endpoint> needs { std.sys.Env } fails { yoke.ProviderError } {
@@ -37,7 +38,7 @@ priv fn catalog(config: yoke.Config) -> Vec<Endpoint> needs { std.sys.Env } fail
             fail .Failed { message: "Invalid provider '$name'. Check base_url, model and context_window." }
         }
         let m = upstream.Model { id: id.clone(), name: id.clone(), efforts: efforts.clone(), context_window: window,
-            default_effort: efforts.get_cloned(0) ?? "", images: yoke.flag(v, "images") }
+            default_effort: efforts.get_cloned(0) ?? "", images: yoke.flag(v, "images"), patch_mode: yoke.flag(v, "patch_mode") }
         endpoints.push(Endpoint { name, url, key, models: [m], default_model: id })
     }
     endpoints
@@ -80,7 +81,9 @@ priv fn select_model(endpoints: Vec<Endpoint>, selector: str, session_id: str) -
     yoke.Provider {
         model_prefix: if name == "opencode-go" { std.sys.Env.var("YOKE_OPENCODE_GO_MODEL_PREFIX") ?? "" } else { "" },
         name, base_url: url, api_key: key, model: id, effort: if level.len() == 0 { .None } else { .Some(level) },
-        max_tokens: std.num.min(65_536, yoke.budget(m.context_window).input), session_id: session_id.clone(),
-        max_retries: 5, context_window: m.context_window, images: m.images,
+        max_tokens: std.num.min(65_536, m.budget().input), session_id: session_id.clone(),
+        max_retries: 5, context_window: m.context_window, images: m.images, audio: m.audio,
+        patch_mode: m.patch_mode, max_user_images: m.max_user_images, budget_override: m.budget_override,
+        image_pricing: m.image_pricing,
     }
 }

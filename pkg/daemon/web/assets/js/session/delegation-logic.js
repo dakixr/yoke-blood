@@ -38,7 +38,6 @@ export function waitingDelegateLabel(tasks, sessions) {
 }
 
 export function taskStatusLabel(task) {
-  if (task?.hasPendingQuestion) return "Question needs an answer";
   if (task?.workState === "waiting_for_children" && !taskIsTerminal(task)) return "Waiting for child tasks";
   return ({ queued: "Queued", running: "Running", waiting: "Waiting", completed: "Completed", failed: "Failed", cancelled: "Cancelled", interrupted: "Interrupted", recovered: "Recovered" })[task?.status] || "Unknown status";
 }

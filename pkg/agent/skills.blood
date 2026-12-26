@@ -159,21 +159,5 @@ priv fn builtins() -> Vec<Skill> {
                 4. Check discovery with `byoke skills show NAME` and report the path and scope.
                 """,
         },
-        Skill {
-            name: "yoke-sessions", file: "builtin:yoke-sessions",
-            description: "Launch a separate byoke CLI process or inspect its command output and progress.",
-            body: """
-                # byoke sessions
-
-                Use command_exec with argv to start a separate headless turn. Pass byoke, --root,
-                the workspace directory, --headless and the prompt as separate arguments. Select a model
-                with --model provider:model:effort when requested. Check readiness with byoke providers doctor.
-                Assign concurrent writers separate worktrees or disjoint files.
-                A command_exec session_id identifies a child process. Read it with process_read,
-                passing each returned opaque cursor unchanged beside its session_id in sessions.
-                Keep paging after exit while has_more_output is true. Report retention gaps and the exit status.
-                A new headless invocation needs its own prompt and context.
-                """,
-        },
     ]
 }

@@ -14,7 +14,7 @@ priv layer Summary: Model {
 priv fn history_session() -> Session {
     Session {
         provider: Provider { name: "test", base_url: "", api_key: "", model: "test", effort: .None,
-            max_tokens: 100, session_id: "one", max_retries: 0 },
+            max_tokens: 100, session_id: "one", max_retries: 0, budget_override: .Some(STANDARD_400K_BUDGET) },
         workspace: Workspace { root: "/", home: "/", shell: "" },
         tools: "[]", preamble: [Message.system("instructions")],
         messages: [
@@ -36,7 +36,7 @@ test "manual checkpoint retains truncated values and active skills without tool 
         assert messages[1].content == "Active skill:\ntext"
         assert messages[2].content.ends_with(TRUNCATED)
         assert messages[3].content == "newest" && messages[4].content == "handoff"
-        assert estimate(s.checkpoints[0].retained, "test") == 20_000
+        assert estimate(s.checkpoints[0].retained, s.provider) == 20_000
         compact(mut s)?
         assert s.messages.len() == 5 && s.checkpoints.len() == 2
         assert s.context() == messages
@@ -47,6 +47,7 @@ test "a smaller model that cannot fit the handoff leaves the original context in
     provide { Summary, Local } {
         let s = history_session()
         let p = s.provider.clone()
+        p.budget_override = .None
         p.context_window = 100
         assert (try prepare_switch(mut s, p)).is_err()
         assert s.checkpoints.len() == 0 && s.messages.len() == 5

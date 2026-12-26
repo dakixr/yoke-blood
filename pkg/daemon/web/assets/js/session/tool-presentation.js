@@ -5,7 +5,7 @@ const ICONS = {
   command_exec: "terminal", python_exec: "terminal", process_read: "terminal", process_input: "terminal", process_cancel: "terminal",
   rg: "search", fd: "search", edit: "pencil", write: "pencil", apply_patch: "pencil",
   web_fetch: "globe", web_search: "globe", web_research: "globe", skill: "book", mcp_call: "plug", mcp_inspect: "plug",
-  delegate_task: "robot", task_status: "robot", task_cancel: "robot", task_question: "robot", session_create: "robot", orchestrator_capabilities: "robot",
+  delegate_task: "robot", task_status: "robot", task_cancel: "robot", session_create: "robot", orchestrator_capabilities: "robot",
   thread_read: "chat", thread_send: "chat", thread_list: "chat",
 };
 
@@ -62,11 +62,10 @@ export function toolPresentation(name, rawArguments, rawResult, status, { sessio
   } else if (["thread_list", "session_create"].includes(kind)) {
     target = details(args.title || args.prompt || args.search || "Sessions", args.directory,
       modelLabel(args.target));
-  } else if (["task_status", "task_cancel", "task_question"].includes(kind)) {
+  } else if (["task_status", "task_cancel"].includes(kind)) {
     const task = tasks?.find((item) => item?.taskID === args.task_id)
       || (result.taskID === args.task_id && args.task_id ? result : null);
-    target = details(task ? delegateTitle(task, sessions?.[task.childSessionID]?.title) : args.task_id ? "Delegated task" : "Recent tasks", args.reason,
-      args.question_id ? `Question ${args.question_id}` : "", list(args.answers));
+    target = details(task ? delegateTitle(task, sessions?.[task.childSessionID]?.title) : args.task_id ? "Delegated task" : "Recent tasks", args.reason);
   } else if (kind === "delegate_task") {
     const task = result;
     target = details(firstTitle(sessions?.[task.childSessionID]?.title, task.childSessionTitle, task.title, args.title), args.task, args.role,

@@ -6,7 +6,7 @@ priv layer Human(move mode: str, move manager: mcpclient.Manager, move provider:
         observe(provider,model,effort,kind,messages,tools,reply)
     }
     fn blocked(call: yoke.ToolCall) -> Option<str> {
-        let read = ["read","rg","fd","grep","find","ls","web_fetch","web_search","web_research","view_img","listen_audio","view_video","mcp_inspect","process_read","skill","thread_list","thread_read","task_status","orchestrator_capabilities"]
+        let read = ["read","rg","fd","web_fetch","web_search","web_research","view_img","listen_audio","view_video","mcp_inspect","process_read","skill","thread_list","thread_read","task_status","orchestrator_capabilities"]
         if mode=="full-access" || read.any({ x => x==call.name }) || (mode=="auto-accept-edits" && edit_tool(call.name)) { return .None }
         if mode=="plan" { return .Some("Plan mode permits read-only tools. Switch mode before executing changes.") }
         if permission(call) { return .None }
@@ -21,7 +21,7 @@ priv layer Human(move mode: str, move manager: mcpclient.Manager, move provider:
     }
     fn invoke(call: yoke.ToolCall) -> yoke.ToolResult {
         if call.name=="mcp_call" || call.name=="mcp_inspect" { return scope { manager.run(call,std.tasks.scope_token()) } }
-        if ["delegate_task","task_status","task_cancel","task_question","thread_list","thread_read","thread_send","session_create","orchestrator_capabilities"].any({ n => n==call.name }) {
+        if ["delegate_task","task_status","task_cancel","thread_list","thread_read","thread_send","session_create","orchestrator_capabilities"].any({ n => n==call.name }) {
             emit(yoke.Obj.new().str("event","coordinate").str("name",call.name).str("callID",call.id).str("args",call.arguments).done())
             let reply=std.json.Value.parse(read_line()) ?? .Null
             if reply.get_view("data") is .Some(v) { return yoke.ToolResult.of(v.encode()) }
@@ -41,42 +41,30 @@ priv fn permission(call: yoke.ToolCall) -> bool needs { Net, std.sys.Stdio } {
     field(resolution,"reply")=="allow"
 }
 
-priv fn ask(mut s: Server,mut db: store.Store,id: str,kind: str,v: std.json.Value) needs { Needs } fails { store.Error } {
+priv fn ask(mut s: Server,mut db: store.Store,id: str,v: std.json.Value) needs { Needs } fails { store.Error } {
     let t = runtime(s,id)
     if t.reason!="" { return }
-    t.pending = kind.clone()
+    t.pending = "permission"
     t.request = "req_${store.new_entry_id()?}"
     let obj = yoke.Obj.new().str("id",t.request).str("sessionID",id).str("createdAt",store.now())
-    if kind=="question" {
-        obj = obj.str("question",field(v,"question")).raw("options",std.json.encode(yoke.str_list(v,"options"))).bool("multiple",yoke.flag(v,"multiple"))
-    } else {
-        obj = obj.str("permission",field(v,"permission")).str("message",field(v,"message")).raw("toolCall",(v.get("toolCall") ?? .Null).encode())
-    }
+        .str("permission",field(v,"permission")).str("message",field(v,"message")).raw("toolCall",(v.get("toolCall") ?? .Null).encode())
     t.details = obj.done()
     t.activity = "Waiting for input"
-    let _ = publish(s,mut db,id,"session.$kind.requested",t.details,false)?
+    let _ = publish(s,mut db,id,"session.permission.requested",t.details,false)?
     transition(mut s,mut db,id,move t)?
 }
 priv fn human(mut s: Server,mut db: store.Store,id: str,r: Request,parts: Vec<str>) -> Response needs { Needs } fails { store.Error } {
     let t = runtime(s,id)
-    if parts.len()<3 { return missing() }
-    let kind = parts[2]
-    if r.method=="GET" && parts.len()==3 { return data(if t.pending==kind { "[${t.details}]" } else { "[]" }) }
-    if r.method!="POST" || parts.len()!=5 || (parts[4]!="reply" && !(kind=="question" && parts[4]=="reject")) { return missing() }
-    if t.pending!=kind || t.request!=parts[3] || t.reason!="" { return problem(404,"${kind}_not_found") }
-    let obj = yoke.Obj.new().str("requestID",t.request).str("by","user")
-    if kind=="question" {
-        let answers = yoke.str_list(r.body,"answers")
-        if parts[4]=="reply" && answers.len()==0 { return bad() }
-        obj = obj.raw("answers",std.json.encode(answers)).bool("rejected",parts[4]=="reject")
-    } else {
-        let decision = field(r.body,"reply")
-        if decision!="allow" && decision!="deny" { return bad() }
-        obj = obj.str("reply",decision).raw("message",opt(yoke.opt_str(r.body,"message")))
-    }
-    let result = obj.done()
+    if parts.len()<3 || parts[2]!="permission" { return missing() }
+    if r.method=="GET" && parts.len()==3 { return data(if t.pending=="permission" { "[${t.details}]" } else { "[]" }) }
+    if r.method!="POST" || parts.len()!=5 || parts[4]!="reply" { return missing() }
+    if t.pending!="permission" || t.request!=parts[3] || t.reason!="" { return problem(404,"permission_not_found") }
+    let decision = field(r.body,"reply")
+    if decision!="allow" && decision!="deny" { return bad() }
+    let result = yoke.Obj.new().str("requestID",t.request).str("by","user")
+        .str("reply",decision).raw("message",opt(yoke.opt_str(r.body,"message"))).done()
     if Net.send(t.worker,"$result\n",0)!=0 { return problem(409,"request_expired") }
-    let _ = publish(s,mut db,id,"session.$kind.resolved",result,false)?
+    let _ = publish(s,mut db,id,"session.permission.resolved",result,false)?
     t.pending=""
     t.request=""
     t.details=""

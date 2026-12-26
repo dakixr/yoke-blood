@@ -165,7 +165,7 @@ createInterface({ input: process.stdin }).once("line", async (line) => {
 });
 "##
 
-pub const TOOL_READ: str = r#"{"type":"function","function":{"name":"read","description":"Read UTF-8 lines, 150 by default. Page with offset and limit.","parameters":{"properties":{"path":{"minLength":1,"type":"string"},"offset":{"anyOf":[{"minimum":1,"type":"integer"},{"type":"null"}],"default":null},"limit":{"anyOf":[{"minimum":1,"type":"integer"},{"type":"null"}],"default":null}},"required":["path"],"type":"object"}}}"#
+pub const TOOL_READ: str = r#"{"type":"function","function":{"name":"read","description":"Read UTF-8 lines, 400 by default. Page with offset and limit.","parameters":{"properties":{"path":{"minLength":1,"type":"string"},"offset":{"anyOf":[{"minimum":1,"type":"integer"},{"type":"null"}],"default":null},"limit":{"anyOf":[{"minimum":1,"type":"integer"},{"type":"null"}],"default":null}},"required":["path"],"type":"object"}}}"#
 
 pub const TOOL_EDIT: str = r##"{"type":"function","function":{"name":"edit","description":"Replace exact text, apply edits in order, or delete a file.","parameters":{"$defs":{"ReplaceEdit":{"properties":{"oldText":{"minLength":1,"type":"string"},"newText":{"type":"string"},"occurrence":{"anyOf":[{"minimum":1,"type":"integer"},{"type":"null"}],"default":null},"replaceAll":{"default":false,"type":"boolean"}},"required":["oldText","newText"],"type":"object"}},"properties":{"path":{"minLength":1,"type":"string"},"oldText":{"anyOf":[{"minLength":1,"type":"string"},{"type":"null"}],"default":null},"newText":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null},"occurrence":{"anyOf":[{"minimum":1,"type":"integer"},{"type":"null"}],"default":null},"replaceAll":{"default":false,"type":"boolean"},"edits":{"items":{"$ref":"#/$defs/ReplaceEdit"},"type":"array"},"deleteFile":{"default":false,"type":"boolean"}},"required":["path"],"type":"object"}}}"##
 
@@ -212,8 +212,6 @@ pub const TOOL_SESSION_CREATE: str = r#"{"type":"function","function":{"name":"s
 pub const TOOL_TASK_STATUS: str = r#"{"type":"function","function":{"name":"task_status","description":"List owned tasks and parent, or read an exact result by ID.","parameters":{"type":"object","properties":{"task_id":{"type":"string"}},"required":[],"additionalProperties":false}}}"#
 
 pub const TOOL_TASK_CANCEL: str = r#"{"type":"function","function":{"name":"task_cancel","description":"Cancel an owned task and its descendants.","parameters":{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"],"additionalProperties":false}}}"#
-
-pub const TOOL_TASK_QUESTION: str = r#"{"type":"function","function":{"name":"task_question","description":"Read a child question or reply. Cannot grant permissions.","parameters":{"type":"object","properties":{"task_id":{"type":"string"},"question_id":{"type":"string"},"answers":{"type":"array","items":{"type":"string"}}},"required":["task_id"],"additionalProperties":false}}}"#
 
 pub const TOOL_THREAD_LIST: str = r#"{"type":"function","function":{"name":"thread_list","description":"Find sessions. Continue with the returned cursor.","parameters":{"type":"object","properties":{"search":{"type":"string"},"cursor":{"type":"string"}},"required":[],"additionalProperties":false}}}"#
 

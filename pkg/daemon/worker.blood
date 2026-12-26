@@ -1,6 +1,13 @@
 /// One isolated execution. stdin and stdout are a private socket pair with the owner.
 namespace daemon
 
+/// Shareable HTTP GET layer for parallel tools and `web_research`.
+pub layer WebLive(verify: bool): yoke.WebTransport needs { std.os.Libc, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn get_page(address: str, timeout_s: u64) -> yoke.WebPage fails { yoke.WebError } {
+        provide { ossl.Live(verify) } { yoke.get_page(address, timeout_s)? }
+    }
+}
+
 priv fn read_line() -> str needs { std.sys.Stdio } {
     let buf = std.bytes.Bytes.new()
     while buf.len() < 33_554_432 {
@@ -159,7 +166,8 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value,epoch: store.ProviderEpo
     let iteration: u64 = 1
     let response: str = ""
     let window=std.num.max(2,s.provider.context_window)
-    let reserve=window-yoke.budget(window).input
+    let input_budget=s.provider.budget().input
+    let reserve=window-input_budget
     let turn=yoke.opt_u64(job,"turn") ?? 0
     let result = scope {
         let token=std.tasks.scope_token()
@@ -178,7 +186,7 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value,epoch: store.ProviderEpo
                 emit(yoke.Obj.new().str("event","session.context.updated").str("reason","tool_results").str("accounting_source","estimate")
                     .raw("iteration","${iteration-1}").raw("message_count","$count").raw("input_tokens","$estimate")
                     .raw("estimated_input_tokens","$estimate").raw("total_with_reserve","$total").raw("estimated_total_with_reserve","$total")
-                    .raw("compaction_input_tokens","${yoke.budget(window).input*95/100}").raw("max_total_tokens","$window").raw("usage_percent","${(estimate*100+window/2)/window}").done())
+                    .raw("compaction_input_tokens","${input_budget*95/100}").raw("max_total_tokens","$window").raw("usage_percent","${(estimate*100+window/2)/window}").done())
             }
             emit(yoke.Obj.new().str("event","session.model.started").raw("iteration","$iteration").raw("message_count","$count").done())
         }
@@ -256,7 +264,9 @@ priv fn provider_for(home: str,session: str,provider: str,model: str,effort: Opt
         else { std.sys.Env.var("YOKE_OPENCODE_GO_BASE_URL") ?? "https://opencode.ai/zen/go/v1" }
     .Some(yoke.Provider {
         name:provider.clone(),base_url:url,
-        api_key:key,model:model.clone(),effort:.Some(selected.effort(effort)),images:selected.images,context_window:selected.context_window,
+        api_key:key,model:model.clone(),effort:.Some(selected.effort(effort)),images:selected.images,audio:selected.audio,
+        patch_mode:selected.patch_mode,max_user_images:selected.max_user_images,budget_override:selected.budget_override,
+        image_pricing:selected.image_pricing,context_window:selected.context_window,
         max_tokens:65_536,session_id:session.clone(),max_retries:5,
     })
 }
@@ -282,7 +292,7 @@ priv fn prepare(job: std.json.Value, binary: str) -> Option<(yoke.Session,store.
     let model = yoke.opt_str(job,"model") ?? default_model(provider)
     let selected = upstream.find_model(available_models(home,provider),provider,model) ?? return .None
     let tools = yoke.choose_tools(config,yoke.ToolContext {
-        cooperation:true,model:model.clone(),images:selected.images,media:provider=="codex" && model==yoke.ASTRA,generation:provider=="codex",rg:true,fd:true,
+        cooperation:true,patches:selected.patch_mode,images:selected.images,media:selected.audio,generation:selected.image_generation,rg:true,fd:true,
     })
     let (skills,_) = yoke.find_skills(dirs)
     let fresh = disk_epoch(id,root,home,skills)

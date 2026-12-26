@@ -6,7 +6,7 @@ priv fn task_json(s: Server,mut db: store.Store,t: store.TaskRecord,detail: bool
     let live=runtime(s,t.child)
     let o=yoke.Obj.new().str("taskID",t.id).str("parentSessionID",t.owner).str("childSessionID",t.child)
         .str("title",i.title ?? t.child).str("status",t.state).str("createdAt",t.created)
-        .raw("selection",selection(i)).bool("permissionPending",live.pending=="permission").bool("questionPending",live.pending=="question").bool("delivered",t.delivered)
+        .raw("selection",selection(i)).bool("permissionPending",live.pending=="permission").bool("delivered",t.delivered)
     if detail { o=o.str("summary",t.summary) }
     o.done()
 }
@@ -25,7 +25,7 @@ priv fn task_row(s: Server,mut db: store.Store,t: store.TaskView,full: bool = fa
         .raw("model",selection(child)).str("startedAt",r.created).raw("completedAt",nullable(t.completed))
         .raw("step",if done { "null" } else { task_step(s,r.child) })
         .raw("progress",nullable(if done { "" } else { live.activity.clone() })).str("deliveryState",if r.delivered { "delivered" } else { "pending" })
-        .bool("hasPendingQuestion",live.pending=="question").bool("hasPendingPermission",live.pending=="permission")
+        .bool("hasPendingPermission",live.pending=="permission")
     if full { row } else { row.str("summary",clip(r.summary)) }
 }
 
@@ -293,13 +293,6 @@ priv fn perform_action(mut s: Server,mut db: store.Store,id: str,name: str,a: st
     if name=="task_cancel" {
         cancel_task(mut s,mut db,task)?
         return data(yoke.ok().str("taskID",key).done())
-    }
-    if name=="task_question" {
-        let t=runtime(s,task.child)
-        if field(a,"question_id")=="" { return data(if t.pending=="question" { t.details } else { "null" }) }
-        if t.pending!="question" || t.request!=field(a,"question_id") { return missing() }
-        let req=Request {fd:-1,method:"POST",path:"",query:Map.new(),body:a.clone()}
-        return human(mut s,mut db,task.child,req,["session",task.child.clone(),"question",t.request.clone(),"reply"])?
     }
     missing()
 }

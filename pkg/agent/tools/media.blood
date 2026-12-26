@@ -7,8 +7,6 @@ namespace yoke
     duration_ms: u64
 }
 
-pub const ASTRA: str = "gpt-6.3-astra"
-
 priv fn media_binary(name: str, path: str) -> str needs { std.sys.Fs } fails { BadArgs } {
     find_search_binary(name, path) ?? fail BadArgs { message: "Install FFmpeg ($name) to inspect local media." }
 }

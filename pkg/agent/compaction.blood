@@ -52,8 +52,8 @@ priv fn target_text(n: u64) -> str {
 pub fn compact(mut s: Session, reason: str = "manual") needs { Model, Extensions } fails { ProviderError } {
     let request = s.context()
     let retained = retain(request, s.provider)
-    let instruction = Message.user(HANDOFF_PROMPT.replace("12,000", target_text(budget(s.provider.context_window).target)))
-    let input_tokens = estimate(request, s.provider.model)
+    let instruction = Message.user(HANDOFF_PROMPT.replace("12,000", target_text(s.provider.budget().target)))
+    let input_tokens = estimate(request, s.provider)
     request.push(instruction.clone())
     let input = projected(s, request)
     let summary = Model.request(input, s.tools, { _ => () })?
@@ -69,7 +69,7 @@ pub fn compact(mut s: Session, reason: str = "manual") needs { Model, Extensions
 }
 
 /// Whether the current context fits the current provider's input budget.
-pub fn fits(s: Session) -> bool { estimate(s.context(),s.provider.model)<budget(s.provider.context_window).input }
+pub fn fits(s: Session) -> bool { estimate(s.context(),s.provider)<s.provider.budget().input }
 
 /// Run before adding the new prompt. Preserve the previous epoch on any unusable reply.
 pub fn cold_compact(mut s: Session) -> bool needs { Model, Extensions } {
@@ -87,12 +87,12 @@ pub fn cold_compact(mut s: Session) -> bool needs { Model, Extensions } {
 
 /// Call under the current provider layer before binding the replacement.
 pub fn prepare_switch(mut s: Session, target: Provider) needs { Model, Extensions } fails { ProviderError } {
-    let limit = budget(target.context_window).input
-    if estimate(s.context(), target.model) <= limit { return }
+    let limit = target.budget().input
+    if estimate(s.context(), target) <= limit { return }
     let previous = s.last_usage
     let count = s.checkpoints.len()
     compact(mut s, "forced")?
-    if estimate(s.context(), target.model) > limit {
+    if estimate(s.context(), target) > limit {
         s.checkpoints.truncate(count)
         s.last_usage = previous
         fail .Failed { message: "Compacted context exceeds the target model's input budget of $limit tokens." }
@@ -100,10 +100,10 @@ pub fn prepare_switch(mut s: Session, target: Provider) needs { Model, Extension
 }
 
 priv fn threshold(mut s: Session) needs { Model, Extensions } fails { ProviderError } {
-    let n = estimate(s.context(), s.provider.model)
+    let n = estimate(s.context(), s.provider)
     let reported = s.last_usage.input
     if reported >= n && reported <= std.num.max(8_000, n * 20) { n = reported }
-    if n >= budget(s.provider.context_window).input * 95 / 100 {
+    if n >= s.provider.budget().input * 95 / 100 {
         compact(mut s, "threshold") catch { _ => fail .Cancelled }
     }
 }
@@ -125,7 +125,7 @@ pub fn request_messages(s: Session) -> Vec<Message> { projected(s, s.context()) 
 
 priv fn next_reply(mut s: Session, on_event: Event -> ()) -> Reply needs { Model, Extensions } fails { ProviderError } {
     threshold(mut s)?
-    if s.provider.name == "opencode-go" {
+    if s.provider.max_user_images > 0 {
         let i = s.messages.len()
         while i > 0 {
             i -= 1
@@ -133,12 +133,14 @@ priv fn next_reply(mut s: Session, on_event: Event -> ()) -> Reply needs { Model
             if m.role != .User || m.tool_context { continue }
             let count: u64 = 0
             for part in m.parts { if part is .Image { .. } { count += 1 } }
-            if count > 50 { fail .Failed { message: "Newest user message exceeds provider image limit: $count images > 50." } }
+            if count > s.provider.max_user_images {
+                fail .Failed { message: "Newest user message exceeds provider image limit: $count images > ${s.provider.max_user_images}." }
+            }
             break
         }
     }
     let request=projected(s,s.context())
-    on_event(.Request {count:request.len(),estimate:estimate(request,s.provider.model)})
+    on_event(.Request {count:request.len(),estimate:estimate(request,s.provider)})
     match move (try ask(request, s.tools, on_event)) {
         .Ok(reply) => return reply,
         .Err(.Cancelled) => fail .Cancelled,
@@ -153,8 +155,8 @@ priv fn next_reply(mut s: Session, on_event: Event -> ()) -> Reply needs { Model
                 i -= 1
                 let m = s.messages[i]
                 if m.role != .User || m.tool_context { continue }
-                let n = estimate(current_preamble(s), s.provider.model) + message_tokens(m, s.provider.model)
-                let limit = budget(s.provider.context_window).input
+                let n = estimate(current_preamble(s), s.provider) + message_tokens(m, s.provider)
+                let limit = s.provider.budget().input
                 if n > limit { fail .Failed { message: "Newest user message exceeds remaining provider context budget: $n input tokens > $limit." } }
                 break
             }

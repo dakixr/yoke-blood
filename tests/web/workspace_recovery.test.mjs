@@ -95,7 +95,6 @@ test("missing workspace leaves transcript loading independent of failing catalog
   t.mock.method(api, "messages", async () => ({ data: [{ id: "history", role: "user", content: "Readable" }] }));
   t.mock.method(api, "queue", async () => ({ data: { revision: 0, items: [] } }));
   t.mock.method(api, "permissions", async () => ({ data: [] }));
-  t.mock.method(api, "questions", async () => ({ data: [] }));
   t.mock.method(api, "history", async () => ({ data: [], hasMore: false }));
   t.mock.method(api, "tools", async () => { throw missingError(); });
   await controller.conversation.load("s");

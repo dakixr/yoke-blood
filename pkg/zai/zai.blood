@@ -10,6 +10,7 @@ priv fn model(id: str, name: str) -> upstream.Model {
     upstream.Model {
         id: id.clone(), name: name.clone(), context_window: 400_000,
         efforts: ["low", "high", "max"], default_effort: "max", images: true,
+        budget_override: .Some(yoke.STANDARD_400K_BUDGET),
     }
 }
 

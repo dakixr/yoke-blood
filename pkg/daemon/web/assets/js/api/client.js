@@ -183,13 +183,6 @@ export class ByokeApi {
   replyPermission(id, requestID, body) {
     return this.json(`/api/v1/session/${encodeURIComponent(id)}/permission/${encodeURIComponent(requestID)}/reply`, "POST", body);
   }
-  questions(id) { return this.request(`/api/v1/session/${encodeURIComponent(id)}/question`); }
-  replyQuestion(id, requestID, answers) {
-    return this.json(`/api/v1/session/${encodeURIComponent(id)}/question/${encodeURIComponent(requestID)}/reply`, "POST", { answers });
-  }
-  rejectQuestion(id, requestID) {
-    return this.json(`/api/v1/session/${encodeURIComponent(id)}/question/${encodeURIComponent(requestID)}/reject`, "POST", {});
-  }
   async upload(file, sessionID = null) {
     const form = new FormData();
     form.append("file", file, file.name);

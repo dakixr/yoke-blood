@@ -8,7 +8,7 @@ pub fn main() -> u8 {
         let verify = ["", "0", "false", "no", "off"].any({ v => v == off })
         provide {
             walk.DarwinBulkSys, std.sys.FsSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
-            std.tasks.PoolTasks, http.DnsLookup, ossl.Live(verify), proc.Live, daemon.Net, attach.Socket, Running(std.sys.Env.vars()),
+            std.tasks.PoolTasks, http.DnsLookup, ossl.Live(verify), daemon.WebLive(verify), proc.Live, daemon.Net, attach.Socket, Running(std.sys.Env.vars()),
         } { start(std.os.args()) }
     }
 }

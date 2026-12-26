@@ -9,7 +9,15 @@ pub struct Model {
     pub efforts: Vec<str>
     pub default_effort: str
     pub images: bool
+    pub audio: bool = false
+    pub patch_mode: bool = false
+    pub image_generation: bool = false
+    pub max_user_images: u64 = 0
+    pub budget_override: Option<yoke.Budget> = .None
+    pub image_pricing: yoke.ImagePricing = yoke.ImagePricing {}
 }
+
+pub fn Model.budget(m: Model) -> yoke.Budget { m.budget_override ?? yoke.budget(m.context_window) }
 
 /// The requested effort if the model supports it, otherwise the model's default.
 pub fn Model.effort(m: Model, requested: Option<str>) -> str {

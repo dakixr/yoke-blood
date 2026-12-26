@@ -31,7 +31,7 @@ pub struct Session {
 
 /// The services a turn needs.
 pub bundle TurnNeeds = {
-    ProcessNeeds, WebNeeds, std.tasks.Tasks,
+    ProcessNeeds, WebNeeds, WebTransport, std.tasks.Tasks,
 }
 
 /// Runs a turn to completion and returns the final answer.
@@ -181,7 +181,7 @@ priv fn run_group(mut s: Session, batch: Vec<ToolCall>, allowed: Vec<str>, mut c
     for i in 0..batch.len() {
         let result = results[i].clone()
         if result.media.len() > 0 {
-            if s.provider.name != "codex" || s.provider.model != ASTRA { result.media = [] }
+            if !s.provider.audio { result.media = [] }
             else if !media_fits(s, result.media) {
                 result = ToolResult.of(failure("Media context full. Compact the session before inspecting more clips.").done())
             }
@@ -189,6 +189,28 @@ priv fn run_group(mut s: Session, batch: Vec<ToolCall>, allowed: Vec<str>, mut c
         s.messages.push(Message { role: .Tool, content: result.json.clone(), projected: result.shown.clone(), media: result.media.clone(), call_id: batch[i].id.clone() })
         on_event(.ToolEnd { call: batch[i].clone(), result })
     }
+}
+
+priv struct ParallelOutcome { result: ToolResult, page: Option<CachedPage> = .None }
+
+priv fn run_parallel(w: Workspace, cache: WebCache, call: ToolCall) -> ParallelOutcome
+    needs { ProcessNeeds, WebTransport, std.tasks.Tasks } {
+    if call.name == "read" || call.name == "rg" || call.name == "fd" {
+        return ParallelOutcome { result: run_tool(w, call) }
+    }
+    let args = match parse_arguments(call) { .Ok(a) => a, .Err(r) => return ParallelOutcome { result: r } }
+    try {
+        match call.name[0..call.name.len()] {
+            "web_fetch" => {
+                let (result, page) = web_fetch_parallel(cache, args)?
+                ParallelOutcome { result, page }
+            },
+            "web_search" => ParallelOutcome { result: web_search(args)? },
+            "listen_audio" => ParallelOutcome { result: inspect_media(w, args, false)? },
+            "view_video" => ParallelOutcome { result: inspect_media(w, args, true)? },
+            _ => ParallelOutcome { result: run_tool(w, call) },
+        }
+    } catch { BadArgs { message } => ParallelOutcome { result: ToolResult.of(failure(message).done()) } }
 }
 
 priv fn invoke_group(mut s: Session, batch: Vec<ToolCall>, allowed: Vec<str>, mut context: Vec<Message>) -> Vec<ToolResult>
@@ -204,8 +226,35 @@ priv fn invoke_group(mut s: Session, batch: Vec<ToolCall>, allowed: Vec<str>, mu
             results.push(ToolResult.of(failure(reason).done()))
         } else { results.push(run_with_state(mut s, batch[0], mut context)) }
     } else if batch.len() > 1 {
+        let blocked: Vec<Option<ToolResult>> = []
+        let runnable: Vec<ToolCall> = []
+        for call in batch {
+            if std.tasks.scope_cancelled() {
+                blocked.push(.Some(ToolResult.of(Obj.new().bool("ok", false).bool("cancelled", true)
+                    .str("error", "Tool call cancelled because the turn was stopped").done())))
+            } else if Extensions.blocked(call) is .Some(reason) {
+                blocked.push(.Some(ToolResult.of(failure(reason).done())))
+            } else {
+                blocked.push(.None)
+                runnable.push(call.clone())
+            }
+        }
         let w = s.workspace.clone()
-        results = std.tasks.par_map(batch, { call => run_tool(w, call) })
+        let cache = s.web.clone()
+        let outcomes = if runnable.len() > 0 {
+            std.tasks.par_map(runnable, { call => run_parallel(w, cache, call) })
+        } else { [] }
+        let next: u64 = 0
+        for item in blocked {
+            if item is .Some(denied) {
+                results.push(denied.clone())
+            } else {
+                let out = outcomes[next].clone()
+                next += 1
+                if out.page is .Some(page) { remember(mut s.web, page) }
+                results.push(out.result)
+            }
+        }
     } else {
         results.push(ToolResult.of(failure("'Unknown tool: ${batch[0].name}'").done()))
     }

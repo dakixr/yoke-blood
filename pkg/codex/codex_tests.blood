@@ -1,10 +1,11 @@
 namespace codex
 
 test "Astra uses the shared 400k window with low effort" {
-    let astra = find_model(yoke.ASTRA)?
+    let astra = find_model(ASTRA)?
     assert astra.context_window == 400_000
-    assert yoke.budget(astra.context_window).input == 272_000
+    assert astra.budget().input == 272_000
     assert astra.default_effort == "low"
+    assert astra.audio && astra.patch_mode && astra.image_generation
 }
 
 test "the WebSocket address follows the base URL" {

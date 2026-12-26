@@ -141,12 +141,12 @@ export class DelegationController {
       return;
     }
     const taskEvent = event.type.startsWith("session.task.");
-    const relatedEvent = ["session.created", "session.active.changed", "session.tool.ended", "session.interrupted", "session.runtime.failed"].includes(event.type) || event.type.startsWith("session.question.");
+    const relatedEvent = ["session.created", "session.active.changed", "session.tool.ended", "session.interrupted", "session.runtime.failed"].includes(event.type);
     if (!taskEvent && !relatedEvent) return;
     if (!taskEvent && stateIsEventDriven()) return;
     if (event.type === "session.tool.ended") {
       const name = event.data?.tool_name || event.data?.toolName;
-      if (name && !["delegate_task", "task_status", "task_cancel", "task_question", "thread_send", "session_create"].includes(String(name).split(/[.:/]/).at(-1))) return;
+      if (name && !["delegate_task", "task_status", "task_cancel", "thread_send", "session_create"].includes(String(name).split(/[.:/]/).at(-1))) return;
     }
     const state = store.getState();
     const parentID = event.data?.parentSessionID || childTaskIndex(state.delegation, state.sessions)[id]?.parentSessionID;

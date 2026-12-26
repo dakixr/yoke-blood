@@ -178,18 +178,6 @@ export function reducePublicEvent(state, event) {
       (item) => item.id !== event.data?.requestID,
     );
     next = withAttentionCount(next, sessionID, "permissions", data.permissions.length);
-  } else if (event.type === "session.question.requested") {
-    const current = data.questions || [];
-    data.questions = [
-      ...current.filter((item) => item.id !== event.data?.id),
-      event.data,
-    ];
-    next = withAttentionCount(next, sessionID, "questions", data.questions.length);
-  } else if (event.type === "session.question.resolved") {
-    data.questions = (data.questions || []).filter(
-      (item) => item.id !== event.data?.requestID,
-    );
-    next = withAttentionCount(next, sessionID, "questions", data.questions.length);
   } else if (event.type === "session.runtime.failed") {
     data.lastError = event.data?.error || "Agent execution failed.";
     next = {

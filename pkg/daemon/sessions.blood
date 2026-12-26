@@ -135,7 +135,7 @@ priv fn session_route(mut s: Server,mut db: store.Store,r: Request) -> Response 
         if parts.len()==5 && parts[4]=="cancel" && r.method=="POST" { return coordinate(mut s,mut db,id,"task_cancel",a,"",false)? }
         return missing()
     }
-    if parts.len()>=3 && (parts[2]=="permission" || parts[2]=="question") { return human(mut s,mut db,id,r,parts)? }
+    if parts.len()>=3 && parts[2]=="permission" { return human(mut s,mut db,id,r,parts)? }
     if parts.len()==4 && parts[2]=="mcp" && r.method=="PATCH" { return mcp_route(mut s,mut db,r,id,parts[3])? }
     match route {
         "GET " => return data(session_json(mut db,info)?),

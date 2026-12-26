@@ -12,10 +12,10 @@ priv fn query_url(base: str, query: str, more: str) -> str {
     "$base?q=$q$more"
 }
 
-priv fn search_web(query: str, max: u64, timeout: u64) -> Search needs { WebNeeds } {
+priv fn search_web(query: str, max: u64, timeout: u64) -> Search needs { WebTransport } {
     let failed = false
     let why: str = "DuckDuckGo returned no parseable results"
-    match (try get_page(query_url("https://html.duckduckgo.com/html/", query, ""), timeout)) {
+    match (try WebTransport.get_page(query_url("https://html.duckduckgo.com/html/", query, ""), timeout)) {
         .Ok(page) => {
             let text = page.text()
             if page.status == 202 || is_challenge(text) {
@@ -32,7 +32,7 @@ priv fn search_web(query: str, max: u64, timeout: u64) -> Search needs { WebNeed
         },
     }
     let feed = try {
-        let text = get_page(query_url("https://www.bing.com/search", query, "&format=rss"), timeout)?.text()
+        let text = WebTransport.get_page(query_url("https://www.bing.com/search", query, "&format=rss"), timeout)?.text()
         if !text.contains("<rss") { fail WebError { message: "the response is not an RSS feed" } }
         text
     }
@@ -113,7 +113,7 @@ priv fn clean_hits(found: Vec<Hit>, max: u64) -> Vec<Hit> {
     out
 }
 
-pub fn web_search(args: std.json.Value) -> ToolResult needs { WebNeeds } fails { BadArgs } {
+pub fn web_search(args: std.json.Value) -> ToolResult needs { WebTransport } fails { BadArgs } {
     let query = filled_arg(args, "query")?
     let max = int_arg(args, "max_results", 1, 50)? ?? 10
     let timeout = int_arg(args, "timeout_s", 1, 180)? ?? 30

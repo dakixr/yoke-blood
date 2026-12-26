@@ -1,7 +1,7 @@
 /// `read`, `write` and `edit`.
 namespace yoke
 
-priv const READ_LINES: u64 = 150
+priv const READ_LINES: u64 = 400
 priv const MAX_LINES: u64 = 2000
 priv const MAX_BYTES: u64 = 51_200
 
@@ -69,7 +69,7 @@ pub fn read_file(w: Workspace, args: std.json.Value) -> str needs { std.sys.Fs }
     let content = if kept == 0 && to > from && lines == 0 {
         let end = text.find_from("\n", from) ?? text.len()
         let quoted = path.replace("'", "'\"'\"'")
-        "[Line $offset is ${format_size(end - from)}, exceeds ${format_size(MAX_BYTES)} limit. Use bash: sed -n '${offset}p' '$quoted' | head -c $MAX_BYTES]"
+        "[Line $offset is ${format_size(end - from)}, exceeds ${format_size(MAX_BYTES)} limit. Use command_exec: sed -n '${offset}p' '$quoted' | head -c $MAX_BYTES]"
     } else if from + kept < to {
         next = .Some(last + 1)
         let why = if by_lines { "" } else { " (${format_size(MAX_BYTES)} limit)" }
@@ -180,8 +180,7 @@ pub fn edit_file(w: Workspace, args: std.json.Value) -> str needs { std.sys.Fs }
         return delete_file(shown, path)
     }
     if single && edits.len() > 0 { fail BadArgs { message: "Use either oldText/newText or edits, not both." } }
-    if !single && edits.len() == 0 { fail BadArgs { message: "Provide newText, oldText/newText, or edits." } }
-    if edits.len() == 0 && old.is_none() { return replace_file(w, shown, path, new ?? "") }
+    if !single && edits.len() == 0 { fail BadArgs { message: "Provide oldText/newText or edits." } }
     if single { edits.push(parse_edit(args)?) }
     let text = match read_text(shown, path) {
         .Ok(t) => t,
@@ -276,21 +275,4 @@ priv fn delete_file(shown: str, path: str) -> str needs { std.sys.Fs } {
         std.sys.Fs.remove(path)?
         ok().bool("deleted", true).num("bytes_removed", size.to_i64()).done()
     } catch { std.sys.IoError { kind, .. } => path_error(shown, "$kind: $shown") }
-}
-
-priv fn replace_file(w: Workspace, shown: str, path: str, content: str) -> str needs { std.sys.Fs } {
-    let existed = exists(path)
-    if existed && !is_file(path) { return path_error(shown, "Path is not a regular file: $shown") }
-    if make_parent(w, path) is .Some(e) { return path_error(shown, e) }
-    let text = content.clone()
-    let normalized = false
-    if path.ends_with(".json") {
-        let pretty = try { "${std.json.format_pretty(content)?}\n" } catch { std.json.Bad { .. } => content.clone() }
-        normalized = pretty != content
-        text = pretty
-    }
-    if save(path, text) is .Some(e) { return path_error(shown, e) }
-    let o = ok().num("bytes_written", text.len().to_i64()).bool("created", !existed).num("edits_applied", 1)
-    if normalized { o = o.bool("json_normalized", true) }
-    o.done()
 }

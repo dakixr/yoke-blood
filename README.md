@@ -54,7 +54,7 @@ It starts with its own conversation. Concurrent writers share files, so give
 each writer distinct paths or specify a different checkout with `directory`.
 
 The `session.cooperate` capability enables `orchestrator_capabilities`,
-`session_create`, `delegate_task`, `task_status`, `task_cancel`, `task_question`,
+`session_create`, `delegate_task`, `task_status`, `task_cancel`,
 `thread_list`, `thread_send` and `thread_read`. Use `BYOKE_SESSION_ID` in commands.
 Agents receive compact result references and fetch the exact answer when needed.
 An agent-started delegate can wake its parent. A manually started task waits
@@ -274,7 +274,7 @@ byoke skills init repo-style
 Tool policy and skill scaffolding default to the workspace. Use `--global`
 for personal settings and `--root DIR` to select a workspace. Exact tool
 rules override capability rules. Workspace skills take precedence over
-personal skills and the built-in `create-skill`, `inline-html` and `yoke-sessions` skills.
+personal skills and the built-in `create-skill` and `inline-html` skills.
 
 ## Differences from Yoke
 

@@ -33,7 +33,7 @@ priv fn initial_queue() -> std.sync.Mutex<Vec<yoke.Message>> {
 
 test "steering, externally registered tools and a cancelled next turn" {
     provide { std.sys.Host } {
-        provide { std.sys.FsSys, std.tasks.PoolTasks, http.DnsLookup, ossl.Live(true), proc.Live, Script, Queue } {
+        provide { std.os.Libc, std.sys.FsSys, std.tasks.PoolTasks, http.DnsLookup, ossl.Live(true), daemon.WebLive(true), proc.Live, Script, Queue } {
             let s = yoke.Session {
                 provider: yoke.Provider { name: "test", base_url: "", api_key: "", model: "test", effort: .None,
                     max_tokens: 100, session_id: "one", max_retries: 0 },
@@ -45,6 +45,49 @@ test "steering, externally registered tools and a cancelled next turn" {
             assert s.messages.len() == 5 && s.messages[1].content == "steer"
             assert (try yoke.run_bound(mut s, "stop", { _ => () })) is .Err(.Cancelled)
             assert s.messages.len() == 7 && s.messages[6].content == yoke.INTERRUPTED
+        }
+    }
+}
+
+priv layer BatchScript: yoke.Model {
+    fn start_turn() {}
+    fn keep_alive() {}
+    fn request(messages: Vec<yoke.Message>, _tools: str, _emit: yoke.Delta -> ()) -> yoke.Reply fails { yoke.ProviderError } {
+        if messages[messages.len() - 1].role == .Tool {
+            return yoke.Reply { message: yoke.Message { role: .Assistant, content: "ok" }, usage: yoke.Usage {} }
+        }
+        let calls: Vec<yoke.ToolCall> = [
+            yoke.ToolCall { id: "c1", name: "read", arguments: r#"{"path":"allowed.txt"}"# },
+            yoke.ToolCall { id: "c2", name: "read", arguments: r#"{"path":"blocked.txt"}"# },
+        ]
+        yoke.Reply { message: yoke.Message { role: .Assistant, calls }, usage: yoke.Usage {} }
+    }
+}
+
+priv layer BlockSecret: yoke.Extensions {
+    fn blocked(call: yoke.ToolCall) -> Option<str> {
+        if call.arguments.contains("blocked.txt") { .Some("Denied by policy") } else { .None }
+    }
+    fn invoke(call: yoke.ToolCall) -> yoke.ToolResult { yoke.ToolResult.of(yoke.failure(call.name).done()) }
+    fn drain() -> Vec<yoke.Message> { [] }
+}
+
+test "parallel tool batches enforce Extensions.blocked on every call" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, std.sys.MemFs, std.tasks.PoolTasks, http.DnsLookup, ossl.Live(true), daemon.WebLive(true), proc.Live, BatchScript, BlockSecret } {
+            std.sys.Fs.make_dir_all("/w")?
+            std.sys.write_text("/w/allowed.txt", "hello")?
+            std.sys.write_text("/w/blocked.txt", "secret")?
+            let s = yoke.Session {
+                provider: yoke.Provider { name: "test", base_url: "", api_key: "", model: "test", effort: .None,
+                    max_tokens: 100, session_id: "batch", max_retries: 0 },
+                workspace: yoke.Workspace { root: "/w", home: "/w", shell: "/bin/sh" },
+                tools: yoke.json_list([yoke.TOOL_READ.clone()]),
+                preamble: [], messages: [],
+            }
+            assert yoke.run_interactive(mut s, "read both", { _ => () })? == "ok"
+            assert s.messages[2].content.contains("\"content\":\"hello\"")
+            assert s.messages[3].content.contains("Denied by policy") && !s.messages[3].content.contains("secret")
         }
     }
 }

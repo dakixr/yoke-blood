@@ -2,18 +2,18 @@ namespace yoke
 
 priv fn names(s: ToolSet) -> Vec<str> { tool_names(json_list(s.definitions)) }
 
-priv fn context(model: str) -> ToolContext { ToolContext { model: model.clone() } }
+priv fn context(patches: bool = false) -> ToolContext { ToolContext { patches } }
 
 test "all built-in capabilities start allowed, and later files win" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/h")?
         let base = load_config([])?
-        assert names(choose_tools(base.clone(), context("deepseek"))).contains("command_exec")
+        assert names(choose_tools(base.clone(), context())).contains("command_exec")
         assert base.allows("shell", "command_exec") && base.allows("mcp", "mcp_call")
         std.sys.write_text("/h/global.json", r#"{"capabilities":{"shell":"deny","web.fetch":"deny"},"tools":{"write":"deny"}}"#)?
         std.sys.write_text("/h/repo.json", r#"{"capabilities":{"web.fetch":"allow"},"default_model":"ZAI:glm","default_reasoning_effort":"MAX"}"#)?
         let c = load_config(["/h/global.json", "/h/none.json", "/h/repo.json"])?
-        let got = names(choose_tools(c, context("deepseek")))
+        let got = names(choose_tools(c, context()))
         assert !got.contains("command_exec") && got.contains("web_fetch") && got.contains("edit") && !got.contains("write")
         assert c.default_model == .Some("zai:glm") && c.default_effort == .Some("max")
     }
@@ -33,11 +33,11 @@ test "a broken config file is an error, never a more open policy" {
     }
 }
 
-test "GPT models get apply_patch with its instructions" {
-    let s = choose_tools(Config.default(), context("gpt-6.1-sol"))
+test "patch-mode models get apply_patch with its instructions" {
+    let s = choose_tools(Config.default(), context(true))
     assert names(s).contains("apply_patch") && !names(s).contains("edit") && s.messages.len() == 1
-    assert choose_tools(Config.default(), context("glm-5.4")).messages.len() == 0
-    assert !names(choose_tools(Config.default(), ToolContext { model: "x", images: false })).contains("view_img")
+    assert choose_tools(Config.default(), context(false)).messages.len() == 0
+    assert !names(choose_tools(Config.default(), ToolContext { images: false })).contains("view_img")
 }
 
 test "a model without image input gets a note for each image" {
@@ -122,18 +122,18 @@ test "the image tool keeps legacy restrictions and accepts the new name" {
     provide { std.sys.MemFs } {
         std.sys.write_text("/global", r#"{"tools":{"attach_image":"deny"}}"#)?
         std.sys.write_text("/repo", r#"{"tools":{"view_img":"allow"}}"#)?
-        assert !names(choose_tools(load_config(["/global"])?, context("x"))).contains("view_img")
-        let got = names(choose_tools(load_config(["/global", "/repo"])?, context("x")))
+        assert !names(choose_tools(load_config(["/global"])?, context())).contains("view_img")
+        let got = names(choose_tools(load_config(["/global", "/repo"])?, context()))
         assert got.contains("view_img") && !got.contains("attach_image") && !got.contains("extract_file_context")
     }
 }
 
 test "local media requires model support and respects policy" {
     let c = Config.default()
-    let astra = ToolContext { model: ASTRA.clone(), media: true }
+    let astra = ToolContext { patches: true, media: true }
     let tools = names(choose_tools(c, astra))
     assert tools.contains("view_video") && tools.contains("listen_audio")
-    let other = names(choose_tools(c, context("gpt-6.2-sol")))
+    let other = names(choose_tools(c, context(true)))
     assert !other.contains("listen_audio") && !other.contains("view_video")
     c.capabilities.insert("video.view", false)
     c.tools.insert("listen_audio", false)
@@ -143,20 +143,38 @@ test "local media requires model support and respects policy" {
 
 test "audio duration counts at ten tokens a second without counting the data URL" {
     let m = Message { role: .Tool, content: "ok", call_id: "one" }
-    let plain = estimate([m.clone()], ASTRA)
+    let with_audio = Provider { name: "test", base_url: "", api_key: "", model: "m", effort: .None, max_tokens: 100, session_id: "s", max_retries: 0, audio: true }
+    let without_audio = Provider { name: "test", base_url: "", api_key: "", model: "m", effort: .None, max_tokens: 100, session_id: "s", max_retries: 0, audio: false }
+    let plain = estimate([m.clone()], with_audio)
     m.media.push(MediaPart {url:"data:audio/mpeg;base64,AAAA", at_ms:0, duration_ms:30000})
-    assert estimate([m.clone()], ASTRA) == plain + 300
-    assert estimate([m.clone()], "gpt-6.2-sol") == plain
+    assert estimate([m.clone()], with_audio) == plain + 300
+    assert estimate([m.clone()], without_audio) == plain
     assert !m.to_chat_json().contains("base64")
 }
 
 test "the daemon advertises coordination only when allowed" {
     let c=Config.default()
-    let x=ToolContext {model:"gpt",cooperation:true}
+    let x=ToolContext {patches:true,cooperation:true}
     let all=names(choose_tools(c,x))
     assert all.contains("delegate_task") && all.contains("thread_send") && all.contains("html_render")
     c.capabilities.insert("session.cooperate",false)
     let restricted=names(choose_tools(c,x))
     assert !restricted.contains("delegate_task") && !restricted.contains("thread_read")
-    assert !names(choose_tools(Config.default(),context("gpt"))).contains("delegate_task")
+    assert !names(choose_tools(Config.default(),context(true))).contains("delegate_task")
+}
+
+test "read defaults to 400 lines and edit rejects full-file overwrites" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        let lines: Vec<str> = []
+        for i in 1..451 { lines.push("line $i") }
+        std.sys.write_text("/w/big.txt", std.text.join(lines, "\n"))?
+        std.sys.write_text("/w/data.json", "{\"a\":1}")?
+        let w = Workspace { root: "/w", home: "/w", shell: "/bin/sh" }
+        let read_out = read_file(w, std.json.Value.parse("{\"path\":\"big.txt\"}")?)?
+        assert read_out.contains("\"limit\":400") && read_out.contains("\"next_offset\":401")
+        let bad_edit = try edit_file(w, std.json.Value.parse("{\"path\":\"data.json\",\"newText\":\"{\\\"a\\\":2}\"}")?)
+        assert bad_edit is .Err(_)
+        assert (std.sys.Fs.read_text("/w/data.json") ?? "") == "{\"a\":1}"
+    }
 }

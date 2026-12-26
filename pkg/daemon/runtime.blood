@@ -326,8 +326,8 @@ priv fn worker_bytes(mut s: Server,mut db: store.Store,fd: i32,id: str,buf: [u8]
             if Net.send(fd,"${reply.body}\n",0)!=0 { stop_turn(mut s,mut db,id,"coordination_failed")? }
             continue
         }
-        if kind=="question" || kind=="permission" {
-            if t.reason!="" { let _ = Net.send(fd,"{}\n",0) } else { ask(mut s,mut db,id,kind,v)? }
+        if kind=="permission" {
+            if t.reason!="" { let _ = Net.send(fd,"{}\n",0) } else { ask(mut s,mut db,id,v)? }
             continue
         }
         if t.reason!="" || !kind.starts_with("session.") { continue }
@@ -336,10 +336,12 @@ priv fn worker_bytes(mut s: Server,mut db: store.Store,fd: i32,id: str,buf: [u8]
             let usage = v.get_view("usage") ?? continue
             let input = std.num.min(yoke.opt_u64(usage,"input_tokens") ?? 0,1_000_000_000)
             let output = std.num.min(yoke.opt_u64(usage,"output_tokens") ?? 0,1_000_000_000)
-            let window = std.num.max(1,db.info(id)?.context_window ?? 400000)
+            let info = db.info(id)?
+            let window = std.num.max(1,info.context_window ?? 400000)
+            let input_budget = session_budget(s.home,info).input
             let iteration=yoke.opt_u64(v,"iteration") ?? 1
             t.usage = identity(t).str("last_model_request_at",store.now()).str("reason","provider_response").raw("input_tokens","$input").raw("provider_reported_input_tokens","$input")
-                .raw("compaction_input_tokens","${yoke.budget(window).input*95/100}").raw("max_total_tokens","$window").raw("usage_percent","${input*100/window}").str("accounting_source","provider")
+                .raw("compaction_input_tokens","${input_budget*95/100}").raw("max_total_tokens","$window").raw("usage_percent","${input*100/window}").str("accounting_source","provider")
                 .raw("iteration","$iteration").raw("output_tokens","$output").raw("provider_reported_total_tokens","${input+output}").done()
             t.activity = "Thinking"
             transition(mut s,mut db,id,t.clone())?
