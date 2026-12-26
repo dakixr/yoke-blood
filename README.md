@@ -41,8 +41,9 @@ configuration and `YOKE_CODEX_*` environment settings, including proxy routes.
 
 ## Working across sessions
 
-The web header opens **Delegates** and **Inbox**. The terminal has the same
-task controls. A delegate gets the task text, workspace and model selection.
+In the web UI, **Delegates** in the session header lists this session's tasks with
+their progress and results. Delegates never appear as sessions in the sidebar.
+The terminal has the same controls, and also starts tasks and shows the inbox. A delegate gets the task text, workspace and model selection.
 It starts with its own conversation. Concurrent writers share files, so give
 each writer distinct paths or specify a different checkout with `directory`.
 

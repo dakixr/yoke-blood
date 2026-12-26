@@ -10,6 +10,8 @@ pub struct ListQuery {
     pinned: Option<bool> = .None
     archived: Option<bool> = .None
     origin: Option<str> = .None
+    /// Leaves out the sessions that delegated tasks run in.
+    skip_delegates: bool = false
     order: Order = .Updated
     oldest_first: bool = false
     /// Puts pinned sessions before the others. Search results come best match first instead.
@@ -45,6 +47,7 @@ priv fn conditions(q: ListQuery) -> (Vec<str>, Vec<bsqlite.OwnedVal>) {
         where.push("origin = ?")
         values.push(text(o))
     }
+    if q.skip_delegates { where.push("origin != 'delegate'") }
     (where, values)
 }
 

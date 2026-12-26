@@ -12,17 +12,25 @@ priv struct Trace {
     iteration: u64
     sequence: u64
     before: str
+    /// The daemon still holds this command's output.
+    live: bool = false
     after: str = "[]"
+}
+
+priv fn elapsed(t: Trace) -> str {
+    let from=store.parse_time(t.started) ?? return "null"
+    let to=store.parse_time(t.ended) ?? return "null"
+    if to.ns<from.ns { "null" } else { "${(to.ns-from.ns)/1_000_000}" }
 }
 
 priv fn trace_json(t: Trace,detail: bool) -> str {
     let v = std.json.Value.parse(t.call.arguments) ?? .Null
     let args = yoke.Obj.new().str("raw",t.call.arguments).raw("executed",if v.is_object() { v.encode() } else { "null" }).done()
-    let time = yoke.Obj.new().str("started",t.started).raw("ended",nullable(t.ended)).raw("durationMs","null").done()
+    let time = yoke.Obj.new().str("started",t.started).raw("ended",nullable(t.ended)).raw("durationMs",elapsed(t)).done()
     yoke.Obj.new().str("id",t.call.id).str("toolName",t.call.name).str("status",t.status)
         .raw("turnID","${t.turn}").raw("iteration","${t.iteration}").raw("sequence","${t.sequence}")
         .raw("arguments",args).raw("time",time).raw("result",t.result).raw("resultProjection",if detail { nullable(t.projection) } else { "null" })
-        .raw("output",t.output).raw("context",t.before).raw("afterContext",t.after).str("retention","session").done()
+        .raw("output",t.output).raw("context",t.before).raw("afterContext",t.after).str("retention",if t.live { "runtime" } else { "session" }).done()
 }
 
 priv fn traces(s: Server,session: store.Session,r: Request,parts: Vec<str>) -> Response fails { store.Error } {
@@ -66,6 +74,7 @@ priv fn traces(s: Server,session: store.Session,r: Request,parts: Vec<str>) -> R
         for j in 0..calls.len() {
             if calls[j].call.id!=c.call { continue }
             if parts.len()==5 && parts[3]==c.call && parts[4]=="output" { return output_page(c,r) }
+            calls[j].live=true
             calls[j].output=yoke.Obj.new().raw("retainedChars","${c.retained}").bool("truncated",c.dropped>0).raw("latestSeq","${c.latest}").done()
         }
     }

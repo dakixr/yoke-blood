@@ -4,6 +4,52 @@ priv fn content(text: str) -> str {
     if text=="" { return "[]" }
     yoke.json_list([yoke.Obj.new().str("type","text").str("text",text).done()])
 }
+priv fn stored_parts(e: store.Entry) -> std.json.Value {
+    let v=std.json.Value.parse(e.message ?? "{}") ?? return .Null
+    v.get("content") ?? .Null
+}
+/// The text of a message, then its images by position. The pixels have their own route.
+priv fn parts_content(e: store.Entry,text: str,files: std.json.Value) -> str {
+    let parts=stored_parts(e)
+    if !parts.is_array() { return content(text) }
+    let names: Vec<str> = []
+    for i in 0..files.len() {
+        let file=files.at_view(i) ?? continue
+        if field(file,"mime").starts_with("image/") { names.push(field(file,"name")) }
+    }
+    let items: Vec<str> = []
+    let images: u64=0
+    for i in 0..parts.len() {
+        let part=parts.at_view(i) ?? continue
+        if field(part,"type")=="text" && field(part,"text")!="" {
+            items.push(yoke.Obj.new().str("type","text").str("text",field(part,"text")).done())
+        }
+        if part.get_view("image_url").is_none() { continue }
+        items.push(yoke.Obj.new().str("type","image").str("name",names.get_cloned(images) ?? "Image ${images+1}").raw("previewIndex","$i").done())
+        images+=1
+    }
+    yoke.json_list(items)
+}
+priv fn message_image(session: store.Session,r: Request,entry: str,index: str) -> Response needs { Net } {
+    let at=std.num.parse_u64(index) ?? return bad()
+    for e in session.tree.branch() {
+        if e.id!=entry { continue }
+        let part=stored_parts(e).at(at) ?? break
+        let url=field(part.get("image_url") ?? break,"url")
+        let comma=url.find(",") ?? break
+        if !url.starts_with("data:image/") || !url[0..comma].ends_with(";base64") { break }
+        let bytes=std.enc.base64_decode_vec(url[comma+1..],.Standard) ?? break
+        return send_image(r.fd,url[5..comma-7].clone(),bytes.view_of())
+    }
+    problem(404,"image_not_found","Message image was not found.")
+}
+/// Only formats that cannot run code are shown inline.
+priv fn send_image(fd: i32,mime: str,bytes: [u8]) -> Response needs { Net } {
+    if !["image/png","image/jpeg","image/gif","image/webp","image/bmp"].any({ m => m==mime }) { return problem(404,"image_not_found","This image cannot be previewed.") }
+    let head="HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ${bytes.len}\r\n\r\n"
+    if Net.send(fd,head,0)!=0 || Net.send(fd,bytes,1)!=0 { Net.close(fd) }
+    Response {status:0}
+}
 priv fn phase(e: store.Entry) -> str {
     let v = std.json.Value.parse(e.message ?? "{}") ?? return "null"
     opt(yoke.opt_str(v,"phase"))
@@ -14,7 +60,7 @@ priv fn projected(e: store.Entry) -> str fails { store.Error } {
     let input = opt(yoke.opt_str(meta,"input_id"))
     let text = e.text()?
     match e.kind {
-        .User => o.str("type","user").raw("inputID",input).raw("content",content(text)).done(),
+        .User => o.str("type","user").raw("inputID",input).raw("notification",if text.starts_with("[Internal coordination update]") { q("delegate_completion") } else { "null" }).raw("content",parts_content(e,text,meta.get("attachments") ?? .Null)).done(),
         .Assistant | .AssistantToolCalls => {
             let m = store.parse_message(e.message ?? "{}")?
             let calls = m.calls.map({ c => yoke.Obj.new().str("id",c.id).str("name",c.name).str("arguments",c.arguments).done() })
@@ -99,6 +145,7 @@ priv fn tree_page(session: store.Session,r: Request) -> Response fails { store.E
 priv fn inspect(mut s: Server,mut db: store.Store,id: str,r: Request,route: str,parts: Vec<str>) -> Response needs { Needs } fails { store.Error } {
     let session = db.load(id)?
     if r.method=="GET" && parts.len()>=3 && parts[2]=="tool-call" { return traces(s,session,r,parts)? }
+    if r.method=="GET" && parts.len()==6 && parts[2]=="message" && parts[4]=="image" { return message_image(session,r,parts[3],parts[5]) }
     if r.method=="GET" && parts.len()>=3 && parts[2]=="message" { return messages(session,r,parts,db.event_seq(id)?)? }
     match route {
         "GET context" => return context(session,r)?,

@@ -40,6 +40,13 @@ pub fn load_config(files: Vec<str>) -> Config needs { std.sys.Fs } fails { Confi
     config
 }
 
+/// What is wrong with the text of a configuration file, or nothing.
+pub fn check_config(text: str) -> str {
+    let config = Config.default()
+    merge_config(mut config, text) catch { ConfigError { message } => return message }
+    ""
+}
+
 priv fn merge_config(mut config: Config, text: str) fails { ConfigError } {
     let v = std.json.Value.parse(text) ?? fail ConfigError { message: "Invalid JSON syntax." }
     if !(v is .Object { .. }) { fail ConfigError { message: "Input should be an object." } }

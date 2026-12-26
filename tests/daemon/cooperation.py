@@ -107,21 +107,27 @@ def tasks(binary):
         peer = "session/" + child["childSessionID"] + "/"
         api(peer + "wait?timeoutMs=5000", {})
         api(base + "wait?timeoutMs=5000", {})
-        assert api(task)["summary"] == "exact child answer"
+        detail = api(task)
+        assert detail["summary"] == "exact child answer" and detail["workState"] == "result_available"
         assert api(peer + "task")["parentSessionID"] == "root"
         assert api(peer.rstrip("/"))["parentTitle"] == "Root"
         assert api("session/root")["activeDelegates"] == 0
         assert "summary" not in api(base + "task")["tasks"][0]
-        page = api(base + "task?status=finished&limit=1")
+        page = api(base + "task?view=panel&status=finished&limit=1")
         row = page["tasks"][0]
         assert (page["active"], page["finished"], page["total"]) == (0, 1, 1)
-        assert row["preview"] == "exact child answer" and row["role"] == "general"
-        assert row["completedAt"] >= row["createdAt"] and page["nextCursor"] is None
-        assert api(base + "task?status=active")["tasks"] == []
-        assert api(base + "task?status=bad", status=422) is None
+        assert row["summary"] == "exact child answer" and row["role"] == "general"
+        assert row["completedAt"] >= row["startedAt"] and page["nextCursor"] is None
+        assert (row["parentSessionID"], row["status"]) == ("root", "completed")
+        assert api(base + "task?view=panel")["tasks"] == []
+        assert api(base + "task?view=panel&status=bad", status=422) is None
+        full = api(base + "task?view=full")
+        assert full["activeTasks"] == [] and full["tasks"][0]["taskID"] == child["taskID"]
         assert api(task)["completedAt"] == row["completedAt"]
-        up = api(peer + "task?status=all")
-        assert up["parent"]["taskID"] == child["taskID"] and up["parentTitle"] == "Root"
+        up = api(peer + "task?view=compact")
+        assert up["parent"]["taskID"] == child["taskID"] and up["parent"]["parentSessionTitle"] == "Root"
+        listed = lambda query: {row["id"] for row in api("session" + query)}
+        assert child["childSessionID"] in listed("") - listed("?delegates=false")
         assert len(requests()) == 1
         assert not api(base + "message")
         turn(api, "continue")
@@ -160,10 +166,10 @@ def paging(binary):
         db.commit()
         seen, cursor = [], ""
         while cursor is not None:
-            page = api(base + "task?status=finished&limit=2" + (f"&cursor={cursor}" if cursor else ""))
+            page = api(base + "task?view=panel&status=finished&limit=2" + (f"&cursor={cursor}" if cursor else ""))
             assert page["finished"] == 5 and len(page["tasks"]) <= 2
             seen += [t["taskID"] for t in page["tasks"]]
-            assert all(t["preview"].endswith("…") and t["completedAt"] is None for t in page["tasks"])
+            assert all(t["summary"].endswith("…") and t["completedAt"] is None for t in page["tasks"])
             cursor = page["nextCursor"]
         assert seen == ["t4", "t3", "t2", "t1", "t0"]
         print("task pages passed")
@@ -189,8 +195,8 @@ def upgrade(binary):
         db.close()
         for _ in range(2):
             with start(binary, home) as (_, record):
-                page = call(record, "session/root/task?status=all")[1]["data"]
-                assert [(t["preview"], t["role"]) for t in page["tasks"]] == [("kept", "general")]
+                page = call(record, "session/root/task?view=panel&status=all")[1]["data"]
+                assert [(t["summary"], t["role"]) for t in page["tasks"]] == [("kept", "general")]
         with sqlite3.connect(path) as db:
             assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         print("0.7 task table upgrade passed")

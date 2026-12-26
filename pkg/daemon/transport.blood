@@ -2,6 +2,7 @@ namespace daemon
 
 pub shareable extern service Net {
     priv fn browser(url: [u8]) -> i32 = "yb_browser";
+    priv fn document(path: [u8]) -> i32 = "yb_document";
     priv fn emit(data: [u8]) = "yb_emit";
     priv fn control(id: i32,data: [u8]) -> i32 = "yb_control";
     priv fn instruction(mut buf: [u8]) -> i32 = "yb_instruction";

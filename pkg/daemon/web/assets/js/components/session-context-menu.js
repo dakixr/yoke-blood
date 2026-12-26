@@ -1,0 +1,122 @@
+import { html, useEffect, useRef } from "../../vendor/htm-preact.js";
+import { controller } from "../state/controller.js";
+import { copyText } from "../lib/clipboard.js";
+import { canSettleSession, sessionBusy } from "./session-eligibility.js";
+import { useStore } from "../state/hooks.js";
+
+const MENU_WIDTH = 208;
+
+export function SessionContextMenu({ session, location, runtime, capabilities, position, onClose }) {
+  const menuRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const connected = useStore((state) => state.connection.current);
+  const unread = useStore((state) => Boolean(state.ui.doneUnreviewed[session.id]));
+  const delegation = useStore((state) => state.delegation[session.id]);
+  const busy = sessionBusy(runtime, delegation);
+  const settleDisabled = !connected || !canSettleSession(session, runtime, delegation);
+  const directory = session.location?.directory || "";
+  const branch = location?.git?.branch || null;
+  const left = Math.max(8, Math.min(position.x, window.innerWidth - MENU_WIDTH - 8));
+  const top = Math.max(8, Math.min(position.y, window.innerHeight - 360));
+
+  useEffect(() => {
+    const closeOutside = (event) => {
+      if (!menuRef.current?.contains(event.target)) onCloseRef.current();
+    };
+    const closeOnKey = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    const close = () => onCloseRef.current();
+    document.addEventListener("pointerdown", closeOutside, true);
+    document.addEventListener("keydown", closeOnKey, true);
+    window.addEventListener("resize", close);
+    window.addEventListener("scroll", close, true);
+    queueMicrotask(() => menuRef.current?.querySelector("button:not(:disabled)")?.focus());
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside, true);
+      document.removeEventListener("keydown", closeOnKey, true);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, []);
+
+  const run = async (action, { keepOpen = false } = {}) => {
+    if (!keepOpen) onClose();
+    try {
+      await action();
+    } catch (error) {
+      controller.notice(error?.message || String(error));
+    }
+  };
+  const rename = () => {
+    const title = window.prompt("Session title", session.title || "");
+    if (title === null) return;
+    void run(() => controller.patchSession(session.id, { title }));
+  };
+  const regenerate = async () => {
+    const lifecycleEpoch = controller.lifecycleEpoch;
+    onClose();
+    controller.pendingNotice("Regenerating title…");
+    try {
+      const updated = await controller.regenerateTitle(session.id);
+      if (updated) controller.notice(`Title updated to “${updated.title}”.`);
+    } catch (error) {
+      if (controller.ownsLifecycle(lifecycleEpoch)) controller.notice(error?.message || String(error));
+    }
+  };
+  const copy = (value, label) => void run(async () => {
+    await copyText(value);
+    controller.notice(`${label} copied.`);
+  });
+
+  return html`
+    <div
+      ref=${menuRef}
+      class="session-context-menu"
+      role="menu"
+      aria-label="Session actions"
+      style=${`left:${left}px;top:${top}px;width:${MENU_WIDTH}px`}
+      onContextMenu=${(event) => event.preventDefault()}
+    >
+      <button role="menuitem" onClick=${() => void run(() => Promise.resolve(controller.createDraft({ location: directory })))}>
+        <span>New session here</span>
+      </button>
+      <button role="menuitem" onClick=${() => void run(() => controller.patchSession(session.id, { pinned: !session.pinned }))}>
+        <span>${session.pinned ? "Unpin session" : "Pin session"}</span>
+      </button>
+      <button role="menuitem" disabled=${unread || Boolean(busy)} onClick=${() => void run(() => controller.markSessionUnread(session.id))}>
+        <span>Mark as unread</span>
+      </button>
+      ${capabilities?.features?.sessionArchive ? html`
+        <button role="menuitem" disabled=${settleDisabled} onClick=${() => void run(() => controller.patchSession(session.id, { archived: !session.archivedAt }))}>
+          <span>${session.archivedAt ? "Unsettle session" : "Settle session"}</span>
+        </button>
+      ` : null}
+      <div class="context-menu-separator" role="separator"></div>
+      <button role="menuitem" onClick=${rename}>
+        <span>Rename session</span>
+      </button>
+      ${capabilities?.features?.sessionTitleRegeneration ? html`
+        <button role="menuitem" onClick=${() => void regenerate()}>
+          <span>Regenerate title</span>
+        </button>
+      ` : null}
+      <div class="context-menu-separator" role="separator"></div>
+      <button role="menuitem" onClick=${() => copy(directory, "Path")}>
+        <span>Copy path</span>
+      </button>
+      ${branch ? html`
+        <button role="menuitem" onClick=${() => copy(branch, "Branch")}>
+          <span>Copy branch</span>
+        </button>
+      ` : null}
+      <button role="menuitem" onClick=${() => copy(session.id, "Session ID")}>
+        <span>Copy session ID</span>
+      </button>
+    </div>
+  `;
+}

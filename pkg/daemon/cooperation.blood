@@ -11,12 +11,21 @@ priv fn task_json(s: Server,mut db: store.Store,t: store.TaskRecord,detail: bool
     o.done()
 }
 
-/// Extends the model's view of a task for the web dialog.
-priv fn task_view(s: Server,mut db: store.Store,t: store.TaskView) -> str needs { Needs } fails { store.Error } {
-    let base=task_json(s,mut db,t.record,false)?
-    let extra=yoke.Obj.new().str("role",t.role).raw("completedAt",nullable(t.completed))
-        .str("progress",runtime(s,t.record.child).activity).str("preview",clip(t.record.summary)).done()
-    "${base[0..base.len()-1]},${extra[1..]}"
+/// A task as the web UI shows it.
+priv fn task_row(s: Server,mut db: store.Store,t: store.TaskView,full: bool = false) -> yoke.Obj needs { Needs } fails { store.Error } {
+    let r=t.record
+    let child=db.info(r.child)?
+    let live=runtime(s,r.child)
+    let waiting=r.state=="waiting_for_children"
+    let done=!waiting && r.state!="running"
+    let row=yoke.Obj.new().str("taskID",r.id).str("parentSessionID",r.owner).str("childSessionID",r.child)
+        .str("title",child.title ?? r.child).raw("parentSessionTitle",opt(db.info(r.owner)?.title)).raw("childSessionTitle",opt(child.title))
+        .str("role",t.role).str("status",if waiting { "running" } else { r.state.clone() })
+        .str("workState",if done { "result_available" } else if waiting { "waiting_for_children" } else { "working" })
+        .raw("model",selection(child)).str("startedAt",r.created).raw("completedAt",nullable(t.completed))
+        .raw("progress",nullable(if done { "" } else { live.activity.clone() })).str("deliveryState",if r.delivered { "delivered" } else { "pending" })
+        .bool("hasPendingQuestion",live.pending=="question").bool("hasPendingPermission",live.pending=="permission")
+    if full { row } else { row.str("summary",clip(r.summary)) }
 }
 
 /// One line of at most 180 bytes.
@@ -26,25 +35,27 @@ priv fn clip(text: str) -> str {
     if short.len()<line.len() { "$short…" } else { short }
 }
 
-/// `status` selects a page for people. Without it the original compact list is returned.
-priv fn task_page(s: Server,mut db: store.Store,id: str,r: Request) -> Response needs { Needs } fails { store.Error } {
-    let status=param(r,"status")
+/// `view=panel` returns one page with counts for the Delegates dialog. Other views return the
+/// latest 50 tasks and every active one. The model reads the smaller `task_list`.
+priv fn task_view(s: Server,mut db: store.Store,id: str,r: Request) -> Response needs { Needs } fails { store.Error } {
+    let panel=param(r,"view")=="panel"
+    let status=if panel { r.query.lookup("status") ?? "active" } else { "all" }
     if !["active","finished","all"].any({ x => x==status }) { return bad() }
     let before=if param(r,"cursor")=="" { 0 } else { std.num.parse_u64(param(r,"cursor")) ?? return bad() }
-    let page=db.task_page(id,status,before,if r.query.contains("limit") { page_limit(r) } else { 20 })?
+    let page=db.task_page(id,status,before,if r.query.contains("limit") { page_limit(r) } else if panel { 10 } else { 50 })?
     let items: Vec<str> = []
     let last: u64=0
     for t in page.tasks { last=t.position
-        items.push(task_view(s,mut db,t)?) }
-    let parent: str="null"
-    let title: str=""
-    if db.parent_task(id)? is .Some(task) {
-        parent=task_view(s,mut db,task)?
-        title=db.info(task.record.owner)?.title ?? ""
+        items.push(task_row(s,mut db,t)?.done()) }
+    let out=yoke.Obj.new().raw("tasks",yoke.json_list(items))
+        .raw("parent",match db.parent_task(id)? { .Some(t) => task_row(s,mut db,t)?.done(), .None => "null" })
+    if panel {
+        return data(out.raw("active","${page.active}").raw("finished","${page.finished}").raw("total","${page.active+page.finished}")
+            .bool("hasMore",page.more).raw("nextCursor",if page.more { q("$last") } else { "null" }).done())
     }
-    data(yoke.Obj.new().raw("tasks",yoke.json_list(items)).raw("active","${page.active}").raw("finished","${page.finished}")
-        .raw("total","${page.active+page.finished}").raw("nextCursor",if page.more { q("$last") } else { "null" })
-        .raw("parent",parent).raw("parentTitle",nullable(title)).done())
+    let active: Vec<str> = []
+    for t in db.task_page(id,"active",0,200)?.tasks { active.push(task_row(s,mut db,t)?.done()) }
+    data(out.raw("activeTasks",yoke.json_list(active)).done())
 }
 
 priv fn task_list(s: Server,mut db: store.Store,id: str) -> Response needs { Needs } fails { store.Error } {
@@ -258,8 +269,7 @@ priv fn perform_action(mut s: Server,mut db: store.Store,id: str,name: str,a: st
         if agent && task.owner==id { db.ack_task(key)? }
         if agent { return data(task_json(s,mut db,task,true)?) }
         let view=db.parent_task(task.child)? ?? return missing()
-        let body=task_view(s,mut db,view)?
-        return data("${body[0..body.len()-1]},\"summary\":${q(task.summary)}}")
+        return data(task_row(s,mut db,view,true)?.raw("summary",nullable(task.summary)).done())
     }
     if task.owner!=id { return missing() }
     if name=="task_cancel" {

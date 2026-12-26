@@ -52,6 +52,16 @@ priv fn multipart(r: Request,mut db: store.Store) -> Response needs { Needs } fa
     data(yoke.Obj.new().str("id",id).str("uri","yoke-upload://$id").str("name",name).str("mime",mime).raw("size","${body.len}").str("expiresAt",expires).done())
 }
 
+/// Shows an uploaded image before it is part of a message.
+priv fn upload_image(mut db: store.Store,r: Request) -> Response needs { Needs } fails { store.Error } {
+    let parts=r.path.split("/")
+    if parts.len()!=3 || parts[2]!="image" { return missing() }
+    let (u,bytes)=db.upload(parts[1])? ?? return problem(404,"upload_not_found")
+    if u.session_id is .Some(id) { if id!=param(r,"sessionID") { return problem(403,"attachment_session_mismatch") } }
+    if !u.durable && u.expires_at<store.now() { return problem(404,"upload_not_found") }
+    send_image(r.fd,u.mime,bytes.view_of())
+}
+
 priv fn validate_uploads(mut db: store.Store,id: str,items: std.json.Value) -> Response needs { Needs } fails { store.Error } {
     if !items.is_array() { return bad() }
     if items.len()>20 { return problem(400,"too_many_attachments") }

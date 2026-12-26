@@ -16,13 +16,15 @@ def run(binary):
         {"calls": [["html_render", dict(html=html, title="Example", height=222)]]},
         {
             "text": "```mermaid\nflowchart LR\n  A[Prompt] --> B[Model]\n```\n\n"
-            "```mermaid\nnot a diagram\n```"
+            "```mermaid\nnot a diagram\n```\n\nIt costs $5 and $x^2$ matters."
         },
-        {"text": "Child result"},
         {"calls": [["delegate_task", dict(task="Check", title="From chat")]]},
-        {"text": "Second result"},
-        {"text": "Done"},
-        {"text": "Done"},
+        # The delegate and its parent race for the next two.
+        {"text": "Checked"},
+        {"text": "Checked"},
+        {"text": "Checked"},
+        {"text": "slow words that go on ", "chunks": 20, "delay": 0.4},
+        {"text": "After stopping"},
     ]
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         with start(binary, Path(tmp) / "home", replies=replies) as (_, record):
@@ -44,7 +46,7 @@ def run(binary):
             subprocess.run(
                 ["node", Path(__file__).with_suffix(".cjs")],
                 env=dict(os.environ, UI_URL=url),
-                timeout=45,
+                timeout=60,
                 check=True,
             )
             assert not call(record, "session/demo")[1]["data"]["coldCompaction"][

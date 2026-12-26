@@ -25,6 +25,7 @@
 #include <string.h>
 #include <limits.h>
 #include <errno.h>
+#include <strings.h>
 #include <time.h>
 
 struct asset { const char *path, *mime, *data; size_t len; };
@@ -392,6 +393,43 @@ int32_t yb_browser(const char *url,size_t n) {
     int status;
     while(waitpid(pid,&status,0)<0) if(errno!=EINTR) return -1;
     return status;
+}
+
+// Open a document in its default app. 1: missing, 2: a link to another type, -1: no opener.
+int32_t yb_document(const char *path,size_t n) {
+    char name[PATH_MAX],real[PATH_MAX];
+    struct stat st;
+    if(n>=sizeof(name)) return 1;
+    memcpy(name,path,n);
+    name[n]=0;
+    if(!realpath(name,real) || stat(real,&st) || !S_ISREG(st.st_mode)) return 1;
+    const char *want=strrchr(name,'.'),*have=strrchr(real,'.');
+    if(!want || !have || strcasecmp(want,have)) return 2;
+#ifdef __APPLE__
+    const char *program="/usr/bin/open";
+#else
+    const char *program="xdg-open";
+#endif
+    int failed[2];
+    if(pipe(failed)) return -1;
+    fcntl(failed[0],F_SETFD,FD_CLOEXEC); fcntl(failed[1],F_SETFD,FD_CLOEXEC);
+    pid_t pid=fork();
+    if(!pid) {
+        // The opener outlives this call, so it must not become the daemon's child.
+        if(fork()) _exit(0);
+        setsid();
+        execlp(program,program,real,(char*)NULL);
+        ssize_t ignored=write(failed[1],"x",1); (void)ignored;
+        _exit(127);
+    }
+    close(failed[1]);
+    char byte; ssize_t got=0;
+    if(pid>0) {
+        while(waitpid(pid,NULL,0)<0 && errno==EINTR);
+        while((got=read(failed[0],&byte,1))<0 && errno==EINTR);
+    }
+    close(failed[0]);
+    return pid<0 || got ? -1 : 0;
 }
 
 #include <pthread.h>

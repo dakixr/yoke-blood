@@ -1,0 +1,129 @@
+/// The global `config.json`, for the settings dialog.
+namespace daemon
+
+priv const POLICY_KEYS: [str; 4] = ["default_model","default_reasoning_effort","capabilities","tools"]
+
+priv const CAPABILITIES: [(str,str); 14] = [
+    ("file.read","Read text, documents and other files in the workspace."),
+    ("file.write","Create and edit files."),
+    ("file.search","Find files and search their contents."),
+    ("shell","Run shell commands and Python, and manage background processes."),
+    ("image.attach","Let the assistant look at local images."),
+    ("image.generate","Generate images with models that support it."),
+    ("audio.listen","Let the assistant listen to local audio with models that support it."),
+    ("video.view","Let the assistant watch local video with models that support it."),
+    ("web.fetch","Fetch a URL and read its content."),
+    ("web.search","Find web pages and return links and snippets."),
+    ("web.research","Search and read sources to answer a question."),
+    ("mcp","Inspect and call tools on configured MCP servers."),
+    ("session.cooperate","Delegate tasks, start sessions and message other sessions."),
+    ("html","Preview and show interactive HTML in chat."),
+]
+
+priv fn revision(text: Option<str>) -> str {
+    let .Some(body)=text else { return "absent" }
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(body).view_of()))
+}
+
+/// Endpoints stay out of the reply. They are edited in the file and can name private hosts.
+priv fn editable(v: std.json.Value) -> str {
+    let out=yoke.Obj.new()
+    for key in POLICY_KEYS {
+        let empty: str=if key.starts_with("default_") { "null" } else { "{}" }
+        out=out.raw(key,if v.get_view(key) is .Some(item) { if item.is_null() { empty } else { item.encode() } } else { empty })
+    }
+    out.done()
+}
+
+priv fn global_settings(s: Server,r: Request) -> Response needs { Needs } {
+    let path="${s.home}/.byoke/config.json"
+    let exists=std.sys.Fs.exists(path) ?? return problem(503,"settings_read_failed","Could not read $path.")
+    let text: Option<str> = if exists { .Some(std.sys.Fs.read_text(path) ?? return problem(503,"settings_read_failed","Could not read $path.")) } else { .None }
+    let _=yoke.load_config([path.clone()]) catch { yoke.ConfigError {message} => return problem(422,"invalid_global_config","$message Repair the file before saving.") }
+    let current=std.json.Value.parse(text.clone() ?? "{}") ?? return problem(422,"invalid_global_config","Repair $path before saving.")
+    if r.method=="PUT" {
+        if field(r.body,"revision")=="" { return bad() }
+        if field(r.body,"revision")!=revision(text) { return problem(409,"settings_conflict","Global settings changed. Reload them before saving.") }
+        let next=r.body.get("config") ?? return bad()
+        let problem_text=invalid_settings(next)
+        if problem_text!="" { return problem(422,"validation_error",problem_text) }
+        let out=std.json.object()
+        if current is .Object {keys,values} {
+            for i in 0..keys.len() { if !POLICY_KEYS.any({ k => k==keys[i] }) { out.push(keys[i],values[i]) } }
+        }
+        for key in POLICY_KEYS {
+            let item=next.get(key) ?? continue
+            if item.is_null() || (item.is_object() && item.len()==0) { continue }
+            out.push(key,item)
+        }
+        let raw=out.finish().encode()
+        let saved="${std.json.format_pretty(raw) ?? raw}\n"
+        std.sys.Fs.make_dir_all("${s.home}/.byoke") ?? return problem(503,"settings_write_failed","Could not write $path.")
+        std.sys.Fs.write_atomic(path,saved) ?? return problem(503,"settings_write_failed","Could not write $path.")
+        text=.Some(saved)
+        current=next
+    }
+    let defaults=yoke.Obj.new()
+    let known: Vec<str> = []
+    for (id,detail) in CAPABILITIES {
+        defaults=defaults.str(id,if yoke.Config.default().allows(id,"") { "allow" } else { "deny" })
+        known.push(yoke.Obj.new().str("id",id).str("description",detail).done())
+    }
+    let models: Vec<str> = []
+    for provider in provider_names(s.home) {
+        for m in available_models(s.home,provider) {
+            models.push(yoke.Obj.new().str("id","$provider:${m.id}").str("name",m.name).str("provider",provider).raw("reasoningEfforts",std.json.encode(m.efforts)).done())
+        }
+    }
+    Response {body:yoke.Obj.new().str("path",path).str("revision",revision(text)).raw("config",editable(current))
+        .raw("defaults",yoke.Obj.new().raw("default_model","null").raw("default_reasoning_effort","null").raw("capabilities",defaults.done()).raw("tools","{}").done())
+        .raw("capabilities",yoke.json_list(known)).raw("models",yoke.json_list(models)).done()}
+}
+
+/// What is wrong with an edited configuration, or nothing.
+priv fn invalid_settings(v: std.json.Value) -> str {
+    let .Object {keys,..}=v else { return "Expected a configuration object." }
+    for i in 0..keys.len() { if !POLICY_KEYS.any({ k => k==keys[i] }) { return "Unknown setting `${keys[i]}`." } }
+    for section in ["capabilities","tools"] {
+        let entries=v.get_view(section) ?? continue
+        let .Object {keys:names,..}=entries else { return "`$section` should be an object." }
+        for i in 0..names.len() {
+            let name=names[i].clone()
+            if name.trim()=="" { return "`$section` names must not be blank." }
+            if section=="tools" && (name.contains("*") || name.contains("?") || name.contains("[")) { return "Use exact tool names, without wildcards." }
+        }
+    }
+    yoke.check_config(v.encode())
+}
+
+/// Files that are safe to hand to the desktop. Opening by type could otherwise run a program.
+priv const DOCUMENTS: [str; 22] = [".csv",".docx",".gif",".htm",".html",".jpeg",".jpg",".json",".log",".md",".odt",".ods",".pdf",".png",".pptx",".svg",".tsv",".txt",".webp",".xlsx",".yaml",".yml"]
+
+priv fn unopenable(path: str) -> str {
+    let name=std.text.ascii_lower_str(path)
+    if DOCUMENTS.any({ end => name.ends_with(end) }) { "" } else { "This file type can be copied but not opened from chat." }
+}
+
+/// Resolves a file named in chat. Copying its path must work even when the file is gone.
+priv fn file_reference(s: Server,r: Request) -> Response needs { Needs } {
+    let open=r.path=="fs/open"
+    let path=if open { field(r.body,"path") } else { param(r,"path") }
+    if path.trim()=="" || path.len()>4096 { return problem(400,"invalid_file_reference","Invalid file path.") }
+    for c in path.chars() { if c<32 || c==127 { return problem(400,"invalid_file_reference","Invalid file path.") } }
+    if path.starts_with("~/") { path=std.path.join(s.home,path[2..].clone()) }
+    if !path.starts_with("/") {
+        let dir=param(r,"directory")
+        if open || !dir.starts_with("/") { return problem(400,"missing_file_location","This file needs a session folder.") }
+        path=std.path.join(dir,path)
+    }
+    path=std.path.normalize(path)
+    let reason=unopenable(path)
+    if !open { return Response {body:yoke.Obj.new().str("path",path).raw("openUnavailable",nullable(reason)).done()} }
+    if reason!="" { return problem(403,"desktop_open_unavailable",reason) }
+    match Net.document(path) {
+        0 => data(yoke.ok().done()),
+        1 => problem(404,"path_not_found","File was not found."),
+        2 => problem(403,"desktop_open_unavailable","This link points to a file that cannot be opened from chat."),
+        _ => problem(409,"desktop_open_failed","This machine could not open the file."),
+    }
+}

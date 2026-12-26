@@ -20,6 +20,13 @@ priv fn gateways(home: str) -> std.json.Value needs { std.sys.Fs } {
     std.json.Value.parse(c.providers) ?? .Null
 }
 
+priv fn provider_names(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = ["codex","opencode-go","zai"]
+    if gateways(home) is .Object {keys,..} { for i in 0..keys.len() { if !names.contains(keys[i]) { names.push(keys[i].clone()) } } }
+    names.sort_by({ a,b => a.cmp(b) })
+    names
+}
+
 priv fn available_models(home: str,provider: str) -> Vec<upstream.Model> needs { std.sys.Fs } {
     let list=models(provider)
     if list.len()>0 { return list }
@@ -45,6 +52,7 @@ priv fn catalog_models(home: str,dir: str,r: Request) -> Response needs { Net,st
         }
     }
     endpoints.sort_by({ a,b => a.0.cmp(b.0) })
+    let preferred=config.default_model.clone() ?? ""
     for (name,key) in endpoints {
         if r.query.contains("provider") && param(r,"provider")!=name { continue }
         let ready = key=="" || (std.sys.Env.var(key) ?? "").len()>0
@@ -58,9 +66,13 @@ priv fn catalog_models(home: str,dir: str,r: Request) -> Response needs { Net,st
                 }
                 if models(name).len()>0 && model.id!=default_model(name) { continue }
                 let reason=if ready { "" } else if name=="codex" { "codex provider requires YOKE_CODEX_API_KEY or stored Codex auth." } else { "$name provider requires $key." }
+                let picked=if preferred.starts_with("$name:") { preferred[name.len()+1..].clone() } else { "" }
+                let chosen=upstream.find_model(available_models(home,name),name,picked) ?? model.clone()
+                let effort=if chosen.id==picked { chosen.effort(config.default_effort) } else { chosen.default_effort.clone() }
                 list.push(yoke.Obj.new().str("id",name).bool("ready",ready).raw("reason",nullable(reason))
-                    .raw("currentModel",if ready { q(model.id) } else { "null" })
-                    .raw("currentReasoningEffort",if ready { q(model.default_effort) } else { "null" }).done())
+                    .bool("isDefault",picked!="" && chosen.id==picked)
+                    .raw("currentModel",if ready { q(chosen.id) } else { "null" })
+                    .raw("currentReasoningEffort",if ready { q(effort) } else { "null" }).done())
             } else {
                 if !std.text.lower("${model.name} ${model.id}").contains(std.text.lower(param(r,"search"))) { continue }
                 let caps = yoke.Obj.new().bool("tools",true).bool("images",model.images)

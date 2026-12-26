@@ -1,75 +1,100 @@
 const assert = require("node:assert/strict");
-const { chromium } = require(process.env.HOME + "/.local/share/byoke/node_modules/playwright-core");
+const modules = process.env.PLAYWRIGHT_CORE || process.env.HOME + "/.local/share/byoke/node_modules/playwright-core";
+const { chromium } = require(modules);
 
 (async () => {
   const browser = await chromium.launch({ channel: "chrome", chromiumSandbox: true });
   try {
-    const page = await browser.newPage();
+    const page = await browser.newPage({ viewport: { width: 1360, height: 860 } });
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
+    page.on("response", (r) => { if (r.status() >= 400) errors.push(`${r.status()} ${r.url().replace(/#.*/, "")}`); });
     page.setDefaultTimeout(7500);
+    const shot = (name) => process.env.UI_SHOT && page.screenshot({ path: process.env.UI_SHOT.replace(".png", `-${name}.png`) });
+    const composer = page.locator("textarea.composer-input");
+    const rows = page.locator(".sidebar .session-card");
     await page.goto(process.env.UI_URL);
-    const frame = page.locator(".artifact iframe");
-    await page.waitForFunction(() => document.querySelector(".artifact iframe")?.height === "322");
+
+    // Model HTML runs sandboxed at its own height.
+    const frame = page.locator(".inline-html iframe");
+    await page.waitForFunction(() => {
+      const node = document.querySelector(".inline-html iframe");
+      return node?.style.height === "322px" && node.dataset.ready === "true";
+    });
     assert.equal(await frame.getAttribute("sandbox"), "allow-scripts");
-    assert.equal(await page.frameLocator(".artifact iframe").locator("#sample").innerText(), "Example");
-    await page.locator(".cold-choice input").uncheck();
+    assert.equal(await page.frameLocator(".inline-html iframe").locator("#sample").innerText(), "Example");
+    await page.locator(".inline-html__expand").press("Enter");
+    await page.locator(".inline-html-dialog[open]").waitFor();
+    await page.keyboard.press("Escape");
+
     // One valid diagram becomes an inert image. Invalid source stays readable.
     const viewer = page.locator(".mermaid-viewer");
     await viewer.waitFor({ timeout: 15000 });
     assert.equal(await viewer.count(), 1);
     assert.equal((await page.locator("pre code.language-mermaid").innerText()).trim(), "not a diagram");
-    const zoom = viewer.locator(".mermaid-viewer__zoom");
     await viewer.hover();
     await viewer.getByRole("button", { name: "Zoom in" }).click();
-    assert.equal(await zoom.innerText(), "125%");
-    const image = viewer.locator("img");
-    const at = await image.boundingBox();
-    await page.mouse.move(at.x + 60, at.y + 40);
-    await page.mouse.down();
-    await page.mouse.move(at.x + 100, at.y + 60, { steps: 4 });
-    await page.mouse.up();
-    assert.ok(Math.abs((await image.boundingBox()).x - at.x - 40) < 2);
-    await viewer.getByRole("button", { name: "Open full screen" }).click();
-    await page.locator(".mermaid-viewer__dialog[open]").waitFor();
-    if (process.env.UI_SHOT) await page.screenshot({ path: process.env.UI_SHOT.replace(".png", "-diagram.png") });
-    await page.keyboard.press("Escape");
-    await page.locator(".mermaid-viewer__dialog[open]").waitFor({ state: "hidden" });
+    assert.equal(await viewer.locator(".mermaid-viewer__zoom").innerText(), "125%");
+    assert.ok(await page.locator(".katex").count(), "inline math renders");
 
-    await page.getByRole("button", { name: "Delegates", exact: true }).first().click();
-    const dialog = page.locator(".delegates-dialog");
-    await dialog.locator("textarea").fill("Review");
-    await dialog.locator(".send-work").click();
-    await dialog.getByRole("button", { name: /^Finished/ }).click();
-    const task = dialog.locator(".delegate-row").filter({ hasText: "Child result" });
-    await task.waitFor();
-    assert.match(await task.innerText(), /general/);
-    assert.match(await dialog.getByRole("button", { name: /^Finished/ }).innerText(), /1/);
-    await task.getByRole("button", { name: "Read result" }).click();
-    assert.equal(await dialog.locator(".task-result pre").innerText(), "Child result");
-    if (process.env.UI_SHOT) await page.screenshot({ path: process.env.UI_SHOT.replace(".png", "-delegates.png") });
-    await page.keyboard.press("Escape");
-    const row = page.locator(".sidebar .session-card").first();
-    assert.ok((await row.boundingBox()).height < 62);
-    await row.hover();
-    const details = page.locator(".session-details:popover-open");
-    await details.waitFor();
-    assert.match(await details.innerText(), /Folder[\s\S]*Model[\s\S]*Branch/);
-    const popup = await details.boundingBox();
-    const card = await row.boundingBox();
-    assert.ok(popup.x >= card.x + card.width);
-    if (process.env.UI_SHOT) await page.screenshot({ path: process.env.UI_SHOT });
-    await page.mouse.move(900, 20, { steps: 8 });
-    await details.waitFor({ state: "hidden" });
-    await page.getByRole("button", { name: "Appearance" }).click();
-    await page.getByRole("button", { name: "Light", exact: true }).click();
-    await page.getByRole("button", { name: "Nord", exact: true }).click();
+    // The idle compaction choice belongs to the session.
+    await page.locator(".cold-compaction input").uncheck();
+
+    // Settings sit in the sidebar footer and share config.json with the terminal.
+    const settings = page.locator(".sidebar__footer [data-settings-opener]");
+    await settings.click();
+    const dialog = page.locator(".settings-dialog");
+    await dialog.getByRole("button", { name: "Capabilities" }).click();
+    await dialog.getByLabel("Policy for web.search").selectOption("deny");
+    await dialog.getByRole("button", { name: "Save changes" }).click();
+    await dialog.getByText("Global settings saved.").waitFor();
+    await shot("settings");
+    await dialog.getByRole("button", { name: "Appearance" }).click();
+    await dialog.getByLabel("Light", { exact: true }).check();
+    await dialog.getByLabel("Nord", { exact: true }).check();
+    await shot("appearance");
     await page.keyboard.press("Escape");
     await page.reload();
     await frame.waitFor();
     assert.equal(await page.locator("html").getAttribute("data-theme"), "light");
     assert.equal(await page.locator("html").getAttribute("data-color-theme"), "nord");
-    assert.equal(await page.locator(".cold-choice input").isChecked(), false);
+    assert.equal(await page.locator(".cold-compaction input").isChecked(), false);
+
+    // A delegate shows in the chat and the panel, never as a sidebar session.
+    await composer.fill("delegate it");
+    await page.keyboard.press("Enter");
+    const link = page.locator(".delegate-link").filter({ hasText: "From chat" });
+    await link.filter({ hasText: "Completed" }).waitFor({ timeout: 15000 });
+    await shot("chat");
+    await page.getByRole("button", { name: /^Delegates/ }).click();
+    const panel = page.locator(".delegates-dialog");
+    await panel.getByRole("button", { name: /^Finished/ }).click();
+    const task = panel.locator(".delegate-row").filter({ hasText: "From chat" });
+    await task.getByRole("button", { name: "Read result" }).click();
+    assert.match(await panel.locator(".task-result pre").innerText(), /\S/);
+    assert.equal(await panel.locator("textarea").count(), 0);
+    await shot("delegates");
+    await page.keyboard.press("Escape");
+    assert.equal(await rows.count(), 1);
+    await link.click();
+    await page.waitForURL(/session\/(?!demo)/);
+    await page.locator(".session-title-parent").waitFor();
+    assert.equal(await rows.count(), 1);
+    assert.match(await page.locator(".sidebar .is-selected").innerText(), /Example/);
+    await page.locator(".session-title-parent").click();
+    await page.waitForURL(/session\/demo/);
+
+    // Two-line rows with the rest on hover.
+    await page.mouse.move(900, 400);
+    assert.ok((await rows.first().boundingBox()).height < 62);
+    await rows.first().hover();
+    const details = page.locator(".session-details:popover-open");
+    await details.waitFor();
+    assert.match(await details.innerText(), /Folder[\s\S]*Model[\s\S]*Branch/);
+    await page.mouse.move(900, 400, { steps: 8 });
+    await details.waitFor({ state: "hidden" });
+
+    // The inspector keeps byoke's usage and request history.
     await page.locator("[data-inspector-opener]").click();
     await page.getByText("Context and session info", { exact: true }).click();
     const history = page.locator(".request-history");
@@ -77,17 +102,19 @@ const { chromium } = require(process.env.HOME + "/.local/share/byoke/node_module
     await history.locator("input").fill("html_render");
     await history.locator("summary").filter({ hasText: /assistant/ }).first().click();
     assert.match(await history.innerText(), /html_render/);
-    await page.locator(".inspector button[aria-label^=Close]").first().click().catch(() => {});
-    await page.goto(process.env.UI_URL);
-    await page.locator("textarea.composer-input").fill("delegate it");
+    await page.keyboard.press("Escape");
+
+    // Stop ends the running turn and the next message still runs.
+    await composer.fill("slow one");
     await page.keyboard.press("Enter");
-    const link = page.locator(".delegate-link").filter({ hasText: "From chat" });
-    await link.waitFor();
-    await link.filter({ hasText: "Completed" }).waitFor({ timeout: 15000 });
-    await link.click();
-    await page.waitForURL(/session\/(?!demo)/);
+    const stop = page.locator(".composer-stop-button");
+    await stop.click();
+    await stop.waitFor({ state: "detached" });
+    await composer.fill("again");
+    await page.keyboard.press("Enter");
+    await page.getByText("After stopping").waitFor();
     assert.deepEqual(errors, []);
-    console.log("Sandbox, resize, diagrams, delegate dialog and card, appearance and opt-out survived reload");
+    console.log("Artifacts, diagrams, settings, themes, delegates, inspector and stop passed");
   } finally {
     await browser.close();
   }

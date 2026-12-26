@@ -16,6 +16,16 @@ priv fn input_obj(i: store.Input,k: str) -> yoke.Obj {
         .raw("position",if i.phase.is_waiting() { "${i.position}" } else { "null" }).raw("pauseCause",pause(i))
         .raw("turnID",turn).raw("outcome",outcome).raw("clientID",opt(i.client_id)).str("prompt",i.prompt)
 }
+/// The three states a client can act on. `phase` keeps the detail.
+priv fn state(i: store.Input) -> str {
+    if i.phase is .Removed { "removed" } else if i.phase.is_waiting() { "admitted" } else { "promoted" }
+}
+priv fn status_json(i: store.Input,id: str) -> str {
+    let settled=i.phase is .Settled { .. }
+    let unknown=match i.phase { .Settled { outcome:o,.. } => o==.Recovered, _ => false }
+    input_obj(i,"id").str("sessionID",id).str("state",state(i)).bool("settled",settled || i.phase is .Removed).bool("outcomeUnknown",unknown).done()
+}
+priv fn notification(i: store.Input) -> str { if i.skill==.Some("yoke:coordination") { q("delegate_completion") } else { "null" } }
 priv fn recovery_json(queue: store.Queue) -> str {
     if queue.recovery=="" { "null" } else {
         yoke.Obj.new().str("id",queue.recovery).raw("interruptedInputIDs",queue.interrupted)
@@ -25,7 +35,7 @@ priv fn recovery_json(queue: store.Queue) -> str {
 priv fn queue_json(queue: store.Queue) -> str {
     let items = queue.items.map({ i =>
         yoke.Obj.new().str("id",i.id).raw("prompt",prompt_json(i)).str("delivery",i.delivery.name())
-            .bool("paused",i.phase is .Paused(_)).str("createdAt",i.created_at).raw("pauseCause",pause(i)).done()
+            .raw("notification",notification(i)).bool("paused",i.phase is .Paused(_)).str("createdAt",i.created_at).raw("pauseCause",pause(i)).done()
     })
     yoke.Obj.new().raw("revision","${queue.revision}").raw("items",yoke.json_list(items)).raw("held",hold(queue))
         .raw("recovery",recovery_json(queue))
@@ -136,7 +146,7 @@ priv fn submit(mut s: Server,mut db: store.Store,id: str,b: std.json.Value) -> R
     }
     let phase = if fresh && current.phase.is_active() { "promoted" } else { current.phase.name() }
     data(yoke.Obj.new().str("id",input.id).str("sessionID",id).raw("prompt",prompt_json(input)).str("delivery",delivery.name())
-        .str("phase",phase).raw("admittedSeq","$seq").raw("promotedSeq",promoted).str("timeCreated",input.created_at).done())
+        .str("phase",phase).str("state",if phase=="promoted" { "promoted" } else { state(current) }).raw("admittedSeq","$seq").raw("promotedSeq",promoted).str("timeCreated",input.created_at).done())
 }
 
 priv fn edit(mut s: Server,mut db: store.Store,id: str,b: std.json.Value) -> Response needs { Needs } fails { store.Error } {
@@ -223,7 +233,16 @@ priv fn edit(mut s: Server,mut db: store.Store,id: str,b: std.json.Value) -> Res
 priv fn inputs(mut s: Server,mut db: store.Store,id: str,r: Request,route: str,parts: Vec<str>) -> Response needs { Needs } fails { store.Error } {
     match route {
         "POST prompt" => return submit(mut s,mut db,id,r.body)?,
-        "GET queue" => return data(queue_json(db.queue(id)?)),
+        "GET queue" => {
+            let body=queue_json(db.queue(id)?)
+            if param(r,"view")!="browser" { return data(body) }
+            let active: str="null"
+            for i in db.live_inputs(id)? {
+                if !i.phase.is_active() { continue }
+                active=yoke.Obj.new().str("id",i.id).raw("prompt",prompt_json(i)).str("delivery",i.delivery.name()).raw("notification",notification(i)).str("timeCreated",i.created_at).done()
+            }
+            return data("${body[0..body.len()-1]},\"activeInput\":$active}")
+        },
         "PATCH queue" => return edit(mut s,mut db,id,r.body)?,
         "POST recovery" => {
             let queue=db.queue(id)?
@@ -253,6 +272,8 @@ priv fn inputs(mut s: Server,mut db: store.Store,id: str,r: Request,route: str,p
         "POST interrupt" => {
             let t = runtime(s,id)
             if t.operation!="" { return data("{\"interrupted\":false,\"turnID\":null,\"reason\":\"operation_not_interruptible\"}") }
+            // A click that arrives late must not stop the turn after the one it was meant for.
+            if field(r.body,"executionID")!="" && field(r.body,"executionID")!=t.input { return data("{\"interrupted\":false,\"turnID\":null,\"reason\":\"execution_changed\"}") }
             if t.input!="" { stop_turn(mut s,mut db,id,"user")? }
             return data(yoke.Obj.new().bool("interrupted",t.input!="").raw("turnID",if t.input=="" { "null" } else { "${t.turn}" }).raw("reason","null").done())
         },
@@ -279,7 +300,7 @@ priv fn inputs(mut s: Server,mut db: store.Store,id: str,r: Request,route: str,p
             } else if i.phase.is_active() { stop_turn(mut s,mut db,id,"user")? } else { return problem(409,"input_settled") }
             i = db.input(id,key)? ?? return bad()
         } else if parts.len()!=4 || r.method!="GET" { return missing() }
-        return data(input_obj(i,"id").done())
+        return data(status_json(i,id))
     }
     missing()
 }

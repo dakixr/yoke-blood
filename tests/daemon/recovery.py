@@ -134,7 +134,7 @@ def nested(binary, home):
     with start(binary, home) as (_, r):
         assert api(r, "session/parent/task/orphan-task")["status"] == "recovered"
         assert (
-            api(r, "session/root/task/parent-task")["status"] == "waiting_for_children"
+            api(r, "session/root/task/parent-task")["workState"] == "waiting_for_children"
         )
         queue = api(r, "session/parent/queue")
         assert "orphan-task" in queue["items"][0]["prompt"]["text"]

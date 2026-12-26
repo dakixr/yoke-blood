@@ -107,16 +107,15 @@ priv fn output_page(c: Command,r: Request) -> Response {
     let after=std.num.parse_u64(r.query.lookup("afterSeq") ?? "0") ?? return bad()
     let limit=if r.query.contains("limit") { page_limit(r) } else { 200 }
     let page: Vec<str> = []
-    let next=after
+    // `next` is the latest sequence, so a reader knows whether to ask for another page.
     for raw in c.chunks {
         let item=std.json.Value.parse(raw) ?? continue
         let seq=yoke.opt_u64(item,"seq") ?? continue
         if seq<=after { continue }
         page.push(raw.clone())
-        next=seq
         if page.len()>=limit { break }
     }
-    let cursor=yoke.Obj.new().raw("next","$next").raw("truncatedBefore","${c.dropped}").done()
+    let cursor=yoke.Obj.new().raw("next","${c.latest}").raw("truncatedBefore","${c.dropped}").done()
     Response {body:yoke.Obj.new().raw("data",yoke.json_list(page)).raw("cursor",cursor).done()}
 }
 

@@ -32,7 +32,7 @@ priv fn list_sessions(mut db: store.Store,r: Request) -> Response needs { Needs 
         workspace:r.query.lookup("directory"),search:param(r,"search"),origin:r.query.lookup("origin"),
         pinned:r.query.lookup("pinned").map({ move x => x=="true" }),archived:r.query.lookup("archived").map({ move x => x=="true" }),
         order:if order.starts_with("created") { .Created } else if order.starts_with("lastUser") { .LastUser } else { .Updated },
-        oldest_first:order.ends_with("Asc"),limit:page_limit(r),after:r.query.lookup("cursor"),
+        oldest_first:order.ends_with("Asc"),skip_delegates:param(r,"delegates")=="false",limit:page_limit(r),after:r.query.lookup("cursor"),
     })?
     let items: Vec<str> = []
     let next: str = ""
@@ -152,7 +152,7 @@ priv fn session_route(mut s: Server,mut db: store.Store,r: Request) -> Response 
             return data((saved.get("preview") ?? .Null).encode())
         },
         "GET usage" => return data(db.usage_report(id)?),
-        "GET task" => return if r.query.contains("status") { task_page(s,mut db,id,r)? } else { task_list(s,mut db,id)? },
+        "GET task" => return if r.query.contains("view") { task_view(s,mut db,id,r)? } else { task_list(s,mut db,id)? },
         "POST task" => return coordinate(mut s,mut db,id,"delegate_task",b,field(b,"clientID"),false)?,
         "POST create" => return coordinate(mut s,mut db,id,"session_create",b,field(b,"clientID"),false)?,
         "GET mailbox" => return data(db.mail(id,param(r,"peer"),std.num.parse_u64(param(r,"before")) ?? 0,false)?),

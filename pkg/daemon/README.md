@@ -101,11 +101,12 @@ Use the authenticated `/api/v1/session/{id}` routes below.
 - `POST task` accepts `task`, plus optional `directory`, `role`, `title` and
   `target` with `provider`, `model` and `reasoning_effort`. Use `GET task` to list,
   `GET task/{task_id}` for details and `POST task/{task_id}/cancel` to stop.
-- `GET task?status=active|finished|all` returns a page for the web
-  dialog, newest first, with `active`, `finished` and `total` counts, the
-  session's own `parent` task and `nextCursor`. Rows add `role`, `completedAt`,
-  live `progress` and a 180-byte `preview`. `limit` defaults to 20. The model's
-  `task_status` tool keeps its smaller result.
+- `GET task?view=panel` returns a page for the web Delegates panel, newest first,
+  with `active`, `finished` and `total` counts, the session's own `parent` task,
+  `hasMore` and `nextCursor`. `status` is `active` (default), `finished` or `all`.
+  Other views return the latest 50 `tasks` and all `activeTasks`. Rows carry the
+  role, model, times, live `progress` and a 180-byte `summary`. Without `view`,
+  the result is the smaller list that the model's `task_status` tool reads.
 - `POST create` starts an independent session with an optional `prompt`.
 - `POST mailbox` accepts `session_id` and `text`. `GET mailbox` supports
   `peer` and `before`. Reading from the UI leaves model delivery pending.
@@ -119,17 +120,25 @@ client environments take precedence and are never stored in the ledger.
 
 ## Regeneration and checks
 
-The asset generator layers `pkg/daemon/web` on the reference web directory.
-It fails when expected integration points move. Regenerate the shared HTML
-preview source with `python3 scripts/gen_assets.py` after editing document.js.
-Generate the web table from the reference web directory and the schema
-from the public OpenAPI JSON of an isolated reference daemon. Preserve the
-vendor licences in `licenses` along with the embedded copies. Mermaid comes from the
-`mermaid` npm package (`dist/mermaid.min.js`). It runs in a sandboxed frame, and the
-page shows only the resulting SVG as an image.
+`pkg/daemon/web` is the whole web client. It has no build step: run
+`python3 pkg/daemon/gen_assets.py` after editing it to embed the files. Also run
+`python3 scripts/gen_assets.py` after editing `document.js`, which the HTML
+preview tool shares. Preserve the vendor licences in `licenses` along with the
+embedded copies, and keep the inventory in `web/assets/vendor/README.md` current.
+Mermaid runs in a sandboxed frame, and the page shows only the resulting SVG as
+an image. The color palettes come from GitHub Primer, Nord, Dracula, Tokyo Night
+and Catppuccin.
+
+Web-only routes: `GET` and `PUT settings/global` edit `~/.byoke/config.json`. A
+`PUT` needs the `revision` it read, keeps `providers`, and never returns them.
+`GET fs/reference` resolves a file named in chat, and `POST fs/open` opens
+documents, but no other file types, in their default app. `GET
+upload/{id}/image` and `GET session/{id}/message/{entry}/image/{n}` serve
+previews. `GET session?delegates=false` leaves out delegated sessions. `POST
+interrupt` with an `executionID` stops only that turn.
 
 ```sh
-python3 pkg/daemon/gen_assets.py "$PYTHON_ROOT/src/yoke/web"
+python3 pkg/daemon/gen_assets.py
 python3 pkg/daemon/gen_schema.py "$OPENAPI_EXPORT"
 blood check pkg/daemon tools/daemonprobe
 blood lint pkg/daemon tools/daemonprobe
@@ -154,7 +163,9 @@ python3 -B tests/daemon/clients.py build/daemonprobe
 python3 -B tests/daemon/uploads.py build/daemonprobe
 # Chrome, Node.js and the html_preview dependency are needed for this browser test.
 python3 -B tests/daemon/artifacts.py build/daemonprobe
-python3 -B tests/daemon/web.py build/daemonprobe "$PYTHON_ROOT"
+python3 -B tests/daemon/web.py build/daemonprobe
+python3 -B tests/daemon/settings.py build/daemonprobe
+node --import ./tests/web/setup.mjs --test tests/web/*.test.mjs
 python3 -B tests/daemon/attach.py build/daemonprobe build/attachprobe
 ```
 
@@ -162,4 +173,4 @@ All harnesses launch disposable services with synthetic homes and explicit
 environments. Use a Python interpreter with the reference provider dependencies for
 `YOKE_PYTHON`. Stress and resident measurements use Linux procfs.
 The Linux control test modifies a private copy of the binary to simulate
-a build upgrade. The background crash case intentionally aborts a worker. The web tests use Node.
+a build upgrade. The background crash case intentionally aborts a worker. The web tests use Node 22.15 or newer.

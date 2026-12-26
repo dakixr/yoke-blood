@@ -1,6 +1,5 @@
-/* Editor palettes: GitHub, Nord, Dracula, Tokyo Night and Catppuccin.
-   Colors follow the public palettes of those projects. "byoke" is the default. */
-:root[data-color-theme]:not([data-color-theme="byoke"]) {
+/* Palettes from GitHub Primer, Nord, Dracula, Tokyo Night and Catppuccin. */
+:is(:root, .color-theme-preview)[data-color-theme]:not([data-color-theme="byoke"]) {
   --accent-bg: color-mix(in srgb, var(--accent) 13%, var(--bg));
   --attention-bg: color-mix(in srgb, var(--attention) 12%, var(--bg));
   --danger-bg: color-mix(in srgb, var(--danger) 12%, var(--bg));
@@ -15,7 +14,11 @@
   --sidebar-border: var(--border);
 }
 
-:root[data-color-theme="github"][data-theme="dark"] {
+:is(:root, .color-theme-preview)[data-color-theme]:not([data-color-theme="byoke"])[data-theme="dark"] {
+  --danger-foreground: var(--bg);
+}
+
+:is(:root, .color-theme-preview)[data-color-theme="github"][data-theme="dark"] {
   --bg: #0d1117;
   --sidebar-bg: #010409;
   --panel: #161b22;
@@ -35,7 +38,7 @@
   --working: #79c0ff;
 }
 
-:root[data-color-theme="github"][data-theme="light"] {
+:is(:root, .color-theme-preview)[data-color-theme="github"][data-theme="light"] {
   --bg: #ffffff;
   --sidebar-bg: #f6f8fa;
   --panel: #f6f8fa;
@@ -55,7 +58,7 @@
   --working: #0969da;
 }
 
-:root[data-color-theme="nord"][data-theme="dark"] {
+:is(:root, .color-theme-preview)[data-color-theme="nord"][data-theme="dark"] {
   --bg: #2e3440;
   --sidebar-bg: #272d38;
   --panel: #353d4b;
@@ -75,7 +78,7 @@
   --working: #88c0d0;
 }
 
-:root[data-color-theme="nord"][data-theme="light"] {
+:is(:root, .color-theme-preview)[data-color-theme="nord"][data-theme="light"] {
   --bg: #eceff4;
   --sidebar-bg: #e5e9f0;
   --panel: #e5e9f0;
@@ -95,7 +98,7 @@
   --working: #356779;
 }
 
-:root[data-color-theme="dracula"][data-theme="dark"] {
+:is(:root, .color-theme-preview)[data-color-theme="dracula"][data-theme="dark"] {
   --bg: #282a36;
   --sidebar-bg: #21222c;
   --panel: #303240;
@@ -115,7 +118,7 @@
   --working: #8be9fd;
 }
 
-:root[data-color-theme="dracula"][data-theme="light"] {
+:is(:root, .color-theme-preview)[data-color-theme="dracula"][data-theme="light"] {
   --bg: #fffbeb;
   --sidebar-bg: #f4efdb;
   --panel: #f7f2df;
@@ -135,7 +138,7 @@
   --working: #036a96;
 }
 
-:root[data-color-theme="tokyo-night"][data-theme="dark"] {
+:is(:root, .color-theme-preview)[data-color-theme="tokyo-night"][data-theme="dark"] {
   --bg: #1a1b26;
   --sidebar-bg: #16161e;
   --panel: #202231;
@@ -155,7 +158,7 @@
   --working: #7dcfff;
 }
 
-:root[data-color-theme="tokyo-night"][data-theme="light"] {
+:is(:root, .color-theme-preview)[data-color-theme="tokyo-night"][data-theme="light"] {
   --bg: #e1e2e7;
   --sidebar-bg: #d5d6de;
   --panel: #e9e9ed;
@@ -175,7 +178,7 @@
   --working: #0f4b6e;
 }
 
-:root[data-color-theme="catppuccin"][data-theme="dark"] {
+:is(:root, .color-theme-preview)[data-color-theme="catppuccin"][data-theme="dark"] {
   --bg: #1e1e2e;
   --sidebar-bg: #181825;
   --panel: #242436;
@@ -195,7 +198,7 @@
   --working: #89dceb;
 }
 
-:root[data-color-theme="catppuccin"][data-theme="light"] {
+:is(:root, .color-theme-preview)[data-color-theme="catppuccin"][data-theme="light"] {
   --bg: #eff1f5;
   --sidebar-bg: #e6e9ef;
   --panel: #e6e9ef;

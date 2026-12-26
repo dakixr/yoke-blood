@@ -1,73 +1,41 @@
-"""Fetch the binary's public assets into an isolated copy of the JS test harness."""
+"""Check that the binary serves exactly the files in pkg/daemon/web.
+
+The JavaScript tests need no daemon:
+    node --import ./tests/web/setup.mjs --test tests/web/*.test.mjs
+"""
 
 import http.client
-import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 from parity import ROOT, start
 
-sys.path.insert(0, str(ROOT / "pkg/daemon"))
-from gen_assets import integrate
+WEB = ROOT / "pkg/daemon/web"
 
 
-def run(binary, python_root):
+def run(binary):
     with (
         tempfile.TemporaryDirectory() as tmp,
         start(binary, Path(tmp) / "home") as (_, rec),
     ):
-        base = Path(tmp)
-        web = Path("src/yoke/web")
-        roots = [python_root / web, ROOT / "pkg/daemon/web"]
-        for root, path in [(src, file) for src in roots for file in src.rglob("*")]:
-            if not path.is_file():
-                continue
-            rel = path.relative_to(root)
+
+        def get(path):
             c = http.client.HTTPConnection("127.0.0.1", rec["port"], timeout=4)
-            c.request("GET", "/" if str(rel) == "index.html" else "/" + rel.as_posix())
+            c.request("GET", path)
             r = c.getresponse()
-            assert r.status == 200, rel
-            data = r.read()
+            body = r.read()
             c.close()
-            if path.name not in ("session-view.js", "inspector.js"):
-                assert data == integrate("/" + rel.as_posix(), path.read_bytes()), rel
-            target = base / web / rel
-            target.parent.mkdir(exist_ok=True, parents=True)
-            target.write_bytes(data)
-        shutil.copytree(
-            python_root / "scripts",
-            base / "scripts",
-            ignore=shutil.ignore_patterns("__pycache__"),
-        )
-        # The upstream browser fixture rejects every route it does not mock.
-        # Add just the two byoke resources for its one synthetic session.
-        fixture = base / "scripts/fixtures/inspector-browser.js"
-        original = fixture.read_text()
-        anchor = "api.request = async (path) => {"
-        assert original.count(anchor) == 1
-        fixture.write_text(
-            original.replace(
-                anchor,
-                anchor
-                + """
-          if (path === `/api/v1/session/${SESSION}/request`) return { data: null };
-          if (path === `/api/v1/session/${SESSION}/usage`) {
-            const row = { requests: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0,
-              cachedInputTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0,
-              estimatedCostUSD: null, unknownCostRequests: 0 };
-            return { data: { session: row, subtree: row, models: [], sessions: [] } };
-          }
-        """,
-            )
-        )
-        (base / "package.json").write_text('{"type":"module"}')
-        scripts = sorted((base / "scripts").glob("test_web_*.mjs"))
-        subprocess.run(
-            ["node", "--test", "--test-concurrency=1", *scripts], cwd=base, check=True
-        )
+            return r.status, body
+
+        files = [path for path in WEB.rglob("*") if path.is_file()]
+        for path in files:
+            name = path.relative_to(WEB).as_posix()
+            assert get("/" + name) == (200, path.read_bytes()), name
+        page = (WEB / "index.html").read_bytes()
+        assert get("/") == get("/session/example") == (200, page)
+        print(f"{len(files)} files match")
 
 
 if __name__ == "__main__":
-    run(sys.argv[1], Path(sys.argv[2]))
+    run(sys.argv[1])
