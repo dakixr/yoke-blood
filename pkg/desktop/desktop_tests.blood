@@ -35,6 +35,11 @@ test "styled text wraps at words and keeps every character" {
     assert lines.len()>1 && text=="one two three four five"
 }
 
+test "only closed mermaid fences become diagrams" {
+    assert diagram_sources("a\n```mermaid\nflowchart LR\n  A --> B\n```\nb")==["flowchart LR\n  A --> B"]
+    assert diagram_sources("```mermaid\nopen").len()==0 && diagram_sources("```sh\nx\n```").len()==0
+}
+
 test "list markers and saved themes" {
     assert list_marker("- a")=="•" && list_marker("12. b")=="12." && list_marker("2026 was")=="" && list_marker("-a")==""
     assert saved_theme("light")=="byoke light" && saved_theme("nord dark")=="nord dark"

@@ -12,7 +12,7 @@ priv fn metadata(v: std.json.Value) -> Session {
         used:number(usage,"input_tokens"),limit:if limit>0 { limit } else { number(v,"contextWindowTokens") },
         pinned:(v.get("pinned") ?? .Null).as_bool() ?? false,updated:field(v.get("time") ?? .Null,"updated"),
         leaf:field(v.get("tree") ?? .Null,"leafID"),
-        delegate:field(v,"origin")=="delegate",
+        delegate:field(v,"origin")=="delegate",delegates:number(v,"activeDelegates"),
     }
 }
 
@@ -152,15 +152,8 @@ pub fn refresh(mut previous: Snapshot,id: str) needs { Needs } fails { Error } {
     let running = status!="" && status!="idle" && status!="error"
     let out = Snapshot {session,running,activity:if status=="error" { field(active,"error") } else { field(active,"activity") }}
     out.recovery=field(details.get("recovery") ?? .Null,"id")
-    let tasks = data("$path/task")?
-    out.session.parent=field(tasks,"parentSessionID")
-    if tasks.get_view("tasks") is .Some(items) {
-        for i in 0..items.len() {
-            let t = items.at_view(i) ?? continue
-            if field(t,"parentSessionID")!=id { continue }
-            out.tasks.push(Task { id:field(t,"taskID"),title:field(t,"title"),status:field(t,"status"),child:field(t,"childSessionID") })
-        }
-    }
+    out.active=number(details,"activeDelegates")
+    out.session.parent=field(details,"parentSessionID")
     if status=="waiting_input" {
         let permissions = data("$path/permission")?
         if permissions.at_view(0) is .Some(p) {
@@ -188,6 +181,31 @@ pub fn refresh(mut previous: Snapshot,id: str) needs { Needs } fails { Error } {
         }
     }
     previous=move out
+}
+
+pub fn active(task: Task) -> bool { task.status=="running" || task.status=="waiting_for_children" }
+
+priv fn task(v: std.json.Value) -> Task needs { Socket } {
+    let choice=v.get("selection") ?? .Null
+    let parts: Vec<str>=[]
+    for key in ["provider","model","reasoningEffort"] { if field(choice,key)!="" { parts.push(field(choice,key)) } }
+    let t=Task {id:field(v,"taskID"),title:field(v,"title"),status:field(v,"status"),child:field(v,"childSessionID"),
+        owner:field(v,"parentSessionID"),role:field(v,"role"),model:std.text.join(parts," · "),
+        blocked:(v.get("permissionPending") ?? .Null).as_bool()==.Some(true) || (v.get("questionPending") ?? .Null).as_bool()==.Some(true)}
+    t.note=field(v,if active(t) { "progress" } else { "preview" })
+    let end=if active(t) { Option<i64>.Some(Socket.now()) } else { epoch(field(v,"completedAt")) }
+    if epoch(field(v,"createdAt")) is .Some(from) && end is .Some(to) { t.elapsed=span(to-from) }
+    t
+}
+
+/// `filter` is "active", "finished" or "all". `cursor` comes from the previous page.
+pub fn tasks(id: str,filter: str,cursor: str) -> TaskPage needs { Needs } fails { Error } {
+    let v=data("${base(id)}/task?status=$filter${if cursor=="" { "" } else { "&cursor=$cursor" }}")?
+    let page=TaskPage {active:number(v,"active"),finished:number(v,"finished"),next:field(v,"nextCursor"),parent_title:field(v,"parentTitle")}
+    let items=v.get("tasks") ?? .Null
+    for i in 0..items.len() { page.tasks.push(task(items.at_view(i) ?? continue)) }
+    if v.get_view("parent") is .Some(up) { if up.is_object() { page.parent=.Some(task(up)) } }
+    page
 }
 
 pub struct Mail { sender: str, text: str, created: str }

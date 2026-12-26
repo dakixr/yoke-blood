@@ -35,3 +35,7 @@ test "native relative times accept timestamps with offsets" {
     assert age("1970-01-01T00:00:00Z",86400)=="1d"
     assert age("invalid",0)==""
 }
+
+test "native task times read naturally" {
+    assert span(-4)=="0s" && span(59)=="59s" && span(61)=="1m 1s" && span(7325)=="2h 2m"
+}

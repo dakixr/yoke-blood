@@ -7,6 +7,7 @@ Add --window to open a real window briefly and type into the hosted editor.
 from pathlib import Path
 import base64
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -39,8 +40,9 @@ def build(tmp, scene=None, window=False):
         main.write_text(source.replace(anchor, driver + anchor))
         if window:
             client = tmp / "pkg/nativeclient"
-            with (client / "editor.m").open("a") as out:
-                out.write(Path(__file__).with_name("window.m").read_text())
+            for host, extra in (("editor.m", "window.m"), ("diagram.m", "diagram.m")):
+                with (client / host).open("a") as out:
+                    out.write(Path(__file__).with_name(extra).read_text())
             transport = client / "transport.blood"
             transport.write_text(
                 transport.read_text().replace(
@@ -82,11 +84,15 @@ def run(binary, window=False):
             )
         )
         (home / "notes.txt").write_text("Synthetic input")
+        chart = (
+            "The request goes through the daemon:\n\n```mermaid\nflowchart LR\n"
+            "  A[Prompt] --> B[Daemon] --> C[Model]\n```\n\n```mermaid\nnot a diagram\n```"
+        )
         (home / "scenario").write_text(
             json.dumps(
                 [
                     {"calls": [["read", {"path": "notes.txt"}]]},
-                    {"text": "Synthetic reply"},
+                    {"text": chart if window else "Synthetic reply"},
                 ]
             )
         )
@@ -122,7 +128,10 @@ def run(binary, window=False):
                 )
                 assert (home / "passed").read_text() == "ok"
                 if window:
-                    print("Multiline typing, editor growth, submit and clear passed.")
+                    if shots := os.environ.get("SHOTS"):
+                        for name in ("window.png", "viewer.png"):
+                            shutil.copy(home / name, shots)
+                    print("Editor typing, growth, submit, diagrams and viewer passed.")
                     return
                 assert image.read_bytes().startswith(b"\x89PNG")
                 requests = [

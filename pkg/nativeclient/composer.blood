@@ -1,7 +1,7 @@
 /// The AppKit text view behind the prompt. The caller owns the draft and the layout.
 namespace nativeclient
 
-pub enum Typed { Edited(str), TooLong, Submit, Escape, New, Palette, Refresh }
+pub enum Typed { Edited(str), TooLong, Submit, Escape, New, Palette, Refresh, Drawn }
 
 /// Place the editor in window points. Zero width hides it. Returns the height its
 /// text needs, or none when there is no window, as in a headless render.
@@ -30,6 +30,7 @@ pub fn typed() -> Vec<Typed> needs { Socket } {
             4 => out.push(.New)
             5 => out.push(.Palette)
             6 => out.push(.Refresh)
+            7 => out.push(.Drawn)
             _ => break
         }
     }

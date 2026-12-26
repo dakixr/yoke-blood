@@ -2,7 +2,7 @@
 namespace desktop
 
 priv enum Msg {
-    ChooseTheme(str), Project(str), Image, ClearImages, Recover, Tick, Typed, Peek, Settle(str), Link(str), Refresh, New, Browse, Folder(str), Search(str), Open(str),
+    ChooseTheme(str), Project(str), Image, ClearImages, Recover, Tick, Typed, Show(str), Filter(str), TaskPage(bool), Task(str), Note(str), Diagram(str), Peek, Settle(str), Link(str), Refresh, New, Browse, Folder(str), Search(str), Open(str),
     Draft(str), Send, Stop, TogglePanel(str), Tool(u64), Model(u64), Effort(str),
     Delegate, Cancel(str), Result(str), Cold, Pin, Rename(str), SaveTitle, Compact,
     Permission(str, bool), Older, Latest, Copy(str), Reveal, Close, Archive, Fork, Web, Post, Peer(str),
@@ -15,6 +15,17 @@ priv struct State {
     mail: Vec<nativeclient.Mail> = []
     peer: str = ""
     note: str = ""
+    task: str = ""
+    tasks: nativeclient.TaskPage = nativeclient.TaskPage {}
+    filter: str = "active"
+    /// The start of each visited page, ending with the current one.
+    cursors: Vec<str> = [""]
+    /// The task whose result is open.
+    reading: str = ""
+    /// Drawings by theme and source, the one in progress, and whether it has finished.
+    diagrams: Map<str,Diagram> = Map.new()
+    drawing: str = ""
+    drawn: bool = false
     drafts: Map<str,str> = Map.new()
     folder: str = ""
     search: str = ""
@@ -69,6 +80,9 @@ priv fn set_session(mut s: State, move snap: nativeclient.Snapshot) {
     s.detail=""
     s.peer=""
     s.note=""
+    s.task=""
+    s.tasks=nativeclient.TaskPage {}
+    s.reading=""
     s.mail=[]
     s.expanded=0
     s.count=16
@@ -107,6 +121,11 @@ priv fn reload(mut s: State,list: bool) needs { Needs } fails { nativeclient.Err
     }
     catalog(mut s)?
     if id!="" && s.panel=="inbox" { s.mail=nativeclient.inbox(id)? }
+    if id!="" && s.panel=="tasks" { load_tasks(mut s,id)? }
+}
+
+priv fn load_tasks(mut s: State,id: str) needs { Needs } fails { nativeclient.Error } {
+    s.tasks=nativeclient.tasks(id,s.filter,s.cursors[s.cursors.len()-1])?
 }
 
 priv fn action(mut s: State, move msg: Msg) needs { Needs } fails { nativeclient.Error } {
@@ -136,15 +155,37 @@ priv fn action(mut s: State, move msg: Msg) needs { Needs } fails { nativeclient
                 match event {
                     .Edited(text) => s.draft=text.clone()
                     .TooLong => fail nativeclient.Error {text:"Drafts can hold up to 1 MiB."}
-                    .Submit => action(mut s,if s.panel=="tasks" { .Delegate } else { .Send })?
+                    .Submit => action(mut s,.Send)?
                     .Escape => action(mut s,.Close)?
                     .New => action(mut s,.New)?
                     .Palette => action(mut s,.TogglePanel("commands"))?
                     .Refresh => action(mut s,.Refresh)?
+                    .Drawn => s.drawn=true
                 }
             }
             return
         }
+        .Show(name) => {
+            if s.panel!=name { action(mut s,.TogglePanel(name))? }
+            return
+        }
+        .Filter(name) => {
+            s.filter=name
+            s.cursors=[""]
+            s.reading=""
+            load_tasks(mut s,id)?
+            return
+        }
+        .TaskPage(forward) => {
+            if forward { if s.tasks.next!="" { s.cursors.push(s.tasks.next.clone()) } }
+            else if s.cursors.len()>1 { s.cursors.truncate(s.cursors.len()-1) }
+            s.reading=""
+            load_tasks(mut s,id)?
+            return
+        }
+        .Task(value) => { s.task=value; return }
+        .Note(value) => { s.note=value; return }
+        .Diagram(source) => { let _=nativeclient.open_diagram(source,s.theme); return }
         .Peek => { s.peek=s.hovered.clone(); return }
         .Settle(key) => {
             nativeclient.archive(key,true)?
@@ -176,10 +217,7 @@ priv fn action(mut s: State, move msg: Msg) needs { Needs } fails { nativeclient
         .Folder(value) => { s.folder=value; return }
         .Search(value) => { s.search=value; return }
         .Open(key) => { set_session(mut s,nativeclient.snapshot(key)?); catalog(mut s)?; return }
-        .Draft(value) => {
-            if s.panel=="inbox" { s.note=value } else { s.draft=value }
-            return
-        }
+        .Draft(value) => { s.draft=value; return }
         .Send => {
             if s.draft.trim()=="" && s.images.len()==0 { return }
             if id=="" {
@@ -201,12 +239,18 @@ priv fn action(mut s: State, move msg: Msg) needs { Needs } fails { nativeclient
             if s.panel==name { s.panel=""; return }
             if name=="inspect" { s.report=nativeclient.inspect(id)? }
             if name=="inbox" { s.mail=nativeclient.inbox(id)? }
+            if name=="tasks" {
+                s.filter="active"
+                s.cursors=[""]
+                s.reading=""
+                load_tasks(mut s,id)?
+            }
             if name=="models" { s.models=nativeclient.models(if id=="" { s.folder.trim() } else { info.directory.clone() })? }
             if name=="options" { s.title=info.title.clone() }
             s.panel=name
             return
         }
-        .Close => { s.report=[]; s.projects=false; s.panel=""; s.detail=""; return }
+        .Close => { s.report=[]; s.projects=false; s.panel=""; s.detail=""; s.reading=""; s.focus=true; return }
         .Tool(index) => { s.expanded=if s.expanded==index+1 { 0 } else { index+1 }; return }
         .Model(index) => {
             let model=s.models.get_cloned(index) ?? return
@@ -226,13 +270,20 @@ priv fn action(mut s: State, move msg: Msg) needs { Needs } fails { nativeclient
             nativeclient.select(id,nativeclient.Model {provider:info.provider,model:info.model},effort)?
         }
         .Delegate => {
-            if s.draft.trim()=="" { return }
-            let _=nativeclient.delegate(id,s.draft)?
-            s.draft=""
+            if s.task.trim()=="" { return }
+            let _=nativeclient.delegate(id,s.task)?
+            s.task=""
+            s.filter="active"
+            s.cursors=[""]
             s.panel="tasks"
         }
         .Cancel(task) => nativeclient.cancel(id,task)?
-        .Result(task) => { s.detail=nativeclient.result(id,task)?; return }
+        .Result(task) => {
+            if s.reading==task { s.reading=""; return }
+            s.detail=nativeclient.result(id,task)?
+            s.reading=task
+            return
+        }
         .Cold => nativeclient.cold(id,!info.cold)?
         .Pin => nativeclient.pin(id,!info.pinned)?
         .Rename(value) => { s.title=value; return }
@@ -336,7 +387,7 @@ priv fn settle(mut s: State,mut scene: ui.Scene<Msg>) -> bool needs { nativeclie
         if s.hovered=="" && s.peek!="" { s.peek="" }
         changed=true
     }
-    if s.data.session.id!="" && s.panel=="" {
+    if s.data.session.id!="" && (s.panel=="" || is_dialog(s.panel)) {
         let thread=body.child("thread-${s.data.session.id}-${s.page}")
         let offset=scene.scroll_of(thread)
         let size=s.data.messages.len()
@@ -376,6 +427,7 @@ pub fn main() -> u8 {
             }
             if r.find_slot(1) is .Some(ix) && r.take_slot(ix) is .Some(window) {
                 let again=settle(mut s,mut window.session.scene)
+                if sync_diagrams(mut s,mut window.sh) { again=true }
                 r.restore_slot(ix,move window)
                 if again { r.invalidate(1) }
             }

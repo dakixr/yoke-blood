@@ -1,5 +1,6 @@
 import { html, useEffect, useMemo, useRef, useState } from "../../vendor/htm-preact.js";
 import { controller } from "../state/controller.js";
+import { DelegateLink } from "./delegates.js";
 import { documentSource } from "./document.js";
 
 function Artifact({ documentText, meta }) {
@@ -40,7 +41,7 @@ function Artifact({ documentText, meta }) {
   </section>`;
 }
 
-export function toolCard(call, raw) {
+export function toolCard(call, raw, sessionID) {
   if (!raw || !["html_render", "delegate_task", "session_create"].includes(call.name)) return null;
   let result;
   try {
@@ -54,8 +55,10 @@ export function toolCard(call, raw) {
   }
   const id = result?.childSessionID || result?.sessionID;
   if (!id) return null;
+  if (result.taskID && result.childSessionID)
+    return html`<${DelegateLink} key=${call.id} sessionID=${sessionID} receipt=${result} />`;
   return html`<button class="child-link" onClick=${() => controller.selectSession(id)}>
-    <small>${result.taskID ? "Delegate" : "Session"} · ${result.selection?.model}</small>
+    <small>Session · ${result.selection?.model}</small>
     <strong>${result.title || id} ↗</strong>
   </button>`;
 }

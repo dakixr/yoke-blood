@@ -38,6 +38,12 @@ pub fn Store.open_cooperation(mut s: Store) needs { std.sys.Fs } fails { Error }
         );
         CREATE INDEX IF NOT EXISTS mailbox_recipient ON mailbox(recipient,id);
         """)?
+    // Tasks created before 0.8 have neither value.
+    for (name,kind) in [("role","TEXT NOT NULL DEFAULT 'general'"),("completed","TEXT")] {
+        if number(mut s.db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='delegated' AND sql LIKE '% $name TEXT%'",[])?==0 {
+            exec(mut s.db,"ALTER TABLE delegated ADD COLUMN $name $kind")?
+        }
+    }
 }
 
 /// Keep only the mode on disk. A detached client's environment must stay private.
@@ -91,8 +97,8 @@ pub struct TaskRecord {
     delivered: bool
 }
 
-pub fn Store.delegate(mut s: Store,owner: str,child: str,id: str,callback: bool) needs { std.sys.Fs,std.sys.Clock } fails { Error } {
-    let _=run(mut s.db,"INSERT INTO delegated(child,owner,task,callback,state,created) VALUES (?,?,?,?,'running',?)",[text(child),text(owner),text(id),flag(callback),text(now())])?
+pub fn Store.delegate(mut s: Store,owner: str,child: str,id: str,callback: bool,role: str = "general") needs { std.sys.Fs,std.sys.Clock } fails { Error } {
+    let _=run(mut s.db,"INSERT INTO delegated(child,owner,task,callback,state,created,role) VALUES (?,?,?,?,'running',?,?)",[text(child),text(owner),text(id),flag(callback),text(now()),text(role)])?
 }
 
 /// A user-started task may wait for the next turn. A yielding worker needs its callback.
@@ -135,8 +141,10 @@ pub fn Store.tasks(mut s: Store,owner: str,task: str = "",active: bool = false,p
     out
 }
 
-pub fn Store.task_state(mut s: Store,id: str,state: str,summary: str) needs { std.sys.Fs } fails { Error } {
-    let _=run(mut s.db,"UPDATE delegated SET state=?,result=? WHERE task=? AND state IN ('running','waiting_for_children')",[text(state),text(summary),text(id)])?
+pub fn Store.task_state(mut s: Store,id: str,state: str,summary: str) needs { std.sys.Fs,std.sys.Clock } fails { Error } {
+    let done=state!="running" && state!="waiting_for_children"
+    let _=run(mut s.db,"UPDATE delegated SET state=?,result=?,completed=? WHERE task=? AND state IN ('running','waiting_for_children')",
+        [text(state),text(summary),if done { text(now()) } else { .Null },text(id)])?
 }
 
 pub fn Store.ack_task(mut s: Store,id: str) needs { std.sys.Fs } fails { Error } {
@@ -199,4 +207,47 @@ priv fn mark_batch(mut db: bsqlite.Database,id: str,batch: Notice) needs { std.s
 
 pub fn Store.mark_notice(mut s: Store,id: str,batch: Notice) needs { std.sys.Fs,std.sys.Clock } fails { Error } {
     write(mut s.db,{ mut db => mark_batch(mut db,id,batch)? })?
+}
+
+/// What people see about a task. The model reads `TaskRecord` instead.
+pub struct TaskView { record: TaskRecord, role: str, completed: str, position: u64 }
+
+pub struct TaskPage { tasks: Vec<TaskView>, more: bool, active: u64, finished: u64 }
+
+priv const VIEW: str = "SELECT child,owner,task,state,substr(result,1,400),created,delivered,role,completed,rowid FROM delegated WHERE "
+
+priv fn task_view(r: Row) -> TaskView fails { Error } {
+    TaskView {
+        record:TaskRecord {child:row_text(r,0)?,owner:row_text(r,1)?,id:row_text(r,2)?,state:row_text(r,3)?,
+            summary:row_text(r,4)?,created:row_text(r,5)?,delivered:row_int(r,6)?==1}
+        role:row_text(r,7)?,completed:row_opt_text(r,8)? ?? "",position:row_int(r,9)?
+    }
+}
+
+/// Newest first. `status` is "active", "finished" or "all". `before` is the last position of the
+/// previous page, or 0. Summaries hold only the start of each result.
+pub fn Store.task_page(mut s: Store,owner: str,status: str,before: u64,limit: u64) -> TaskPage needs { std.sys.Fs } fails { Error } {
+    let page=TaskPage {tasks:[],more:false,active:0,finished:0}
+    let total=number(mut s.db,"SELECT count(*) FROM delegated WHERE owner=?",[text(owner)])?
+    page.active=number(mut s.db,"SELECT count(*) FROM delegated WHERE owner=? AND state IN ('running','waiting_for_children')",[text(owner)])?
+    page.finished=total-page.active
+    let sql="${VIEW}owner=?"
+    let args: Vec<bsqlite.OwnedVal> = [text(owner)]
+    if status=="active" { sql.push(" AND state IN ('running','waiting_for_children')") }
+    if status=="finished" { sql.push(" AND state NOT IN ('running','waiting_for_children')") }
+    if before>0 { sql.push(" AND rowid<?")
+        args.push(int(std.num.min(before,9_223_372_036_854_775_807))) }
+    sql.push(" ORDER BY rowid DESC LIMIT ${limit+1}")
+    for r in rows(mut s.db,sql,args)? {
+        if page.tasks.len()==limit { page.more=true
+            break }
+        page.tasks.push(task_view(r)?)
+    }
+    page
+}
+
+/// The task that created this session, if it is a delegate.
+pub fn Store.parent_task(mut s: Store,child: str) -> Option<TaskView> needs { std.sys.Fs } fails { Error } {
+    let r=first(mut s.db,"${VIEW}child=?",[text(child)])? ?? return .None
+    .Some(task_view(r)?)
 }

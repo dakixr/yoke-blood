@@ -1,5 +1,6 @@
 
 // Appended to the test build only.
+int32_t bn_simulate_viewer(int32_t step);
 int32_t bn_simulate(int32_t step) {
     ByokeComposer *text = composer();
     if (!text) return 0;
@@ -16,5 +17,6 @@ int32_t bn_simulate(int32_t step) {
         [text doCommandBySelector:@selector(insertNewline:)];
         return 1;
     }
-    return text.string.length == 0;
+    if (step == 3) return text.string.length == 0;
+    return bn_simulate_viewer(step);
 }

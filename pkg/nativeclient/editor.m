@@ -7,7 +7,7 @@
 // input methods and wrapping. Blood owns the draft and the surrounding layout.
 // Every function runs on the main thread.
 
-enum { EDITED = 1, SUBMIT = 2, ESCAPE = 3, NEW = 4, PALETTE = 5, REFRESH = 6 };
+enum { EDITED = 1, SUBMIT = 2, ESCAPE = 3, NEW = 4, PALETTE = 5, REFRESH = 6, DRAWN = 7 };
 
 static NSScrollView *g_scroll;
 static NSMutableArray<NSNumber *> *g_events;
@@ -62,6 +62,9 @@ static NSView *metal_view(void) {
             if ([view isKindOfClass:NSClassFromString(@"UiMetalView")]) return view;
     return nil;
 }
+
+NSView *bn_metal_view(void) { return metal_view(); }
+void bn_wake_diagram(void) { post(DRAWN); }
 
 static bool attach(void) {
     NSView *metal = metal_view();

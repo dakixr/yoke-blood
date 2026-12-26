@@ -69,4 +69,16 @@ int32_t bn_composer_event(void) { return 0; }
 int64_t bn_composer_text(uint8_t *output, size_t capacity) { (void)output; (void)capacity; return -1; }
 void bn_composer_focus(void) {}
 int64_t bn_advance(int32_t face, int32_t character) { (void)face; (void)character; return 600; }
+int32_t bn_diagram_draw(const uint8_t *source, size_t length, const uint8_t *theme, size_t theme_length) {
+    (void)source; (void)length; (void)theme; (void)theme_length;
+    return 0;
+}
+int32_t bn_diagram_open(const uint8_t *source, size_t length, const uint8_t *theme, size_t theme_length) {
+    return bn_diagram_draw(source, length, theme, theme_length);
+}
+int32_t bn_diagram_state(void) { return 0; }
+int32_t bn_diagram_width(void) { return 0; }
+int32_t bn_diagram_height(void) { return 0; }
+int32_t bn_diagram_points(void) { return 0; }
+int32_t bn_diagram_take(uint8_t *output, size_t capacity) { (void)output; (void)capacity; return 0; }
 #endif

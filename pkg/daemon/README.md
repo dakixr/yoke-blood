@@ -101,6 +101,11 @@ Use the authenticated `/api/v1/session/{id}` routes below.
 - `POST task` accepts `task`, plus optional `directory`, `role`, `title` and
   `target` with `provider`, `model` and `reasoning_effort`. Use `GET task` to list,
   `GET task/{task_id}` for details and `POST task/{task_id}/cancel` to stop.
+- `GET task?status=active|finished|all` returns a page for the web and native
+  dialogs, newest first, with `active`, `finished` and `total` counts, the
+  session's own `parent` task and `nextCursor`. Rows add `role`, `completedAt`,
+  live `progress` and a 180-byte `preview`. `limit` defaults to 20. The model's
+  `task_status` tool keeps its smaller result.
 - `POST create` starts an independent session with an optional `prompt`.
 - `POST mailbox` accepts `session_id` and `text`. `GET mailbox` supports
   `peer` and `before`. Reading from the UI leaves model delivery pending.
@@ -119,7 +124,9 @@ It fails when expected integration points move. Regenerate the shared HTML
 preview source with `python3 scripts/gen_assets.py` after editing document.js.
 Generate the web table from the reference web directory and the schema
 from the public OpenAPI JSON of an isolated reference daemon. Preserve the
-vendor licences in `licenses` along with the embedded copies.
+vendor licences in `licenses` along with the embedded copies. Mermaid comes from the
+`mermaid` npm package (`dist/mermaid.min.js`). It runs in a sandboxed frame, and the
+page shows only the resulting SVG as an image.
 
 ```sh
 python3 pkg/daemon/gen_assets.py "$PYTHON_ROOT/src/yoke/web"

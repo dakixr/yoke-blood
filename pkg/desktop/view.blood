@@ -10,6 +10,7 @@ priv fn draw(_window: u64,s: State,mut v: ui.View<Msg>) {
     v.stack("window",ui.Box {h:.Fill}) {mut v =>
         layout(mut v,s,p,bg)
         if s.peek!="" { details(mut v,s,p) }
+        if is_dialog(s.panel) { delegates_dialog(mut v,s,p) }
     }
 }
 
@@ -23,8 +24,9 @@ priv fn layout(mut v: ui.View<Msg>,s: State,p: Palette,bg: ui.StyleId) {
                 divider(mut v,p,"line")
             }
             let draft=s.data.session.id=="" && s.panel==""
+            let page=s.panel!="" && !is_dialog(s.panel)
             v.col("body",ui.Box {h:.Fill,max_w:if draft { 792.0 } else { 882.0 },justify:if draft { .Center } else { .Start },pad:ui.Insets.xy(16.0,12.0),gap:10.0}) {mut v =>
-                if s.panel!="" { panel(mut v,s,p) }
+                if page { panel(mut v,s,p) }
                 else if s.data.session.id=="" { welcome(mut v,s,p) }
                 else { transcript(mut v,s,p) }
                 if s.data.recovery!="" {
@@ -50,7 +52,7 @@ priv fn layout(mut v: ui.View<Msg>,s: State,p: Palette,bg: ui.StyleId) {
                         }
                     }
                 }
-                if s.panel=="" || s.panel=="tasks" || s.panel=="inbox" { composer(mut v,s,p) }
+                if !page { composer(mut v,s,p) }
             }
         }
     }
@@ -80,8 +82,7 @@ priv fn header(mut v: ui.View<Msg>,s: State,p: Palette) {
             v.text_box("workspace",workspace(info.directory),.Fill,.Fixed(14.0),label_style(mut v,p.muted,11.0))
         }
         v.on_click(.Reveal)
-        let count: u64=0
-        for task in s.data.tasks { if task.status=="running" || task.status=="waiting_for_children" { count+=1 } }
+        let count=s.data.active
         button(mut v,p,"tasks",if count>0 { "Delegates · $count" } else { "Delegates" },.TogglePanel("tasks"),"quiet")
         button(mut v,p,"options","Rename",.TogglePanel("options"),"quiet")
         button(mut v,p,"pin",if info.pinned { "Unpin" } else { "Pin" },.Pin,"quiet")
@@ -94,7 +95,6 @@ priv fn header(mut v: ui.View<Msg>,s: State,p: Palette) {
 priv fn composer(mut v: ui.View<Msg>,s: State,p: Palette) {
     let info=s.data.session
     let fresh=info.id==""
-    let peer=s.panel=="inbox"
     if s.data.running {
         v.row("status",ui.Box {align:.Center,gap:8.0}) {mut v =>
             symbol(mut v,"waveform",19.0,p.accent)
@@ -102,7 +102,7 @@ priv fn composer(mut v: ui.View<Msg>,s: State,p: Palette) {
             button(mut v,p,"stop","Stop",.Stop,"danger")
         }
     }
-    if !peer {
+    if s.models.len()>0 || !fresh {
         v.row("model-bar",ui.Box {gap:5.0,align:.Center,pad:ui.Insets.xy(10.0,0.0)}) {mut v =>
             let model=nativeclient.Model {provider:info.provider.clone(),model:info.model.clone()}
             for item in s.models {
@@ -135,7 +135,7 @@ priv fn composer(mut v: ui.View<Msg>,s: State,p: Palette) {
             }
         }
     }
-    if !peer && !fresh {
+    if !fresh {
         v.row("cold",ui.Box {align:.Center,gap:9.0,pad:ui.Insets.xy(5.0,0.0)}) {mut v =>
             symbol(mut v,if info.cold { "checkmark.square.fill" } else { "square" },16.0,if info.cold { p.accent } else { p.muted })
             v.text("label","Compact after 30 minutes idle",label_style(mut v,p.text,13.0))
@@ -145,10 +145,6 @@ priv fn composer(mut v: ui.View<Msg>,s: State,p: Palette) {
     }
     v.col("composer",ui.Box {gap:8.0,pad:ui.Insets.xy(7.0,8.0),style:panel_style(mut v,p)}) {mut v =>
         v.row("input",ui.Box {align:.Start,gap:5.0}) {mut v =>
-            if peer {
-                v.field("peer-message","Write a peer message…",s.note,field_style(mut v,p,true,s.note==""),{move text => .Draft(move text)})
-                v.on_key(.Enter,ui.Mods {},.Post)
-            } else {
                 let height=editor_height(s)
                 // The hosted text view covers this slot. The label shows through while the draft is
                 // empty, and stands in for the editor where there is no window.
@@ -159,20 +155,14 @@ priv fn composer(mut v: ui.View<Msg>,s: State,p: Palette) {
                         else if !s.hosted { v.text("draft",s.draft,label_style(mut v,p.text,13.5)) }
                     }
                 }
-            }
         }
         v.row("controls",ui.Box {gap:6.0,align:.Center}) {mut v =>
-            if peer {
-                v.field("peer","Recipient session ID",s.peer,field_style(mut v,p,false,s.peer==""),{move text => .Peer(move text)})
-            } else {
-                button(mut v,p,"image","＋ Image",.Image,"quiet")
-                if s.images.len()>0 { button(mut v,p,"clear","${s.images.len()} attached  ×",.ClearImages,"active") }
-                v.space()
-                if s.panel=="tasks" { button(mut v,p,"delegate","Delegate",.Delegate,"active") }
-                v.text("keys","⇧↩ new line",label_style(mut v,p.muted,10.5))
-            }
+            button(mut v,p,"image","＋ Image",.Image,"quiet")
+            if s.images.len()>0 { button(mut v,p,"clear","${s.images.len()} attached  ×",.ClearImages,"active") }
+            v.space()
+            v.text("keys","⇧↩ new line",label_style(mut v,p.muted,10.5))
             let send=v.style(ui.Style {bg:.Some(p.accent),color:.Some(p.ink),radius:17.0,hover_bg:.Some(ui.Color.mix_srgb(p.accent,p.text,0.15)),font:ui.Font.sized(18.0,ui.FACE_MEDIUM)})
-            v.button_box("send","↑",.Fixed(34.0),.Fixed(34.0),send,if peer { .Post } else { .Send })
+            v.button_box("send","↑",.Fixed(34.0),.Fixed(34.0),send,.Send)
         }
     }
 }

@@ -14,12 +14,40 @@ const { chromium } = require(process.env.HOME + "/.local/share/byoke/node_module
     assert.equal(await frame.getAttribute("sandbox"), "allow-scripts");
     assert.equal(await page.frameLocator(".artifact iframe").locator("#sample").innerText(), "Example");
     await page.locator(".cold-choice input").uncheck();
+    // One valid diagram becomes an inert image. Invalid source stays readable.
+    const viewer = page.locator(".mermaid-viewer");
+    await viewer.waitFor({ timeout: 15000 });
+    assert.equal(await viewer.count(), 1);
+    assert.equal((await page.locator("pre code.language-mermaid").innerText()).trim(), "not a diagram");
+    const zoom = viewer.locator(".mermaid-viewer__zoom");
+    await viewer.hover();
+    await viewer.getByRole("button", { name: "Zoom in" }).click();
+    assert.equal(await zoom.innerText(), "125%");
+    const image = viewer.locator("img");
+    const at = await image.boundingBox();
+    await page.mouse.move(at.x + 60, at.y + 40);
+    await page.mouse.down();
+    await page.mouse.move(at.x + 100, at.y + 60, { steps: 4 });
+    await page.mouse.up();
+    assert.ok(Math.abs((await image.boundingBox()).x - at.x - 40) < 2);
+    await viewer.getByRole("button", { name: "Open full screen" }).click();
+    await page.locator(".mermaid-viewer__dialog[open]").waitFor();
+    if (process.env.UI_SHOT) await page.screenshot({ path: process.env.UI_SHOT.replace(".png", "-diagram.png") });
+    await page.keyboard.press("Escape");
+    await page.locator(".mermaid-viewer__dialog[open]").waitFor({ state: "hidden" });
+
     await page.getByRole("button", { name: "Delegates", exact: true }).first().click();
-    await page.locator(".collab textarea").fill("Review");
-    await page.locator(".send-work").click();
-    await page.locator(".collab label input").check();
-    await page.getByRole("button", { name: "Result", exact: true }).click();
-    assert.equal(await page.locator(".collab pre").innerText(), "Child result");
+    const dialog = page.locator(".delegates-dialog");
+    await dialog.locator("textarea").fill("Review");
+    await dialog.locator(".send-work").click();
+    await dialog.getByRole("button", { name: /^Finished/ }).click();
+    const task = dialog.locator(".delegate-row").filter({ hasText: "Child result" });
+    await task.waitFor();
+    assert.match(await task.innerText(), /general/);
+    assert.match(await dialog.getByRole("button", { name: /^Finished/ }).innerText(), /1/);
+    await task.getByRole("button", { name: "Read result" }).click();
+    assert.equal(await dialog.locator(".task-result pre").innerText(), "Child result");
+    if (process.env.UI_SHOT) await page.screenshot({ path: process.env.UI_SHOT.replace(".png", "-delegates.png") });
     await page.keyboard.press("Escape");
     const row = page.locator(".sidebar .session-card").first();
     assert.ok((await row.boundingBox()).height < 62);
@@ -49,8 +77,17 @@ const { chromium } = require(process.env.HOME + "/.local/share/byoke/node_module
     await history.locator("input").fill("html_render");
     await history.locator("summary").filter({ hasText: /assistant/ }).first().click();
     assert.match(await history.innerText(), /html_render/);
+    await page.locator(".inspector button[aria-label^=Close]").first().click().catch(() => {});
+    await page.goto(process.env.UI_URL);
+    await page.locator("textarea.composer-input").fill("delegate it");
+    await page.keyboard.press("Enter");
+    const link = page.locator(".delegate-link").filter({ hasText: "From chat" });
+    await link.waitFor();
+    await link.filter({ hasText: "Completed" }).waitFor({ timeout: 15000 });
+    await link.click();
+    await page.waitForURL(/session\/(?!demo)/);
     assert.deepEqual(errors, []);
-    console.log("Sandbox, resize, delegate result, appearance and opt-out survived reload");
+    console.log("Sandbox, resize, diagrams, delegate dialog and card, appearance and opt-out survived reload");
   } finally {
     await browser.close();
   }

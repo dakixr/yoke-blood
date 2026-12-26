@@ -14,8 +14,15 @@ def run(binary):
     html = '<div id="sample" style="height:322px">Example</div>'
     replies = [
         {"calls": [["html_render", dict(html=html, title="Example", height=222)]]},
-        {"text": "OK"},
+        {
+            "text": "```mermaid\nflowchart LR\n  A[Prompt] --> B[Model]\n```\n\n"
+            "```mermaid\nnot a diagram\n```"
+        },
         {"text": "Child result"},
+        {"calls": [["delegate_task", dict(task="Check", title="From chat")]]},
+        {"text": "Second result"},
+        {"text": "Done"},
+        {"text": "Done"},
     ]
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         with start(binary, Path(tmp) / "home", replies=replies) as (_, record):

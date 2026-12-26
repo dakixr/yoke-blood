@@ -138,7 +138,8 @@ priv fn table(mut v: ui.View<Msg>,p: Palette,m: Metrics,key: str,rows: Vec<str>,
 }
 
 /// Copy always uses the source, so the caps below only limit what is drawn.
-priv fn message_text(mut v: ui.View<Msg>,p: Palette,m: Metrics,source: str,width: f32) {
+priv fn message_text(mut v: ui.View<Msg>,p: Palette,s: State,source: str,width: f32) {
+    let m=s.metrics
     let content=source[0..source.floor_char_boundary(std.num.min(source.len(),65536))].clone()
     let lines=content.split("\n")
     let i: u64=0
@@ -152,6 +153,13 @@ priv fn message_text(mut v: ui.View<Msg>,p: Palette,m: Metrics,source: str,width
             let block: Vec<str>=[]
             while i<count && !lines[i].trim().starts_with("```") { block.push(lines[i].clone()); i+=1 }
             i+=1
+            if text.lower()=="```mermaid" {
+                let chart=std.text.join(block,"\n").trim().clone()
+                if s.diagrams.lookup("${s.theme}\n$chart") is .Some(d) {
+                    if !d.image.is_none() { diagram(mut v,p,"diagram$at",d,chart,width)
+                        continue }
+                }
+            }
             v.col("code$at",ui.Box {style:panel_style(mut v,p),pad:ui.Insets.xy(11.0,10.0)}) {mut v =>
                 v.text("text",std.text.join(block,"\n"),label_style(mut v,p.text,12.0,ui.FACE_MONO))
             }

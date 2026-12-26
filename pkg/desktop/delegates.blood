@@ -1,0 +1,136 @@
+/// The delegates and inbox dialog, drawn over the conversation.
+namespace desktop
+
+priv fn is_dialog(panel: str) -> bool { panel=="tasks" || panel=="inbox" }
+
+priv fn task_status(p: Palette,t: nativeclient.Task) -> (str,ui.Color) {
+    if t.blocked { return ("Needs you",p.attention) }
+    match t.status {
+        "running" => ("Running",p.working),
+        "waiting_for_children" => ("Waiting for child tasks",p.attention),
+        "completed" => ("Completed",p.muted),
+        "failed" => ("Failed",p.danger),
+        "cancelled" => ("Cancelled",p.muted),
+        "recovered" => ("Recovered",p.muted),
+        _ => (t.status.clone(),p.muted),
+    }
+}
+
+priv fn delegates_dialog(mut v: ui.View<Msg>,s: State,p: Palette) {
+    let scrim=v.style(ui.Style {overlay:true,blocks_input:true,bg:.Some(ui.Color.from_rgb(0,0.42))})
+    v.stack("dialog",ui.Box {h:.Fill,style:scrim}) {mut v =>
+        v.rect("backdrop",ui.Box {h:.Fill,style:v.style(ui.Style {bg:.Some(ui.Color.clear())})})
+        v.on_click(.Close)
+        v.col("center",ui.Box {h:.Fill,align:.Center,justify:.Center,pad:ui.Insets.all(16.0)}) {mut v =>
+            let card=v.style(ui.Style {overlay:true,blocks_input:true,bg:.Some(p.base),border:.Some(p.strong),border_w:1.0,radius:12.0,clip_children:true,
+                shadow_blur:40.0,shadow_dy:14.0,shadow_alpha:0.4})
+            v.col("card",ui.Box {max_w:840.0,h:.Fixed(std.num.min(680.0,v.height()*0.85)),style:card}) {mut v =>
+                v.row("header",ui.Box {align:.Center,gap:4.0,pad:ui.Insets.xy(20.0,14.0)}) {mut v =>
+                    v.text("title",if s.panel=="tasks" { "Delegates" } else { "Inbox" },label_style(mut v,p.text,18.0,ui.FACE_SEMIBOLD))
+                    v.space()
+                    button(mut v,p,"tasks","Delegates",.Show("tasks"),if s.panel=="tasks" { "active" } else { "quiet" })
+                    button(mut v,p,"inbox","Inbox",.Show("inbox"),if s.panel=="inbox" { "active" } else { "quiet" })
+                    button(mut v,p,"close","Close",.Close,"quiet")
+                }
+                divider(mut v,p,"top")
+                if s.panel=="tasks" { task_list(mut v,s,p) } else { mail_list(mut v,s,p) }
+                divider(mut v,p,"bottom")
+                v.row("form",ui.Box {align:.Center,gap:8.0,pad:ui.Insets.xy(20.0,12.0)}) {mut v =>
+                    if s.panel=="tasks" {
+                        v.field("task","Describe a self-contained task…",s.task,field_style(mut v,p,false,s.task==""),{move text => .Task(move text)})
+                        v.on_key(.Enter,ui.Mods {},.Delegate)
+                        button(mut v,p,"send","Delegate task",.Delegate,"primary")
+                    } else {
+                        v.col("peer",ui.Box {w:.Fixed(200.0)}) {mut v => v.field("id","Recipient session ID",s.peer,field_style(mut v,p,false,s.peer==""),{move text => .Peer(move text)}) }
+                        v.field("note","Message…",s.note,field_style(mut v,p,false,s.note==""),{move text => .Note(move text)})
+                        v.on_key(.Enter,ui.Mods {},.Post)
+                        button(mut v,p,"send","Send message",.Post,"primary")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn task_list(mut v: ui.View<Msg>,s: State,p: Palette) {
+    let muted=label_style(mut v,p.muted,12.0)
+    let page=s.tasks
+    if page.parent is .Some(up) {
+        v.row("parent",ui.Box {align:.Center,gap:9.0,pad:ui.Insets.xy(20.0,9.0)}) {mut v =>
+            v.text("title",compact(up.title,60),label_style(mut v,p.text,13.0,ui.FACE_SEMIBOLD))
+            v.text("status",task_status(p,up).0,muted)
+            v.text("time",up.elapsed,muted)
+            v.space()
+            button(mut v,p,"open","Open parent",.Open(up.owner.clone()),"quiet")
+        }
+        divider(mut v,p,"under-parent")
+    }
+    v.row("filters",ui.Box {align:.Center,gap:4.0,pad:ui.Insets.xy(20.0,9.0)}) {mut v =>
+        button(mut v,p,"active","Active   ${page.active}",.Filter("active"),if s.filter=="active" { "active" } else { "quiet" })
+        button(mut v,p,"finished","Finished   ${page.finished}",.Filter("finished"),if s.filter=="finished" { "active" } else { "quiet" })
+        button(mut v,p,"all","All   ${page.active+page.finished}",.Filter("all"),if s.filter=="all" { "active" } else { "quiet" })
+        v.space()
+        if s.cursors.len()>1 { button(mut v,p,"previous","Previous",.TaskPage(false),"quiet") }
+        if s.cursors.len()>1 || page.next!="" { v.text("page","Page ${s.cursors.len()}",muted) }
+        if page.next!="" { button(mut v,p,"next","Next",.TaskPage(true),"quiet") }
+    }
+    divider(mut v,p,"under-filters")
+    v.scroll("tasks-${s.filter}-${s.cursors.len()}",ui.Box {h:.Fill,pad:ui.Insets.xy(20.0,0.0)}) {mut v =>
+        if page.tasks.len()==0 {
+            v.col("empty",ui.Box {pad:ui.Insets.xy(0.0,16.0)}) {mut v => v.text("text",if s.filter=="all" { "No delegated tasks." } else { "No ${s.filter} delegates." },muted) }
+        }
+        for t in page.tasks {
+            let live=nativeclient.active(t)
+            let (label,ink)=task_status(p,t)
+            v.col(t.id,ui.Box {}) {mut v =>
+                v.row("row",ui.Box {gap:14.0,pad:ui.Insets.xy(0.0,13.0)}) {mut v =>
+                    v.rect("edge",ui.Box {w:.Fixed(3.0),h:.Fill,style:v.style(ui.Style {bg:.Some(if live { p.working } else if t.status=="failed" { p.danger } else { p.strong })})})
+                    v.col("copy",ui.Box {gap:5.0}) {mut v =>
+                        v.text("title",compact(t.title,70),label_style(mut v,p.text,13.0,ui.FACE_SEMIBOLD))
+                        v.text("meta","${t.role}    ${t.model}",label_style(mut v,p.muted,11.0))
+                        if t.note!="" { v.text_box("note",compact(t.note,95),.Fill,.Fixed(17.0),muted) }
+                    }
+                    v.col("state",ui.Box {w:.Hug,gap:5.0,align:.End}) {mut v =>
+                        v.text("status",label,label_style(mut v,ink,11.0,ui.FACE_MEDIUM))
+                        v.text("time",t.elapsed,label_style(mut v,p.muted,11.0,ui.FACE_MONO))
+                    }
+                    v.row("actions",ui.Box {w:.Hug,gap:2.0}) {mut v =>
+                        button(mut v,p,"open","Open child",.Open(t.child.clone()),"quiet")
+                        if live { button(mut v,p,"cancel","Cancel",.Cancel(t.id.clone()),"danger") }
+                        else { button(mut v,p,"result",if s.reading==t.id { "Close result" } else { "Read result" },.Result(t.id.clone()),"quiet") }
+                    }
+                }
+                if s.reading==t.id {
+                    v.col("result",ui.Box {gap:6.0,style:panel_style(mut v,p),pad:ui.Insets.all(12.0)}) {mut v =>
+                        message_text(mut v,p,s,if s.detail=="" { "No result text was recorded." } else { s.detail.clone() },std.num.min(840.0,v.width()-32.0)-66.0)
+                        button(mut v,p,"copy","Copy result",.Copy(s.detail.clone()),"quiet")
+                    }
+                    v.spacer("after",.Fill,.Fixed(12.0))
+                }
+                divider(mut v,p,"line")
+            }
+        }
+    }
+}
+
+priv fn mail_list(mut v: ui.View<Msg>,s: State,p: Palette) {
+    v.scroll("mail",ui.Box {h:.Fill,gap:4.0,pad:ui.Insets.xy(20.0,12.0)}) {mut v =>
+        v.row("self",ui.Box {align:.Center,gap:6.0}) {mut v =>
+            v.text("id","This session: ${s.data.session.id}",label_style(mut v,p.muted,11.0,ui.FACE_MONO))
+            button(mut v,p,"copy","Copy",.Copy(s.data.session.id.clone()),"quiet")
+        }
+        if s.mail.len()==0 { v.text("empty","No peer messages yet.",label_style(mut v,p.muted,12.0)) }
+        for i in 0..s.mail.len() {
+            let item=s.mail[i]
+            v.col_ix(i,ui.Box {gap:6.0,pad:ui.Insets.xy(0.0,8.0)}) {mut v =>
+                v.row("from",ui.Box {align:.Center}) {mut v =>
+                    button(mut v,p,"peer","↗ ${item.sender}",.Open(item.sender.clone()),"quiet")
+                    v.space()
+                    button(mut v,p,"reply","Reply",.Peer(item.sender.clone()),"quiet")
+                }
+                v.text("message",item.text,label_style(mut v,p.text,13.0))
+                divider(mut v,p,"line")
+            }
+        }
+    }
+}

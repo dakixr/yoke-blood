@@ -112,6 +112,16 @@ def tasks(binary):
         assert api(peer.rstrip("/"))["parentTitle"] == "Root"
         assert api("session/root")["activeDelegates"] == 0
         assert "summary" not in api(base + "task")["tasks"][0]
+        page = api(base + "task?status=finished&limit=1")
+        row = page["tasks"][0]
+        assert (page["active"], page["finished"], page["total"]) == (0, 1, 1)
+        assert row["preview"] == "exact child answer" and row["role"] == "general"
+        assert row["completedAt"] >= row["createdAt"] and page["nextCursor"] is None
+        assert api(base + "task?status=active")["tasks"] == []
+        assert api(base + "task?status=bad", status=422) is None
+        assert api(task)["completedAt"] == row["completedAt"]
+        up = api(peer + "task?status=all")
+        assert up["parent"]["taskID"] == child["taskID"] and up["parentTitle"] == "Root"
         assert len(requests()) == 1
         assert not api(base + "message")
         turn(api, "continue")
@@ -135,6 +145,55 @@ def tasks(binary):
         print(
             "delegation, single callback, task ownership, independent session and mailbox passed"
         )
+
+
+def paging(binary):
+    """Pages cover every task once, newest first, and older databases gain the columns."""
+    with fixture(binary, []) as (api, db, requests):
+        for n in range(5):
+            api("session", dict(id=f"c{n}", title=f"Child {n}", location=dict(directory="/tmp")))
+        for n in range(5):
+            db.execute(
+                "INSERT INTO delegated(child,owner,task,callback,state,result,created) VALUES (?,'root',?,0,?,?,?)",
+                (f"c{n}", f"t{n}", "failed" if n % 2 else "completed", "é" * 300, f"2026-01-0{n + 1}T00:00:00Z"),
+            )
+        db.commit()
+        seen, cursor = [], ""
+        while cursor is not None:
+            page = api(base + "task?status=finished&limit=2" + (f"&cursor={cursor}" if cursor else ""))
+            assert page["finished"] == 5 and len(page["tasks"]) <= 2
+            seen += [t["taskID"] for t in page["tasks"]]
+            assert all(t["preview"].endswith("…") and t["completedAt"] is None for t in page["tasks"])
+            cursor = page["nextCursor"]
+        assert seen == ["t4", "t3", "t2", "t1", "t0"]
+        print("task pages passed")
+
+
+def upgrade(binary):
+    """A 0.7 database keeps its tasks and works after the columns are added, twice."""
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp) / "home"
+        with start(binary, home) as (_, record):
+            for name in ("root", "old"):
+                body = dict(id=name, title=name, location=dict(directory=tmp))
+                path = call(record, "session", body)[1]["data"]["databasePath"]
+        with sqlite3.connect(path) as db:
+            db.execute("DROP TABLE delegated")
+            db.execute("""CREATE TABLE delegated (
+            child TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+            owner TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            task TEXT UNIQUE NOT NULL, callback INTEGER NOT NULL, state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '',
+            created TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0
+        )""")
+            db.execute("INSERT INTO delegated VALUES ('old','root','t',0,'completed','kept','2026-01-01T00:00:00Z',1)")
+        db.close()
+        for _ in range(2):
+            with start(binary, home) as (_, record):
+                page = call(record, "session/root/task?status=all")[1]["data"]
+                assert [(t["preview"], t["role"]) for t in page["tasks"]] == [("kept", "general")]
+        with sqlite3.connect(path) as db:
+            assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        print("0.7 task table upgrade passed")
 
 
 def tools(binary):
@@ -295,6 +354,8 @@ if __name__ == "__main__":
     for case in (
         cold,
         tasks,
+        paging,
+        upgrade,
         tools,
         prompt_override,
         detached,

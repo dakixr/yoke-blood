@@ -24,8 +24,10 @@ through an interactive zsh so provider settings from the user's shell apply.
 - The sun or moon beside the title opens **Appearance**: byoke, GitHub, Nord,
   Dracula, Tokyo Night and Catppuccin, each dark or light. The choice persists.
 - The header has **Delegates**, **Rename**, **Pin**, **Inspect**, **Compact** and
-  **Settle**. Delegates lists tasks, results and the parent link. Enter a
-  task in the editor there and choose **Delegate**. **Inbox** holds peer messages.
+  **Settle**. The Delegates dialog filters tasks by active or finished, shows
+  progress and elapsed time, and opens, cancels or reads each one. Enter a task at
+  the bottom to delegate it. **Inbox** holds peer messages.
+- Mermaid blocks appear as diagrams. Click one to zoom and pan.
 - **⌘K** opens the command palette, **⌘R** refreshes and **Esc** returns to the
   conversation. Unsent drafts stay in memory per session until the window closes.
 
@@ -41,6 +43,9 @@ documents. The preview caps long replies at 500 lines or 64 KiB.
 The editor is an AppKit text view placed over the Metal view, so selection, undo and
 input methods work as in other Mac apps. `editor.m` owns it. `settle` in `main.blood`
 keeps its frame, the hover popup and the scroll position in step with the layout.
+Mermaid runs in a hidden WebKit view (`diagram.m`) that has no network, storage or
+navigation. It loads its few files from the daemon over the Unix socket. The
+transcript shows a snapshot, and the viewer reuses the web client's.
 Palettes in `themes.blood` match `pkg/daemon/web/assets/css/themes.css`.
 
 ## Build and test

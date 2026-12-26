@@ -1,6 +1,7 @@
 import { html, useEffect, useRef, useState } from "../../vendor/htm-preact.js";
 import { api } from "../api/client.js";
 import { controller } from "../state/controller.js";
+import { DelegateList } from "./delegates.js";
 
 const path = (id) => "/api/v1/session/" + encodeURIComponent(id);
 const report = (error) => controller.notice(error.message || String(error));
@@ -72,45 +73,55 @@ export function ColdChoice({ session, busy }) {
   >`;
 }
 
-function Panel({ id, close }) {
-  const dialog = useRef(null);
-  const [view, setView] = useState("Delegates");
-  const [tasks, setTasks] = useState([]);
-  const [mail, setMail] = useState([]);
-  const [parent, setParent] = useState(null);
-  const [finished, setFinished] = useState(false);
-  const retry = useRef(null);
-  const [detail, setDetail] = useState(null);
-  const [text, setText] = useState("");
-  const [peer, setPeer] = useState("");
-  const [sending, setSending] = useState(false);
-  const [version, refresh] = useState(0);
-  const base = path(id);
+function Inbox({ id, open, reply, version }) {
+  const [mail, setMail] = useState(null);
   useEffect(() => {
-    dialog.current.showModal();
-  }, []);
-  useEffect(() => {
-    let current = true,
-      timer;
-    async function read() {
+    let current = true;
+    let timer;
+    const read = async () => {
       try {
-        const { data } = await api.request(base + (view === "Delegates" ? "/task" : "/mailbox"));
-        if (!current) return;
-        if (view === "Delegates") {
-          setTasks(data.tasks.filter((t) => t.parentSessionID === id));
-          setParent(data.parentSessionID);
-        } else setMail(data.messages);
-        timer = setTimeout(read, 3000);
-      } catch (e) {
-        if (current) report(e);
+        const { data } = await api.request(path(id) + "/mailbox");
+        if (current) setMail(data.messages);
+      } catch (error) {
+        if (current) report(error);
       }
-    }
-    read();
+      if (current) timer = setTimeout(read, 3000);
+    };
+    void read();
     return () => {
       current = false;
       clearTimeout(timer);
     };
-  }, [base, view, version]);
+  }, [id, version]);
+  return html`<div class="delegates-scroll">
+    <p class="session-key">This session: <code>${id}</code></p>
+    ${mail && !mail.length ? html`<p class="delegates-empty muted">No peer messages yet.</p>` : null}
+    ${(mail || []).map(
+      (m) =>
+        html`<section class="peer-message" key=${m.id}>
+          <div class="task-result__heading">
+            <button class="quiet-button" onClick=${() => open(m.from)}>↗ ${m.from}</button>
+            <button class="quiet-button" onClick=${() => reply(m.from)}>Reply</button>
+          </div>
+          <pre>${m.text}</pre>
+        </section>`,
+    )}
+  </div>`;
+}
+
+function Panel({ id, close }) {
+  const dialog = useRef(null);
+  const retry = useRef(null);
+  const [view, setView] = useState("Delegates");
+  const [text, setText] = useState("");
+  const [peer, setPeer] = useState("");
+  const [sending, setSending] = useState(false);
+  const [version, setVersion] = useState(0);
+  const base = path(id);
+  const delegating = view === "Delegates";
+  useEffect(() => {
+    dialog.current.showModal();
+  }, []);
   async function send(e) {
     e.preventDefault();
     if (sending || !text.trim()) return;
@@ -119,120 +130,75 @@ function Panel({ id, close }) {
     const { requestID } = retry.current;
     setSending(true);
     try {
-      if (view === "Delegates") await api.json(base + "/task", "POST", { task: text, requestID });
+      if (delegating) await api.json(base + "/task", "POST", { task: text, requestID });
       else await api.json(base + "/mailbox", "POST", { session_id: peer.trim(), text, requestID });
       retry.current = null;
       setText("");
-      refresh((v) => v + 1);
-    } catch (e) {
-      report(e);
+      setVersion((v) => v + 1);
+    } catch (error) {
+      report(error);
     } finally {
       setSending(false);
     }
   }
-  async function taskAction(t, cancel) {
-    const url = base + "/task/" + encodeURIComponent(t.taskID);
-    try {
-      if (cancel) {
-        if (!confirm("Cancel this task and its descendants?")) return;
-        await api.json(url + "/cancel", "POST", {});
-        refresh((v) => v + 1);
-      } else setDetail((await api.request(url)).data);
-    } catch (e) {
-      report(e);
-    }
-  }
-  function open(id) {
+  function open(target) {
     close();
-    controller.selectSession(id);
+    controller.selectSession(target);
   }
   function dismiss(e) {
     if (e.target !== dialog.current) return;
     const rect = dialog.current.getBoundingClientRect();
-    if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom)
-      close();
+    if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) close();
   }
-  const active = tasks.filter((t) => ["running", "waiting_for_children"].includes(t.status));
   return html`<dialog
     ref=${dialog}
-    class="collab"
-    aria-label="Session coordination"
+    class="delegates-dialog"
+    aria-labelledby="delegates-title"
     onClose=${close}
     onClick=${dismiss}
   >
-    <header><strong>Session activity</strong><button onClick=${close} aria-label="Close">✕</button></header>
-    <nav>
-      ${["Delegates", "Inbox"].map(
-        (name) =>
-          html`<button
-            aria-pressed=${view === name}
-            onClick=${() => {
-              setView(name);
-              setText("");
-              setDetail(null);
-            }}
-          >
-            ${name}
-          </button>`,
-      )}
-    </nav>
-    <small class="session-key">${id}</small>
-    ${view === "Delegates"
-      ? html`
-          ${parent && html`<button onClick=${() => open(parent)}>↑ Parent session</button>`}
-          ${tasks.length > active.length &&
-          html`<label
-            ><input type="checkbox" checked=${finished} onChange=${(e) => setFinished(e.target.checked)} />
-            Show finished</label
-          >`}
-          ${!active.length && !finished && html`<p>No active delegates.</p>`}
-          ${(finished ? tasks : active).map(
-            (t) =>
-              html`<section key=${t.taskID}>
-                <button onClick=${() => open(t.childSessionID)}>↗ ${t.title}</button
-                ><small
-                  >${t.status.replaceAll("_", " ")} ·
-                  ${t.selection.model}${t.permissionPending
-                    ? " · Needs permission"
-                    : t.questionPending
-                      ? " · Needs an answer"
-                      : ""}</small
-                >
-                ${["running", "waiting_for_children"].includes(t.status)
-                  ? html`<button onClick=${() => taskAction(t, true)}>Cancel</button>`
-                  : html`<button onClick=${() => taskAction(t, false)}>Result</button>`}
-                ${detail?.taskID === t.taskID && html`<pre>${detail.summary || detail.status}</pre>`}
-              </section>`,
-          )}
-        `
-      : html`
-          ${!mail.length && html`<p>No peer messages yet.</p>`}
-          ${mail.map(
-            (m) =>
-              html`<section key=${m.id}>
-                <button onClick=${() => open(m.from)}>↗ ${m.from}</button
-                ><button onClick=${() => setPeer(m.from)}>Reply</button>
-                <pre>${m.text}</pre>
-              </section>`,
-          )}
-        `}
-    <form onSubmit=${send}>
-      ${view === "Inbox" &&
-      html`<input
-        placeholder="Recipient session ID"
-        required
-        value=${peer}
-        onInput=${(e) => setPeer(e.target.value)}
-      />`}
+    <header class="delegates-header">
+      <h2 id="delegates-title">${view}</h2>
+      <nav>
+        ${["Delegates", "Inbox"].map(
+          (name) =>
+            html`<button
+              class="quiet-button"
+              aria-pressed=${view === name}
+              onClick=${() => {
+                setView(name);
+                setText("");
+              }}
+            >
+              ${name}
+            </button>`,
+        )}
+        <button class="quiet-button" aria-label="Close delegates" onClick=${close}>Close</button>
+      </nav>
+    </header>
+    ${delegating
+      ? html`<${DelegateList} id=${id} open=${open} version=${version} />`
+      : html`<${Inbox} id=${id} open=${open} reply=${setPeer} version=${version} />`}
+    <form class="delegates-form" onSubmit=${send}>
+      ${delegating
+        ? null
+        : html`<input
+            aria-label="Recipient session ID"
+            placeholder="Recipient session ID"
+            required
+            value=${peer}
+            onInput=${(e) => setPeer(e.target.value)}
+          />`}
       <textarea
+        aria-label=${delegating ? "New task" : "Message"}
         required
-        rows="3"
-        placeholder=${view === "Delegates" ? "Describe a self-contained task…" : "Message…"}
+        rows="2"
+        placeholder=${delegating ? "Describe a self-contained task…" : "Message…"}
         value=${text}
         onInput=${(e) => setText(e.target.value)}
       ></textarea>
-      <button class="send-work" disabled=${sending || !text.trim()}>
-        ${view === "Delegates" ? "Delegate task" : "Send message"}
+      <button class="primary small send-work" disabled=${sending || !text.trim()}>
+        ${delegating ? "Delegate task" : "Send message"}
       </button>
     </form>
   </dialog>`;
@@ -240,7 +206,7 @@ function Panel({ id, close }) {
 
 export function ActivityMenu({ id, count }) {
   const [open, setOpen] = useState(false);
-  return html`<button class="header-action" onClick=${() => setOpen(true)}>
+  return html`<button class="header-action" aria-haspopup="dialog" aria-expanded=${open} onClick=${() => setOpen(true)}>
       Delegates${count ? html`<span class="task-count">${count}</span>` : null}
     </button>
     ${open && html`<${Panel} id=${id} close=${() => setOpen(false)} />`}`;

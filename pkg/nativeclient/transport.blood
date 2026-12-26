@@ -6,6 +6,13 @@ pub shareable extern service Socket {
     priv fn composer_event() -> i32 = "bn_composer_event";
     priv fn composer_text(mut out: [u8]) -> i64 = "bn_composer_text";
     priv fn composer_focus() = "bn_composer_focus";
+    priv fn diagram_draw(source: [u8],theme: [u8]) -> i32 = "bn_diagram_draw";
+    priv fn diagram_open(source: [u8],theme: [u8]) -> i32 = "bn_diagram_open";
+    priv fn diagram_state() -> i32 = "bn_diagram_state";
+    priv fn diagram_width() -> i32 = "bn_diagram_width";
+    priv fn diagram_height() -> i32 = "bn_diagram_height";
+    priv fn diagram_points() -> i32 = "bn_diagram_points";
+    priv fn diagram_take(mut out: [u8]) -> i32 = "bn_diagram_take";
     priv fn advance(face: i32,character: i32) -> i64 = "bn_advance";
     priv fn now() -> i64 = "bn_now";
     priv fn minutes(epoch: i64) -> i64 = "bn_minutes";

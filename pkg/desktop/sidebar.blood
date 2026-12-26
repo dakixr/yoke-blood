@@ -90,6 +90,7 @@ priv fn session_row(mut v: ui.View<Msg>,s: State,p: Palette,item: nativeclient.S
                     let name=compact(workspace(item.directory),if item.delegate { 14 } else { 22 })
                     v.text_box("project",if item.delegate { "↳ Delegate · $name" } else { name },.Fill,.Fixed(14.0),label_style(mut v,p.muted,11.5,ui.FACE_MEDIUM))
                     if item.pinned { symbol(mut v,"pin.fill",10.0,p.muted) }
+                    if item.delegates>0 && !inside { v.text("delegates",if item.delegates==1 { "1 delegate" } else { "${item.delegates} delegates" },label_style(mut v,p.muted,10.0)) }
                     let (label,ink)=status(p,item)
                     if inside && (item.state=="" || item.state=="error") {
                         v.text("settle","✓ Settle",label_style(mut v,p.muted,11.0,ui.FACE_MEDIUM))

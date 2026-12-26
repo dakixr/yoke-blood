@@ -49,7 +49,7 @@ priv fn transcript(mut v: ui.View<Msg>,s: State,p: Palette) {
                         byline(mut v,p,m,"You")
                     } else {
                         byline(mut v,p,m,if m.role=="assistant" { "Assistant" } else { "Session" })
-                        v.col("answer",ui.Box {gap:5.0}) {mut v => message_text(mut v,p,s.metrics,m.text,answer) }
+                        v.col("answer",ui.Box {gap:5.0}) {mut v => message_text(mut v,p,s,m.text,answer) }
                     }
                 }
             }
@@ -73,10 +73,7 @@ priv fn panel(mut v: ui.View<Msg>,s: State,p: Palette) {
     let title=label_style(mut v,p.text,16.0,ui.FACE_SEMIBOLD)
     let muted=label_style(mut v,p.muted,13.0)
     v.row("navigation",ui.Box {gap:7.0,align:.Center}) {mut v =>
-        if s.panel=="inbox" || s.panel=="tasks" {
-            button(mut v,p,"tasks","Tasks",.TogglePanel("tasks"),if s.panel=="tasks" { "active" } else { "" })
-            button(mut v,p,"inbox","Inbox",.TogglePanel("inbox"),if s.panel=="inbox" { "active" } else { "" })
-        } else { v.text("heading",match s.panel { "models" => "Model and reasoning", "themes" => "Appearance", "commands" => "Command palette", "inspect" => "Usage and model context", _ => "Session settings" },title) }
+        v.text("heading",match s.panel { "models" => "Model and reasoning", "themes" => "Appearance", "commands" => "Command palette", "inspect" => "Usage and model context", _ => "Session settings" },title)
         v.space()
         button(mut v,p,"close","Back to chat",.Close)
     }
@@ -162,33 +159,6 @@ priv fn panel(mut v: ui.View<Msg>,s: State,p: Palette) {
             v.row("context",ui.Box {gap:8.0}) {mut v =>
                 button(mut v,p,"cold",if info.cold { "Cold compaction on" } else { "Cold compaction off" },.Cold,if info.cold { "active" } else { "" })
                 button(mut v,p,"compact","Compact now",.Compact)
-            }
-        } else if s.panel=="tasks" {
-            if info.parent!="" { button(mut v,p,"parent","Open parent",.Open(info.parent.clone())) }
-            if s.data.tasks.len()==0 { v.text("empty","Describe a task below, then choose Delegate.",muted) }
-            for task in s.data.tasks {
-                v.row(task.id,ui.Box {align:.Center,gap:9.0}) {mut v =>
-                    button(mut v,p,"open",compact(task.title,36),.Open(task.child.clone()))
-                    v.text("status",task.status.replace("_"," "),muted)
-                    v.space()
-                    if task.status=="running" || task.status=="waiting_for_children" {
-                        button(mut v,p,"cancel","Cancel",.Cancel(task.id.clone()),"danger")
-                    } else { button(mut v,p,"result","Result",.Result(task.id.clone())) }
-                }
-            }
-            if s.detail!="" { message_text(mut v,p,s.metrics,s.detail,std.num.min(850.0,v.width()-rail_width(v.width())-33.0)) }
-        } else if s.panel=="inbox" {
-            if s.mail.len()==0 { v.text("empty","No peer messages yet.",muted) }
-            for i in 0..s.mail.len() {
-                let item=s.mail[i]
-                v.col_ix(i,ui.Box {gap:6.0,pad:ui.Insets.all(10.0),style:panel_style(mut v,p)}) {mut v =>
-                    v.row("from",ui.Box {align:.Center,gap:8.0}) {mut v =>
-                        button(mut v,p,"peer",item.sender,.Open(item.sender.clone()))
-                        v.space()
-                        button(mut v,p,"reply","Reply",.Peer(item.sender.clone()),"active")
-                    }
-                    v.text("message",item.text,label_style(mut v,p.text,14.0))
-                }
             }
         }
     }

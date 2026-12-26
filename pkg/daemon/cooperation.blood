@@ -11,6 +11,42 @@ priv fn task_json(s: Server,mut db: store.Store,t: store.TaskRecord,detail: bool
     o.done()
 }
 
+/// Extends the model's view of a task for the web and native dialogs.
+priv fn task_view(s: Server,mut db: store.Store,t: store.TaskView) -> str needs { Needs } fails { store.Error } {
+    let base=task_json(s,mut db,t.record,false)?
+    let extra=yoke.Obj.new().str("role",t.role).raw("completedAt",nullable(t.completed))
+        .str("progress",runtime(s,t.record.child).activity).str("preview",clip(t.record.summary)).done()
+    "${base[0..base.len()-1]},${extra[1..]}"
+}
+
+/// One line of at most 180 bytes.
+priv fn clip(text: str) -> str {
+    let line=text.replace("\r"," ").replace("\n"," ")
+    let short=line[0..line.floor_char_boundary(std.num.min(180,line.len()))].clone()
+    if short.len()<line.len() { "$short…" } else { short }
+}
+
+/// `status` selects a page for people. Without it the original compact list is returned.
+priv fn task_page(s: Server,mut db: store.Store,id: str,r: Request) -> Response needs { Needs } fails { store.Error } {
+    let status=param(r,"status")
+    if !["active","finished","all"].any({ x => x==status }) { return bad() }
+    let before=if param(r,"cursor")=="" { 0 } else { std.num.parse_u64(param(r,"cursor")) ?? return bad() }
+    let page=db.task_page(id,status,before,if r.query.contains("limit") { page_limit(r) } else { 20 })?
+    let items: Vec<str> = []
+    let last: u64=0
+    for t in page.tasks { last=t.position
+        items.push(task_view(s,mut db,t)?) }
+    let parent: str="null"
+    let title: str=""
+    if db.parent_task(id)? is .Some(task) {
+        parent=task_view(s,mut db,task)?
+        title=db.info(task.record.owner)?.title ?? ""
+    }
+    data(yoke.Obj.new().raw("tasks",yoke.json_list(items)).raw("active","${page.active}").raw("finished","${page.finished}")
+        .raw("total","${page.active+page.finished}").raw("nextCursor",if page.more { q("$last") } else { "null" })
+        .raw("parent",parent).raw("parentTitle",nullable(title)).done())
+}
+
 priv fn task_list(s: Server,mut db: store.Store,id: str) -> Response needs { Needs } fails { store.Error } {
     let items: Vec<str> = []
     let parent: str=""
@@ -144,7 +180,7 @@ priv fn spawn_conversation(mut s: Server,mut db: store.Store,id: str,a: std.json
     let info=db.set_model(child,.Some(provider),.Some(model),.Some(effort),.Some(m.context_window))?
     let task="task_${store.new_entry_id()?}"
     if owned {
-        db.delegate(id,child,task,agent)?
+        db.delegate(id,child,task,agent,role)?
         let _=publish(s,mut db,id,"session.task.updated",yoke.Obj.new().str("taskID",task).str("status","running").done())?
     }
     let _=publish(s,mut db,child,"session.created",yoke.Obj.new().str("sessionID",child).done())?
@@ -220,7 +256,10 @@ priv fn perform_action(mut s: Server,mut db: store.Store,id: str,name: str,a: st
     let task=db.tasks(id,key)?.get_cloned(0) ?? return missing()
     if name=="task_status" {
         if agent && task.owner==id { db.ack_task(key)? }
-        return data(task_json(s,mut db,task,true)?)
+        if agent { return data(task_json(s,mut db,task,true)?) }
+        let view=db.parent_task(task.child)? ?? return missing()
+        let body=task_view(s,mut db,view)?
+        return data("${body[0..body.len()-1]},\"summary\":${q(task.summary)}}")
     }
     if task.owner!=id { return missing() }
     if name=="task_cancel" {

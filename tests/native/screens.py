@@ -33,6 +33,19 @@ SCENE = """
         s.sessions[1].state="running"
         s.sessions[2].state="waiting_input"
         s.branches.insert("/Projects/studio","image-cache")
+        if (std.sys.Env.var("PANEL") ?? "")=="delegates" {
+            s.panel="tasks"
+            s.filter="all"
+            s.data.active=2
+            s.reading="c"
+            s.detail="The cache key includes the **tool list**, so adding a tool starts a new cache."
+            s.tasks=nativeclient.TaskPage {active:2,finished:2,tasks:[
+                nativeclient.Task {id:"a",title:"Check the image pipeline",status:"running",role:"review",model:"codex · gpt-6.3-astra · high",note:"Running tests",elapsed:"2m 14s"},
+                nativeclient.Task {id:"b",title:"Update the quickstart",status:"running",role:"implementation",model:"codex · gpt-6.1-sol · medium",note:"Waiting for permission",elapsed:"41s",blocked:true},
+                nativeclient.Task {id:"c",title:"Review the cache policy",status:"completed",role:"research",model:"codex · gpt-6.3-astra · high",note:"The cache key includes the tool list, so adding a tool starts a new cache.",elapsed:"5m 3s"},
+                nativeclient.Task {id:"d",title:"Benchmark session loading",status:"failed",role:"test",model:"opencode-go · deepseek-v4.1-flash",note:"The benchmark binary was not found.",elapsed:"12s"},
+            ]}
+        }
         if (std.sys.Env.var("PANEL") ?? "")=="popup" { s.peek="session1"; s.hovered="session1"; s.peek_y=177.0 }
 """
 
@@ -50,6 +63,7 @@ def render(output):
             "catppuccin-light": "catppuccin light",
             "popup": "byoke dark",
             "themes": "byoke dark",
+            "delegates": "byoke dark",
             "new": "byoke dark",
         }
         def scene(item):

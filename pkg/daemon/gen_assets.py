@@ -24,7 +24,7 @@ def integrate(name, data):
     if name == "/index.html":
         return data.replace(b"<title>Yoke</title>", b"<title>byoke</title>").replace(
             b"</head>",
-            b'<link rel="stylesheet" href="/assets/css/cooperation.css" />\n    <link rel="stylesheet" href="/assets/css/themes.css" />\n  </head>',
+            b'<link rel="stylesheet" href="/assets/css/cooperation.css" />\n    <link rel="stylesheet" href="/assets/css/themes.css" />\n    <link rel="stylesheet" href="/assets/css/mermaid.css" />\n  </head>',
         )
     if not name.endswith(".js"):
         return data
@@ -68,7 +68,7 @@ def integrate(name, data):
         source = source[:start] + source[end:]
         insert(
             '<span class="session-card__status-slot" title=${ageTitle}>',
-            '${isSettled ? html`<span class="session-settled-label" title=${ageTitle}>Settled</span>` : null}<span class="session-card__status-slot" title=${ageTitle}>',
+            '${session.activeDelegates ? html`<span class="session-delegate-count" title="Active delegates">${session.activeDelegates} ${session.activeDelegates === 1 ? "delegate" : "delegates"}</span>` : null}${isSettled ? html`<span class="session-settled-label" title=${ageTitle}>Settled</span>` : null}<span class="session-card__status-slot" title=${ageTitle}>',
         )
         for row in (
             "<button class=${`session-row session-row--slim is-settled",
@@ -110,6 +110,11 @@ def integrate(name, data):
         )
     if name.endswith("/session/composer.js"):
         source = 'import { ColdChoice } from "./cooperation.js";\n' + source
+        # Unset is 0, which made Enter a newline for 650 ms after the page loaded.
+        chord = "performance.now() - escapePrefixAt.current <= 650"
+        if source.count(chord) != 2:
+            raise ValueError("composer.js needs an updated Escape-Enter chord")
+        source = source.replace(chord, f"escapePrefixAt.current && {chord}")
         insert(
             '    ${attentionCount ? html`<div class="composer-attention-note">',
             '    <${ColdChoice} key=${sessionID} session=${session} busy=${running} />\n    ${attentionCount ? html`<div class="composer-attention-note">',
@@ -149,9 +154,17 @@ def integrate(name, data):
         end = source.index("function humanToolName(name)", start)
         source = source[:start] + source[end:]
         source = 'import { toolCard } from "./artifact.js";\n' + source
+        source = 'import { renderMarkdownDiagrams } from "./mermaid.js";\n' + source
+        insert(
+            "    renderMarkdownMath(root.current);\n",
+            "    renderMarkdownMath(root.current);\n"
+            "    const diagrams = new AbortController();\n"
+            "    renderMarkdownDiagrams(root.current, { signal: diagrams.signal });\n"
+            "    return () => diagrams.abort();\n",
+        )
         insert(
             '          const resultSummary = result ? compactResult(result.result) : "";',
-            "          const card = toolCard(call, result?.result);\n          if (card) return card;\n          const resultSummary = activityFailure(status, result?.result);",
+            "          const card = toolCard(call, result?.result, sessionID);\n          if (card) return card;\n          const resultSummary = activityFailure(status, result?.result);",
         )
     if name.startswith("/assets/js/"):
         source = (

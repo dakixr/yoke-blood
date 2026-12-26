@@ -13,16 +13,16 @@
                 8 => .SaveTitle,
                 9 => .Pin,
                 10 => .Cold,
-                11 => .Draft("Review the change."),
+                11 => .Task("Review the change."),
                 12 => .Delegate,
                 13 => .Refresh,
-                14 => .Result(s.data.tasks[0].id.clone()),
+                14 => .Result(s.tasks.tasks[0].id.clone()),
                 15 => .Close,
                 16 => .ChooseTheme("nord light"),
                 17 => .Fork,
                 18 => .TogglePanel("inbox"),
                 19 => .Peer(parent.clone()),
-                20 => .Draft("Peer message"),
+                20 => .Note("Peer message"),
                 21 => .Post,
                 22 => .Open(parent.clone()),
                 23 => .TogglePanel("inbox"),
@@ -45,13 +45,18 @@
             if step==4 { parent=s.data.session.id.clone() }
             if step==1 && !s.models.any({ m => m.name!="" && m.efforts.len()>0 && m.default_effort!="" }) { return 14 }
             if step==5 || step==13 {
-                if s.data.running || (step==13 && s.data.tasks.any({ t => t.status=="running" })) {
+                if s.data.running || (step==13 && s.data.active>0) {
                     std.time.sleep(std.time.millis(20))
                     continue
                 }
                 if step==5 && (s.data.messages.len()<3 || s.data.messages[1].role!="tool" || s.data.messages[2].text!="Synthetic reply") { return 15 }
                 if step==5 && (s.data.messages[0].time=="" || s.data.session.age=="" || s.images.len()!=0) { return 28 }
-                if step==13 && s.data.tasks.len()!=1 { return 16 }
+                if step==13 {
+                    if s.filter!="finished" {
+                        action(mut s,.Filter("finished")) catch { _ => return 37 }
+                    }
+                    if s.tasks.finished!=1 || s.tasks.tasks.len()!=1 || s.tasks.tasks[0].note!="Synthetic reply" || s.tasks.tasks[0].elapsed=="" { return 16 }
+                }
             }
             if step==10 && (s.data.session.cold || !s.data.session.pinned || s.data.session.title!="Synthetic session") { return 17 }
             if step==14 && s.detail!="Synthetic reply" { return 19 }
