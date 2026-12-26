@@ -129,12 +129,15 @@ priv fn builtins() -> Vec<Skill> {
             name: "inline-html", file: "builtin:inline-html",
             description: "Preview and publish an interactive visualization in web chat.",
             body: """
-                Build a self-contained, responsive HTML document with inline styles, JavaScript and SVG.
+                Build a responsive HTML document. Load libraries from a CDN when they help, such as
+                Chart.js, D3 or Three.js, and pin their versions. Fetch, WebSockets, embeds, forms, links
+                and local services work too. The page has a null origin, so an API must allow cross-origin
+                requests, and cookies and localStorage are unavailable.
                 Use var(--foreground), var(--background), var(--card), var(--accent), var(--border)
                 and var(--chart-1) through var(--chart-6). Keep the outer background transparent.
                 Use semantic controls, visible keyboard focus and labels. Size to content. Avoid 100vh.
-                Network, forms, parent access and external scripts are blocked. Use data URLs or quoted
-                absolute workspace paths in img src. The saved document including images must fit 512000 characters.
+                Never put secrets in the page. For local images use data URLs or quoted absolute workspace
+                paths in img src. The saved document including images must fit 512000 characters.
                 Check html_preview at widths 760 and 390. Inspect the screenshot and console, then publish
                 with html_render using the measured contentHeight and a useful title. Chat frames cap at
                 2000 px with scrolling. CLI users need a short text explanation of the result.

@@ -28,7 +28,7 @@ out += [
 ]
 document = (root.parent / "daemon/web/assets/js/session/document.js").read_text()
 preview = (
-    document.replace("export function", "function")
+    document.replace("export ", "")
     + (root / "assets/preview.cjs").read_text()
 )
 out += [f"priv const HTML_PREVIEW_JS: str = {raw(preview)}", ""]

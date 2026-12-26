@@ -78,17 +78,21 @@ JSON Schema:
   "type": "object"
 }"##
 
-priv const HTML_PREVIEW_JS: str = r##"// The same opaque-origin document runs in Chromium and the conversation.
+priv const HTML_PREVIEW_JS: str = r##"// The same document runs in the preview browser and the conversation. It may use the network
+// freely. Its frame must never get `allow-same-origin`: byoke's token would come with it.
+const FRAME_SANDBOX =
+  "allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads allow-pointer-lock";
+
 function documentSource(markup, theme) {
   const dark = theme !== "light";
-  const policy =
-    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'";
-  return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}">
+  return `<!doctype html><meta charset="utf-8">
 <meta name="referrer" content="no-referrer"><style>
 :root{color-scheme:${dark ? "dark" : "light"};--background:${dark ? "#111" : "#fff"};--foreground:${dark ? "#eee" : "#171717"};--muted:${dark ? "#aaa" : "#555"};--card:${dark ? "#1c1c1c" : "#f5f6f7"};--border:${dark ? "#353535" : "#ddd"};--accent:#427bf3;--accent-foreground:white;--chart-1:#528aff;--chart-2:#36af77;--chart-3:#ed9826;--chart-4:#dd5865;--chart-5:#8299ed;--chart-6:#bd79dc;--radius:10px;--font-sans:system-ui,sans-serif;--font-mono:ui-monospace,monospace}
 body{margin:0;display:flow-root;color:var(--foreground);font:14px/1.5 var(--font-sans);overflow-wrap:anywhere}img,svg,video{max-width:100%}*{box-sizing:border-box}
 </style><script>
-addEventListener("click",e=>{if(e.target.closest?.("a[href]")) e.preventDefault()},true);
+addEventListener("click",e=>{const a=e.target.closest?.("a[href]");if(!a) return;
+ const href=a.getAttribute("href");if(href[0]!=="#"){a.target||="_blank";return}
+ e.preventDefault();document.getElementById(decodeURIComponent(href.slice(1)))?.scrollIntoView({behavior:"smooth"})},true);
 addEventListener("DOMContentLoaded",()=>{
  const report=()=>parent.postMessage({type:"yoke-height",height:Math.ceil(document.body.getBoundingClientRect().bottom+parseFloat(getComputedStyle(document.body).marginBottom))},"*");
  new ResizeObserver(report).observe(document.body);report()
@@ -102,36 +106,44 @@ createInterface({ input: process.stdin }).once("line", async (line) => {
   let browser;
   try {
     const { html, width, appearance } = JSON.parse(line);
-    browser = await chromium.launch({ channel: "chrome", chromiumSandbox: true, timeout: 12000 });
+    browser = await chromium.launch({
+      channel: "chrome",
+      chromiumSandbox: true,
+      timeout: 12000,
+      // Chrome asks a person before a page may call local services. Nobody is here to answer.
+      args: ["--disable-features=LocalNetworkAccessChecks"],
+    });
     const page = await browser.newPage({
       viewport: { width, height: 200 },
       colorScheme: appearance,
-      offline: true,
     });
-    await page.route("**/*", (route) =>
-      route.request().url() === "https://preview.invalid/"
-        ? route.fulfill({ contentType: "text/html", body: "<!doctype html>" })
-        : route.abort(),
-    );
-    await page.goto("https://preview.invalid/");
+    // The conversation is served from this machine too, so local services answer the same way.
+    await page.route("http://localhost/", (route) => route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
+    await page.goto("http://localhost/");
+    await page.unroute("http://localhost/");
     const logs = [];
     const log = (s) => {
       if (logs.length < 20) logs.push(s.slice(0, 500));
     };
     page.on("console", (m) => log(m.text()));
     page.on("pageerror", (e) => log(e.message));
+    page.on("requestfailed", (r) => log("Failed to load " + r.url()));
+    page.on("response", (r) => r.status() >= 400 && log("HTTP " + r.status() + " " + r.url()));
     await page.setContent(
-      '<style>*{margin:0;border:0}iframe{display:block;width:100%;height:100vh}</style><iframe sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>',
+      `<style>*{margin:0;border:0}iframe{display:block;width:100%;height:100vh}</style><iframe sandbox="${FRAME_SANDBOX}" referrerpolicy="no-referrer"></iframe>`,
     );
     await page.evaluate(
       (src) =>
         new Promise((resolve) => {
           const frame = document.querySelector("iframe");
           frame.onload = () => resolve();
+          setTimeout(resolve, 8000);
           frame.srcdoc = src;
         }),
       documentSource(html, appearance),
     );
+    // Charts often draw after their library or data arrives.
+    await page.waitForLoadState("networkidle", { timeout: 4000 }).catch(() => log("Still loading after 4 seconds"));
     await page.waitForTimeout(300);
     const frame = page.frames()[1];
     const contentHeight = await frame.evaluate(() =>
@@ -209,6 +221,6 @@ pub const TOOL_THREAD_READ: str = r#"{"type":"function","function":{"name":"thre
 
 pub const TOOL_THREAD_SEND: str = r#"{"type":"function","function":{"name":"thread_send","description":"Send a peer message without interrupting active work.","parameters":{"type":"object","properties":{"session_id":{"type":"string"},"text":{"type":"string"}},"required":["session_id","text"],"additionalProperties":false}}}"#
 
-pub const TOOL_HTML_RENDER: str = r#"{"type":"function","function":{"name":"html_render","description":"Publish self-contained interactive HTML in web chat. Inline JS, CSS, SVG, data URLs and absolute workspace image paths only. No network. Use CSS var(--foreground) and var(--card). Preview first.","parameters":{"type":"object","properties":{"html":{"type":"string","maxLength":512000},"title":{"type":"string","maxLength":120},"height":{"type":"integer","minimum":120,"maximum":8000}},"required":["html","title","height"],"additionalProperties":false}}}"#
+pub const TOOL_HTML_RENDER: str = r#"{"type":"function","function":{"name":"html_render","description":"Publish interactive HTML in web chat. The network works: CDN scripts, styles, fonts, images, fetch, embeds and local services. Absolute workspace image paths are inlined. Use CSS var(--foreground) and var(--card). Preview first.","parameters":{"type":"object","properties":{"html":{"type":"string","maxLength":512000},"title":{"type":"string","maxLength":120},"height":{"type":"integer","minimum":120,"maximum":8000}},"required":["html","title","height"],"additionalProperties":false}}}"#
 
-pub const TOOL_HTML_PREVIEW: str = r#"{"type":"function","function":{"name":"html_preview","description":"Preview self-contained HTML in sandboxed Chrome. Returns screenshot, contentHeight and console.","parameters":{"type":"object","properties":{"html":{"type":"string","maxLength":512000},"width":{"type":"integer","minimum":240,"maximum":1600},"appearance":{"type":"string","enum":["light","dark"]}},"required":["html"],"additionalProperties":false}}}"#
+pub const TOOL_HTML_PREVIEW: str = r#"{"type":"function","function":{"name":"html_preview","description":"Preview HTML in sandboxed Chrome with network access. Returns screenshot, contentHeight and console.","parameters":{"type":"object","properties":{"html":{"type":"string","maxLength":512000},"width":{"type":"integer","minimum":240,"maximum":1600},"appearance":{"type":"string","enum":["light","dark"]}},"required":["html"],"additionalProperties":false}}}"#

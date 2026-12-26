@@ -1,6 +1,6 @@
 namespace app
 
-pub const VERSION: str = "0.10.2"
+pub const VERSION: str = "0.11.0"
 
 priv const USAGE: str = """
     Usage: byoke [OPTIONS] [PROMPT]

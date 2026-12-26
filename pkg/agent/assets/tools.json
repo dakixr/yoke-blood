@@ -1402,7 +1402,7 @@
   "type": "function",
   "function": {
    "name": "html_render",
-   "description": "Publish self-contained interactive HTML in web chat. Inline JS, CSS, SVG, data URLs and absolute workspace image paths only. No network. Use CSS var(--foreground) and var(--card). Preview first.",
+   "description": "Publish interactive HTML in web chat. The network works: CDN scripts, styles, fonts, images, fetch, embeds and local services. Absolute workspace image paths are inlined. Use CSS var(--foreground) and var(--card). Preview first.",
    "parameters": {
     "type": "object",
     "properties": {
@@ -1433,7 +1433,7 @@
   "type": "function",
   "function": {
    "name": "html_preview",
-   "description": "Preview self-contained HTML in sandboxed Chrome. Returns screenshot, contentHeight and console.",
+   "description": "Preview HTML in sandboxed Chrome with network access. Returns screenshot, contentHeight and console.",
    "parameters": {
     "type": "object",
     "properties": {

@@ -1,17 +1,44 @@
 """Exercise the embedded web client with Chrome and the local scripted provider."""
 
+import http.server
 import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 
 from parity import call, start
 
 
+class Local(http.server.BaseHTTPRequestHandler):
+    """A development server on this machine, as an artifact may call it."""
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        script = b'document.getElementById("sample").dataset.cdn = "loaded"'
+        self.wfile.write(script if self.path == "/library.js" else b"local")
+
+    def log_message(self, *_):
+        pass
+
+
 def run(binary):
-    html = '<div id="sample" style="height:322px">Example</div>'
+    service = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Local)
+    port = service.server_address[1]
+    threading.Thread(target=service.serve_forever, daemon=True).start()
+    html = (
+        '<div id="sample" style="height:322px">Example</div>'
+        f'<script src="http://127.0.0.1:{port}/library.js"></script><script>'
+        'const say = (key, value) => { document.getElementById("sample").dataset[key] = value; };'
+        f'fetch("http://127.0.0.1:{port}/").then((r) => r.text()).then((t) => say("local", t));'
+        # The page around the frame stays out of reach.
+        'try { say("parent", parent.document.title) } catch { say("parent", "refused") }'
+        "</script>"
+    )
     replies = [
         {"calls": [["html_render", dict(html=html, title="Example", height=222)]]},
         {

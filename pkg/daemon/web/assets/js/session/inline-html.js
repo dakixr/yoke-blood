@@ -1,6 +1,7 @@
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from "../../vendor/htm-preact.js";
 import { api } from "../api/client.js";
 import { artifactDocument } from "./artifact-document.js";
+import { FRAME_SANDBOX } from "./document.js";
 
 const inlineHeight = (height) => Math.min(2000, Math.max(120, height));
 const recentArtifacts = new Map();
@@ -119,7 +120,7 @@ function InlineFrame({ title, documentText, fallbackHeight, cacheKey }) {
     };
   }, [cacheKey]);
   const height = measured ?? inlineHeight(fallbackHeight);
-  return html`<iframe ref=${frame} title=${title} sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc=${source} onLoad=${onLoad} data-ready=${ready ? "true" : "false"} style=${{ height: `${height}px` }}></iframe>
+  return html`<iframe ref=${frame} title=${title} sandbox=${FRAME_SANDBOX} allow="fullscreen; autoplay; clipboard-write" referrerpolicy="no-referrer" srcdoc=${source} onLoad=${onLoad} data-ready=${ready ? "true" : "false"} style=${{ height: `${height}px` }}></iframe>
     ${!ready && failed ? html`<${PaintStatus} restart=${restart} />` : null}`;
 }
 
@@ -136,7 +137,7 @@ function ExpandedArtifact({ title, documentText, onClose }) {
       <span class="inline-html__title">${title}</span>
       <button type="button" autofocus onClick=${() => dialog.current.close()}>Close full screen</button>
     </header>
-    <iframe ref=${frame} title=${title} sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc=${source} onLoad=${onLoad} data-ready=${ready ? "true" : "false"}></iframe>
+    <iframe ref=${frame} title=${title} sandbox=${FRAME_SANDBOX} allow="fullscreen; autoplay; clipboard-write" referrerpolicy="no-referrer" srcdoc=${source} onLoad=${onLoad} data-ready=${ready ? "true" : "false"}></iframe>
     ${!ready && failed ? html`<${PaintStatus} restart=${restart} />` : null}
   </dialog>`;
 }

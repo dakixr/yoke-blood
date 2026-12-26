@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { delegateTaskFromResult } from "../../pkg/daemon/web/assets/js/session/delegate-link.js";
 import { artifactDocument } from "../../pkg/daemon/web/assets/js/session/artifact-document.js";
+import { FRAME_SANDBOX } from "../../pkg/daemon/web/assets/js/session/document.js";
 import { toolPresentation } from "../../pkg/daemon/web/assets/js/session/tool-presentation.js";
 import { sidebarSessionGroups } from "../../pkg/daemon/web/assets/js/state/session-order.js";
 
@@ -36,10 +37,12 @@ test("a delegate receipt becomes a task of the session that started it", () => {
   assert.equal(delegateTaskFromResult("main", "task_status", "completed", receipt), null);
 });
 
-test("an artifact keeps its content policy and cannot break out of the theme script", () => {
+test("an artifact may use the network but never byoke's own origin", () => {
   const page = artifactDocument("<p>Hi</p>", { appearance: "dark", colors: { background: "</script><b>" }, paintID: "1" });
-  assert.match(page, /default-src 'none'/);
-  assert.match(page, /connect-src 'none'/);
+  assert.doesNotMatch(page, /Content-Security-Policy/);
+  assert.match(FRAME_SANDBOX, /allow-scripts/);
+  assert.doesNotMatch(FRAME_SANDBOX, /allow-same-origin|allow-top-navigation/);
+  // Theme values cannot break out of their script.
   assert.ok(!page.includes("</script><b>"));
   assert.ok(page.endsWith("<p>Hi</p>"));
 });

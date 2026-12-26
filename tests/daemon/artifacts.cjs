@@ -13,6 +13,7 @@ const { chromium } = require(modules);
     const shot = (name) => process.env.UI_SHOT && page.screenshot({ path: process.env.UI_SHOT.replace(".png", `-${name}.png`) });
     const composer = page.locator("textarea.composer-input");
     const rows = page.locator(".sidebar .session-card");
+    await page.route("https://cdn.test/**", (route) => route.fulfill({ contentType: "text/plain", body: "page" }));
     await page.goto(process.env.UI_URL);
 
     // Model HTML runs sandboxed at its own height.
@@ -21,8 +22,17 @@ const { chromium } = require(modules);
       const node = document.querySelector(".inline-html iframe");
       return node?.style.height === "322px" && node.dataset.ready === "true";
     });
-    assert.equal(await frame.getAttribute("sandbox"), "allow-scripts");
+    assert.doesNotMatch(await frame.getAttribute("sandbox"), /allow-same-origin/);
     assert.equal(await page.frameLocator(".inline-html iframe").locator("#sample").innerText(), "Example");
+    const sample = page.frameLocator(".inline-html iframe").locator("#sample");
+    await page.frameLocator(".inline-html iframe").locator('#sample[data-cdn="loaded"][data-local="local"][data-parent="refused"]').waitFor();
+    // Links open beside the conversation.
+    const popup = page.waitForEvent("popup");
+    await sample.evaluate((node) => node.insertAdjacentHTML("afterend", '<a id="link" href="https://cdn.test/page">Link</a>'));
+    await page.frameLocator(".inline-html iframe").locator("#link").click();
+    await (await popup).close();
+    await page.reload();
+    await sample.waitFor();
     await page.locator(".inline-html__expand").press("Enter");
     await page.locator(".inline-html-dialog[open]").waitFor();
     await page.keyboard.press("Escape");

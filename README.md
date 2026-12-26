@@ -99,8 +99,9 @@ threshold for automatic compaction and shows the full window in its tooltip.
 
 Ask for an interactive chart or diagram in web chat. The `inline-html` skill
 explains `html_preview` and `html_render`. Saved cards use sandboxed frames
-with inline JavaScript, CSS, SVG and data URLs. The content policy blocks
-remote scripts, fetches and external assets. Use quoted absolute workspace
+with JavaScript, CSS and SVG. They can use the network freely: CDN libraries,
+fonts, APIs, embeds and services on your machine. Opening a card can contact those
+sites. A card cannot read byoke's page, its token or your cookies. Use quoted absolute workspace
 image paths in `img src` to snapshot local images up to 384,000 bytes each.
 The document including snapshots is limited to 512,000 characters.
 The terminal indicates when an interactive card is available in the browser.
