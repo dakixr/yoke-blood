@@ -101,8 +101,8 @@ Use the authenticated `/api/v1/session/{id}` routes below.
 - `POST task` accepts `task`, plus optional `directory`, `role`, `title` and
   `target` with `provider`, `model` and `reasoning_effort`. Use `GET task` to list,
   `GET task/{task_id}` for details and `POST task/{task_id}/cancel` to stop.
-- `GET task?status=active|finished|all` returns a page for the web and native
-  dialogs, newest first, with `active`, `finished` and `total` counts, the
+- `GET task?status=active|finished|all` returns a page for the web
+  dialog, newest first, with `active`, `finished` and `total` counts, the
   session's own `parent` task and `nextCursor`. Rows add `role`, `completedAt`,
   live `progress` and a 180-byte `preview`. `limit` defaults to 20. The model's
   `task_status` tool keeps its smaller result.

@@ -35,8 +35,6 @@ diagnostics and additional capabilities.
 | `pkg/store` | `store` | Session database, session tree, input queue, handoffs, import from Yoke |
 | `app` | `app` | Command line |
 | `pkg/cli` | `cli` | Terminal UI. Talks to the agent only through `cli.Backend` |
-| `pkg/desktop` | `desktop` | Native macOS window and byoke.app actions |
-| `pkg/nativeclient` | `nativeclient` | Native client transport, models and daemon operations |
 | `pkg/bfd`, `pkg/bgrep` | `bfd`, `bgrep` | Vendored Blood search engines |
 | `pkg/daemon` | `daemon` | Per-user daemon, HTTP API, embedded web UI, one worker process per turn |
 | `pkg/attach` | `attach` | `cli.Backend` and headless turns over the daemon's HTTP API |

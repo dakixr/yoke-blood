@@ -11,7 +11,7 @@ priv fn task_json(s: Server,mut db: store.Store,t: store.TaskRecord,detail: bool
     o.done()
 }
 
-/// Extends the model's view of a task for the web and native dialogs.
+/// Extends the model's view of a task for the web dialog.
 priv fn task_view(s: Server,mut db: store.Store,t: store.TaskView) -> str needs { Needs } fails { store.Error } {
     let base=task_json(s,mut db,t.record,false)?
     let extra=yoke.Obj.new().str("role",t.role).raw("completedAt",nullable(t.completed))

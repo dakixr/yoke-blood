@@ -1,6 +1,6 @@
 # byoke
 
-byoke is a coding agent for the terminal, browser and macOS desktop.
+byoke is a coding agent for the terminal and browser.
 It is a rewrite of [Yoke](https://github.com/dakixr/yoke) in
 [Blood](https://github.com/anomalyco/blood).
 
@@ -17,7 +17,6 @@ byoke models list
 byoke models set codex:gpt-6.1-sol:high
 byoke                          # open the terminal UI
 byoke serve --open             # open the web UI
-open ~/Applications/byoke.app  # open the native macOS app
 byoke resume                   # pick a saved session
 byoke "fix the failing test"   # send the prompt and stay interactive
 byoke --headless "review this" # print the answer and exit
@@ -26,21 +25,13 @@ byoke --headless "review this" # print the answer and exit
 A positional prompt works like `--prompt "prompt"`. Use `--headless` or `-p`
 for a single turn. Omit the prompt in headless mode to read from a pipe.
 
-## Native Mac app
+## Install
 
-Open **byoke** from Spotlight, or run `open ~/Applications/byoke.app`.
-The [native app](pkg/desktop/README.md) uses Blood UI, AppKit, CoreText and
-Metal. It follows the web UI's layout and shares its sessions and themes:
-byoke, GitHub, Nord, Dracula, Tokyo Night and Catppuccin, each dark or light.
-Press Return to send and ⇧Return for a new line. Interactive HTML and the detailed
-inspectors open in the web client.
-
-To install from source on Apple silicon after building the CLI below, run
+After building the CLI below, run
 
 ```sh
 mkdir -p "$HOME/.local/bin"
 install -m 755 build/byoke "$HOME/.local/bin/byoke"
-scripts/desktop.sh --install
 ```
 
 byoke stores personal data in `~/.byoke`. When upgrading from the previous
