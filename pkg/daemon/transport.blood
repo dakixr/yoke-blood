@@ -132,8 +132,10 @@ priv fn parse_packet(mut p: Packet, fd: i32, local: bool, port: i32, token: str)
     }
     let host = h.lookup("host") ?? ""
     let origin = h.lookup("origin") ?? ""
+    // Firefox sends "null" for the scripts of the sandboxed diagram frame. The files are public.
+    let file = first[0] == "GET" && !first[1].starts_with("/api/")
     if !(host == "127.0.0.1:$port" || host == "localhost:$port" || (local && (host == "yoke" || host == "localhost"))) ||
-        (origin != "" && origin != "http://$host") { fail problem(403,"forbidden") }
+        (origin != "" && origin != "http://$host" && !(file && origin == "null")) { fail problem(403,"forbidden") }
     let url = first[1].split("?")
     if url.len() > 2 || url[0].contains("..") || url[0].contains("\\") { fail missing() }
     let path = url[0]

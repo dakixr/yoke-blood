@@ -20,9 +20,9 @@ def run(binary):
         start(binary, Path(tmp) / "home") as (_, rec),
     ):
 
-        def get(path):
+        def get(path, **headers):
             c = http.client.HTTPConnection("127.0.0.1", rec["port"], timeout=4)
-            c.request("GET", path)
+            c.request("GET", path, headers=headers)
             r = c.getresponse()
             body = r.read()
             c.close()
@@ -34,6 +34,13 @@ def run(binary):
             assert get("/" + name) == (200, path.read_bytes()), name
         page = (WEB / "index.html").read_bytes()
         assert get("/") == get("/session/example") == (200, page)
+        # Firefox loads the sandboxed diagram frame's scripts with this origin.
+        script = "/assets/vendor/mermaid-renderer.js"
+        assert get(script, Origin="null")[0] == 200
+        assert get(script, Origin="https://attacker.invalid")[0] == 403
+        for path in ["/api/v1/session", "/api/v1/health"]:
+            token = f"Bearer {rec['token']}"
+            assert get(path, Origin="null", Authorization=token)[0] == 403, path
         print(f"{len(files)} files match")
 
 
