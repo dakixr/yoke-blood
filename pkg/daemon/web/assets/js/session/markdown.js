@@ -41,7 +41,30 @@ function escapeHTML(text) {
     .replaceAll("'", "&#39;");
 }
 
-export function markdownHTML(text, { fileActions = false } = {}) {
+// Coming back to a session shows the same text again. Parsing and sanitizing are the slow part.
+const rendered = new Map();
+const RENDERED_CHARACTERS = 4_000_000;
+let renderedCharacters = 0;
+
+export function markdownHTML(text, options = {}) {
+  const key = `${options.fileActions ? "f" : "p"}${text || ""}`;
+  let html = rendered.get(key);
+  if (html === undefined) {
+    html = sanitizedHTML(text, options);
+    renderedCharacters += key.length + html.length;
+  }
+  // Most recently used last, so the oldest go first.
+  rendered.delete(key);
+  rendered.set(key, html);
+  while (renderedCharacters > RENDERED_CHARACTERS && rendered.size > 1) {
+    const [oldest, value] = rendered.entries().next().value;
+    rendered.delete(oldest);
+    renderedCharacters -= oldest.length + value.length;
+  }
+  return html;
+}
+
+function sanitizedHTML(text, { fileActions = false } = {}) {
   return DOMPurify.sanitize((fileActions ? chatMarkdown : plainMarkdown).parse(text || ""), {
     USE_PROFILES: { html: true },
     FORBID_TAGS: ["style", "iframe", "object", "embed", "form"],

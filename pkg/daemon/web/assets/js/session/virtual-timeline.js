@@ -1,14 +1,37 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "../../vendor/htm-preact.js";
 
 const BUFFER = 300;
-const MINIMUM_ROWS = 60;
+const MINIMUM_ROWS = 24;
+
+const estimates = new WeakMap();
+
+/** A guess from the text until the row is measured. A low guess draws many rows for nothing. */
+function estimatedHeight(item) {
+  const message = item.message;
+  if (item.kind === "tool" || !message) return item.kind === "tool" ? 23 : 80;
+  let height = estimates.get(message);
+  if (height === undefined) {
+    height = 23 * (message.toolCalls?.length || 0);
+    for (const part of message.content || []) {
+      if (part.type === "image") height += 120;
+      if (part.type !== "text" || !part.text) continue;
+      // About 100 characters fit in a line. Blank lines are the gaps between paragraphs.
+      for (let from = 0; from <= part.text.length;) {
+        const next = part.text.indexOf("\n", from);
+        const end = next < 0 ? part.text.length : next;
+        height += end > from ? 23 * Math.ceil((end - from) / 100) : 10;
+        from = end + 1;
+      }
+    }
+    height = Math.max(23, height);
+    estimates.set(message, height);
+  }
+  return height;
+}
 
 export function timelineOffsets(items, heights) {
   const offsets = [0];
-  for (const item of items) {
-    const estimate = item.kind === "tool" || item.message?.toolCalls?.length ? 23 : 80;
-    offsets.push(offsets[offsets.length - 1] + (heights.get(item.key) || estimate));
-  }
+  for (const item of items) offsets.push(offsets[offsets.length - 1] + (heights.get(item.key) || estimatedHeight(item)));
   return offsets;
 }
 

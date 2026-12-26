@@ -15,6 +15,7 @@ import { markdownHTML, renderMarkdownMath } from "./markdown.js";
 import { renderMarkdownDiagrams } from "./mermaid.js";
 import { MessageActions } from "./message-copy.js";
 import { formatTurnSummary } from "./turn-summary.js";
+import { formatClock as formatTime } from "../lib/duration.js";
 import { toolPresentation } from "./tool-presentation.js";
 import { projectTimeline } from "./timeline-projection.js";
 import { useVirtualTimeline } from "./virtual-timeline.js";
@@ -399,10 +400,4 @@ function isNearBottom(node) {
 
 function distanceFromBottom(node) {
   return node.scrollHeight - node.scrollTop - node.clientHeight;
-}
-
-function formatTime(value) {
-  if (!value) return "";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "" : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }

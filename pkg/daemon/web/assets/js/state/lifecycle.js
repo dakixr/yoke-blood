@@ -51,8 +51,7 @@ export class BrowserLifecycle {
     controller.liveReconcileRunning.clear();
     controller.lastMessageRecovery.clear();
     controller.humanInputReads.clear();
-    controller.scopeRecoveryPending = false;
-    controller.scopeRecoveryReady = false;
+    controller.prefetch.clear();
     controller.deferredResync = null;
     for (const map of mutationOwnershipMaps(controller)) map.clear();
     controller.inspectorState.invalidateLifecycle();

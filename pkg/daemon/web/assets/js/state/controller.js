@@ -43,6 +43,7 @@ import { restoreImageDrafts } from "../lib/image-references.js";
 import { store } from "./store.js";
 import { WorkspaceController } from "./workspace/controller.js";
 import { DelegationController } from "./delegation.js";
+import { Prefetch } from "./prefetch.js";
 import { BackgroundReads } from "./background-reads.js";
 import { CompletionSound } from "./completion-sound.js";
 
@@ -87,8 +88,6 @@ export class AppController {
     this.acknowledgedRecoveryIDs = new Map();
     this.humanInputGeneration = new Map();
     this.humanInputReads = new Set();
-    this.scopeRecoveryPending = false;
-    this.scopeRecoveryReady = false;
     this.deferredResync = null;
     this.promptSnapshotGeneration = new Map();
     this.searchGeneration = 0;
@@ -119,6 +118,7 @@ export class AppController {
     this.refreshTimerTasks = this.lifecycle.scheduler.tasks;
     this.workspace = new WorkspaceController(this);
     this.delegation = new DelegationController(this);
+    this.prefetch = new Prefetch();
     this.completionSound = new CompletionSound({ api, getState: () => store.getState() });
   }
 
@@ -330,8 +330,6 @@ export class AppController {
     this.sse?.stop();
     const client = new SseClient({
       headers: () => api.headers(),
-      sessions: this.streamSessions(),
-      onScopeChange: () => { this.scopeRecoveryPending = true; this.scopeRecoveryReady = false; },
       onEvent: (event) => {
         if (this.sse === client) this.receiveEvent(event);
       },
@@ -441,10 +439,6 @@ export class AppController {
       if (priorInstance && instance && priorInstance !== instance) {
         this.retireLifecycle();
         this.requestResync(true);
-      } else if (this.scopeRecoveryPending) {
-        if (globalThis.document?.visibilityState === "hidden") return;
-        this.scopeRecoveryReady = true;
-        this.startPendingBroadResync();
       } else if (this.deferredResync) {
         this.startPendingBroadResync();
       } else if (priorInstance && event.data?.replayed === true && !this.bootstrapping && !this.resyncing && !this.resyncInterrupted) {
@@ -463,10 +457,10 @@ export class AppController {
     this.persistDone();
   }
 
-  requestResync(broad, { silent = false, scope = false } = {}) {
+  requestResync(broad, { silent = false } = {}) {
     if (globalThis.document?.visibilityState === "hidden") {
       const pending = this.deferredResync;
-      this.deferredResync = { broad: Boolean(broad || pending?.broad), silent: silent && (pending?.silent ?? true), scope: scope && (pending?.scope ?? true) };
+      this.deferredResync = { broad: Boolean(broad || pending?.broad), silent: silent && (pending?.silent ?? true) };
       if (!silent) store.setState((state) => ({ ...state, connection: { ...state.connection, current: false, status: "resyncing" } }));
       return;
     }
@@ -477,7 +471,7 @@ export class AppController {
       }
       return;
     }
-    void this.resync(broad, { silent, scope });
+    void this.resync(broad, { silent });
   }
 
   startPendingBroadResync() {
@@ -485,23 +479,13 @@ export class AppController {
     if (this.deferredResync) {
       const pending = this.deferredResync;
       this.deferredResync = null;
-      this.scopeRecoveryPending = false;
-      this.scopeRecoveryReady = false;
       this.requestResync(pending.broad, pending);
       return;
     }
-    if (!this.broadResyncPending) {
-      if (this.scopeRecoveryPending && this.scopeRecoveryReady) {
-        this.scopeRecoveryPending = false;
-        this.scopeRecoveryReady = false;
-        this.requestResync(false, { silent: store.getState().connection.current, scope: true });
-      }
-      return;
-    }
+    if (!this.broadResyncPending) return;
     const silent = this.broadResyncSilent;
     this.broadResyncPending = false;
     this.broadResyncSilent = true;
-    if (this.scopeRecoveryReady) { this.scopeRecoveryPending = false; this.scopeRecoveryReady = false; }
     void this.resync(true, { silent });
   }
 
@@ -509,6 +493,8 @@ export class AppController {
     this.delegation.onEvent(event);
     const id = event.sessionID;
     if (!id) return;
+    // Read before this event, so it may already be out of date.
+    this.prefetch.drop(id);
     if (event.type === "session.workspace.relocated") {
       this.workspace.relocated(event, SUMMARY_REFRESH_MS);
     }
@@ -666,15 +652,9 @@ export class AppController {
     return connection.streamHealthy === true && connection.deltaUpdates === true;
   }
 
-  streamSessions() {
-    return globalThis.document?.visibilityState === "hidden" ? []
-      : [store.getState().ui.selectedSessionID].filter(Boolean);
-  }
-
   onVisibilityChange() {
-    this.sse?.setSessions(this.streamSessions());
     if (globalThis.document?.visibilityState === "hidden") return;
-    if (!this.scopeRecoveryPending || this.scopeRecoveryReady) this.startPendingBroadResync();
+    this.startPendingBroadResync();
     const id = store.getState().ui.selectedSessionID;
     if (!id) return;
     if (this.hiddenMessageChanges.has(id)) this.scheduleMessageRefresh(id, MESSAGE_REFRESH_MS);
@@ -683,13 +663,13 @@ export class AppController {
     }
   }
 
-  async resync(broad = false, { silent = false, scope = false } = {}) {
+  async resync(broad = false, { silent = false } = {}) {
     if (globalThis.document?.visibilityState === "hidden") {
-      this.requestResync(broad, { silent, scope });
+      this.requestResync(broad, { silent });
       return;
     }
     if (this.resyncing || this.bootstrapping) {
-      this.requestResync(broad, { silent, scope });
+      this.requestResync(broad, { silent });
       return;
     }
     const lifecycleEpoch = this.lifecycleEpoch;
@@ -701,7 +681,6 @@ export class AppController {
     this.eventBuffer = [];
     let selected = null;
     let selectedVersion = null;
-    // Changing the selected stream scope is normal navigation, not a lost connection.
     if (!silent) store.setState((state) => ({
       ...state,
       connection: { ...state.connection, current: false, status: "resyncing" },
@@ -734,15 +713,12 @@ export class AppController {
         }
         if (!this.ownsLifecycle(lifecycleEpoch)) return;
       }
-      if (!scope) for (const id of relevant) {
+      for (const id of relevant) {
         if (id === selected) continue;
         await this.catchUpHistory(id);
         if (this.lifecycleEpoch !== lifecycleEpoch) return;
       }
-      if (scope && selected) await Promise.allSettled([
-        this.refreshProcesses(selected), this.refreshLiveToolCalls(selected),
-      ]);
-      else if (!scope) await this.refreshProcessLocalState();
+      await this.refreshProcessLocalState();
       if (selected && store.getState().ui.selectedSessionID === selected && store.getState().ui.inspector?.mode === "process") {
         const processID = store.getState().ui.inspector.processID || store.getState().sessionData[selected]?.processDetail?.processID;
         const selection = this.inspectorState.selectionVersion;
@@ -755,8 +731,7 @@ export class AppController {
         }
       }
       if (this.lifecycleEpoch !== lifecycleEpoch) return;
-      if (scope && selected) await this.delegation.refresh(selected);
-      else if (!scope) await this.delegation.loadVisible({ force: true });
+      await this.delegation.loadVisible({ force: true });
       if (this.lifecycleEpoch !== lifecycleEpoch) return;
       if (broad) {
         for (const id of relevant) {
@@ -785,7 +760,7 @@ export class AppController {
       if (this.lifecycleEpoch !== lifecycleEpoch) return;
       // Navigation cancels reads for the old session without losing the stream.
       if (error?.name === "AbortError" && selected && this.inspectorState.selectionVersion !== selectedVersion) {
-        if (!scope) this.requestResync(true, { silent });
+        this.requestResync(true, { silent });
         return;
       }
       this.fail(error);
@@ -946,6 +921,15 @@ export class AppController {
     return Number.isFinite(response.total) ? response.total : response.data.length;
   }
 
+  /** Reads a session that is likely to open next. */
+  prefetchSession(sessionID) {
+    const state = store.getState();
+    if (!sessionID || !state.connection.current || state.ui.selectedSessionID === sessionID) return;
+    const data = state.sessionData[sessionID];
+    if (data?.loading || data?.messageSnapshotLoaded) return;
+    this.prefetch.start(sessionID, () => api.messages(sessionID, { limit: INITIAL_MESSAGE_LIMIT, order: "desc" }, { priority: "low" }));
+  }
+
   async refreshSessionSummary(sessionID) {
     const ownsWorkspace = this.workspace.guard();
     const lifecycleEpoch = this.lifecycleEpoch;
@@ -1095,7 +1079,6 @@ export class AppController {
         ...state,
         ui: { ...state.ui, selectedSessionID: null, newSession: true, sidebarOpen: window.innerWidth > 760 },
       }));
-      this.sse?.setSessions(this.streamSessions());
       return;
     }
     if (route.name === "home") {
@@ -1153,7 +1136,6 @@ export class AppController {
         doneUnreviewed: done,
       },
     }));
-    this.sse?.setSessions(this.streamSessions());
     this.schedule(`summary:${sessionID}`, 0, () => this.refreshSessionSummary(sessionID));
     if (previousID !== sessionID && store.getState().active[sessionID]?.state === "running") {
       this.schedule(`live-tools:${sessionID}`, 100, () => this.refreshLiveToolCalls(sessionID));
@@ -1203,7 +1185,7 @@ export class AppController {
         ? Promise.resolve({ data: cachedSession })
         : api.getSession(sessionID);
       // Paint the recent tail first. Older pages still fetch 100 entries.
-      const messagesPromise = api.messages(sessionID, { limit: INITIAL_MESSAGE_LIMIT, order: "desc" });
+      const messagesPromise = this.prefetch.take(sessionID) ?? api.messages(sessionID, { limit: INITIAL_MESSAGE_LIMIT, order: "desc" });
       const queueGeneration = this.queueMutationGeneration.get(sessionID) || 0;
       const [session, messages] = await Promise.all([sessionPromise, messagesPromise]);
       if (this.lifecycleEpoch !== lifecycleEpoch || this.messageRefreshGeneration.get(sessionID) !== loadGeneration) return;
@@ -1257,6 +1239,7 @@ export class AppController {
       void this.refreshHumanInput(sessionID, {
         owns: () => this.messageRefreshGeneration.get(sessionID) === loadGeneration,
       }).catch(() => {});
+      // Also brings a prefetched page up to date.
       await this.catchUpHistory(sessionID);
       void this.recoverPendingSubmissions(sessionID);
       if (this.lifecycleEpoch === lifecycleEpoch && this.hiddenMessageChanges.has(sessionID) &&
@@ -3020,6 +3003,7 @@ export class AppController {
     const next = adjacentSidebarSessionID(state, delta);
     if (!next || next === state.ui.selectedSessionID) return;
     this.selectSession(next);
+    this.prefetchSession(adjacentSidebarSessionID(store.getState(), delta));
   }
 
   setSidebarView(patch) {

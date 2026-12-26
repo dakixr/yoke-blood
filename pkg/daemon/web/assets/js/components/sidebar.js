@@ -1,5 +1,5 @@
 import { html, useEffect, useMemo, useRef, useState } from "../../vendor/htm-preact.js";
-import { workingDuration, shortAge } from "../lib/duration.js";
+import { formatDateTime, workingDuration, shortAge } from "../lib/duration.js";
 import { currentRoute, draftPath, navigate } from "../router/router.js";
 import { controller } from "../state/controller.js";
 import { useStore } from "../state/hooks.js";
@@ -113,7 +113,8 @@ export function Sidebar({ peeking = false, onPointerEnter = null, onPointerLeave
     return () => { cancelled = true; };
   }, [projectScope, archivedTotal]);
   const visibleSearch = groups.search?.map((id) => sessions[id]) ?? null;
-  const openSessionMenu = (event, session) => {
+  // Rows keep this function, so it must not change between renders.
+  const openSessionMenu = useMemo(() => (event, session) => {
     event.preventDefault();
     const rect = event.currentTarget.getBoundingClientRect();
     setContextMenu({
@@ -121,6 +122,23 @@ export function Sidebar({ peeking = false, onPointerEnter = null, onPointerLeave
       x: Number.isFinite(event.clientX) && event.clientX > 0 ? event.clientX : rect.left + 24,
       y: Number.isFinite(event.clientY) && event.clientY > 0 ? event.clientY : rect.top + 24,
     });
+  }, []);
+
+  // A click changes two rows. Drawing the others again is most of the work in a long list.
+  const drawn = useRef(new Map());
+  const minute = Math.floor(Date.now() / 60000);
+  const row = (session, { pinned = false, settled = false, outsideScope = false } = {}) => {
+    const props = {
+      session, active: active[session.id], attention: attention[session.id], selected: sidebarSelectedID === session.id, done: done[session.id],
+      location: locations[session.location?.directory || ""], pinned, settled, outsideScope,
+      settleSupported: capabilities?.features?.sessionArchive, connected, onOpenMenu: openSessionMenu, minute,
+    };
+    const known = drawn.current.get(session.id);
+    if (known && Object.keys(props).every((name) => known.props[name] === props[name])) return known.node;
+    const node = html`<${SessionRow} key=${session.id} ...${props} />`;
+    drawn.current.set(session.id, { props, node });
+    if (drawn.current.size > 1000) drawn.current.delete(drawn.current.keys().next().value);
+    return node;
   };
 
   return html`
@@ -160,20 +178,14 @@ export function Sidebar({ peeking = false, onPointerEnter = null, onPointerLeave
       <div ref=${scrollRef} class="sidebar__scroll" onScroll=${closeDetails}>
         ${visibleSearch ? html`
           <div class="inbox-list" role="list" aria-label="Search results">
-            ${visibleSearch.length ? visibleSearch.map((session) => html`
-              <${SessionRow} key=${session.id} session=${session} active=${active[session.id]} attention=${attention[session.id]} selected=${sidebarSelectedID === session.id} done=${done[session.id]} locations=${locations} settleSupported=${capabilities?.features?.sessionArchive} connected=${connected} onOpenMenu=${openSessionMenu} />
-            `) : html`<div class="sidebar-empty">No sessions found</div>`}
+            ${visibleSearch.length ? visibleSearch.map((session) => row(session)) : html`<div class="sidebar-empty">No sessions found</div>`}
           </div>
         ` : html`
           <div class="inbox-list" role="list">
             ${scopedDrafts.map((draft) => html`<${DraftRow} key=${draft.id} draft=${draft} location=${locations[draft.location]} selected=${selectedDraftID === draft.id} />`)}
-            ${pinned.map((session) => html`
-              <${SessionRow} key=${session.id} session=${session} active=${active[session.id]} attention=${attention[session.id]} selected=${sidebarSelectedID === session.id} done=${done[session.id]} locations=${locations} pinned outsideScope=${Boolean(projectScope && !matchesScope(session))} settleSupported=${capabilities?.features?.sessionArchive} connected=${connected} onOpenMenu=${openSessionMenu} />
-            `)}
+            ${pinned.map((session) => row(session, { pinned: true, outsideScope: Boolean(projectScope && !matchesScope(session)) }))}
             ${pinned.length && inbox.length ? html`<div class="pinned-divider" aria-hidden="true"></div>` : null}
-            ${inbox.map((session) => html`
-              <${SessionRow} key=${session.id} session=${session} active=${active[session.id]} attention=${attention[session.id]} selected=${sidebarSelectedID === session.id} done=${done[session.id]} locations=${locations} outsideScope=${Boolean(projectScope && !matchesScope(session))} settleSupported=${capabilities?.features?.sessionArchive} connected=${connected} onOpenMenu=${openSessionMenu} />
-            `)}
+            ${inbox.map((session) => row(session, { outsideScope: Boolean(projectScope && !matchesScope(session)) }))}
             ${sessionCursor ? html`<${OlderSessions} cursor=${sessionCursor} scrollRef=${scrollRef} enabled=${connected && (open || peeking)} />` : null}
             ${!scopedDrafts.length && !pinned.length && !inbox.length ? html`<div class="sidebar-empty">No sessions yet</div>` : null}
           </div>
@@ -184,9 +196,7 @@ export function Sidebar({ peeking = false, onPointerEnter = null, onPointerLeave
                 <span class="section-toggle__line" aria-hidden="true"></span>
                 <svg class=${`section-toggle__chevron ${settledOpen ? "is-open" : ""}`} aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
               </button>
-              ${settledOpen ? scopedArchived.map((session) => html`
-                <${SessionRow} key=${session.id} session=${session} active=${active[session.id]} attention=${attention[session.id]} selected=${sidebarSelectedID === session.id} done=${done[session.id]} locations=${locations} settled settleSupported=${capabilities?.features?.sessionArchive} connected=${connected} onOpenMenu=${openSessionMenu} />
-              `) : null}
+              ${settledOpen ? scopedArchived.map((session) => row(session, { settled: true })) : null}
               ${settledOpen && archivedCursor ? html`<button class="sidebar-more" onClick=${() => controller.loadMoreSessions(true)}>＋ Show more settled</button>` : null}
             </section>
           ` : null}
@@ -242,11 +252,12 @@ function OlderSessions({ cursor, scrollRef, enabled }) {
   </div>`;
 }
 
-function SessionRow({ session, active, attention, selected, done, locations, pinned = false, settled = false, outsideScope = false, settleSupported = false, connected = true, onOpenMenu }) {
+function SessionRow({ session, active, attention, selected, done, location, pinned = false, settled = false, outsideScope = false, settleSupported = false, connected = true, onOpenMenu }) {
   const delegation = useStore((state) => state.delegation[session.id]);
-  const sessions = useStore((state) => state.sessions);
+  const waiting = activeDelegates(delegation).length > 0;
+  // Only the names of waiting delegates need the other sessions.
+  const sessions = useStore((state) => waiting ? state.sessions : null);
   const directory = session.location?.directory || "";
-  const location = locations[directory];
   const projectName = location?.name || compactPath(directory);
   const title = session.title || "New session";
   const details = useSessionDetails(session.id);
@@ -268,7 +279,7 @@ function SessionRow({ session, active, attention, selected, done, locations, pin
   const delegateBadge = delegateCount ? html`<span class="session-delegate-count" title="Active delegates">${delegateCount} ${delegateCount === 1 ? "delegate" : "delegates"}</span>` : null;
   const quickSettle = Boolean(settleSupported && canSettleSession(session, active, delegation));
   const ageKind = isSettled ? "Settled" : session.time?.lastUserMessage ? "Last message" : "Session created";
-  const ageTitle = ageTime ? `${ageKind}: ${new Date(ageTime).toLocaleString()}` : "";
+  const ageTitle = ageTime ? `${ageKind}: ${formatDateTime(ageTime)}` : "";
   const select = () => { details.close(); controller.selectSession(session.id); };
   const openMenu = (event) => { details.close(); onOpenMenu?.(event, session); };
   const menuKeys = (event) => {
@@ -317,6 +328,7 @@ function useSessionDetails(sessionID) {
   const id = `session-details-${sessionID}`;
   const panel = useRef(null);
   const timer = useRef(null);
+  const intent = useRef(null);
   const close = () => {
     clearTimeout(timer.current);
     panel.current?.hidePopover?.();
@@ -338,7 +350,7 @@ function useSessionDetails(sessionID) {
     clearTimeout(timer.current);
     timer.current = setTimeout(close, 130);
   };
-  useEffect(() => () => clearTimeout(timer.current), []);
+  useEffect(() => () => { clearTimeout(timer.current); clearTimeout(intent.current); }, []);
   return {
     close,
     trigger: {
@@ -347,9 +359,13 @@ function useSessionDetails(sessionID) {
         if (event.pointerType === "touch") return;
         const row = event.currentTarget;
         clearTimeout(timer.current);
+        clearTimeout(intent.current);
+        // Skips the rows that the pointer only passes.
+        intent.current = setTimeout(() => controller.prefetchSession(sessionID), 40);
         timer.current = setTimeout(() => { if (row.matches(":hover")) show(row); }, 350);
       },
-      onPointerLeave: leave,
+      onPointerLeave: () => { clearTimeout(intent.current); leave(); },
+      onPointerDown: () => controller.prefetchSession(sessionID),
       onFocus: (event) => { if (event.currentTarget.matches(":focus-visible")) show(event.currentTarget); },
       onBlur: close,
     },

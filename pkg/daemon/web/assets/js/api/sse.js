@@ -1,15 +1,13 @@
 // @ts-check
 
 export class SseClient {
-  constructor({ headers, onEvent, onState, onScopeChange, sessions = null }) {
+  constructor({ headers, onEvent, onState }) {
     this.headers = headers;
     this.onEvent = onEvent;
     this.onState = onState;
-    this.onScopeChange = onScopeChange;
     this.abortController = null;
     this.stopped = false;
     this.retryMs = 700;
-    this.sessions = sessions;
     this.lastEventID = null;
     this.generation = 0;
   }
@@ -26,17 +24,6 @@ export class SseClient {
     this.abortController = null;
   }
 
-  setSessions(sessions) {
-    const next = [...new Set(sessions)].sort();
-    if (JSON.stringify(next) === JSON.stringify(this.sessions)) return;
-    this.sessions = next;
-    // A cursor only covers events delivered under its original scope.
-    this.lastEventID = null;
-    this.onScopeChange?.();
-    this.stop();
-    this.start();
-  }
-
   async loop(generation) {
     const owns = () => !this.stopped && generation === this.generation;
     while (owns()) {
@@ -49,13 +36,8 @@ export class SseClient {
       };
       try {
         this.onState?.("connecting", null);
-        const query = new URLSearchParams({ client: "web" });
-        if (this.sessions !== null) {
-          query.set("view", "browser");
-          for (const id of this.sessions) query.append("session", id);
-        }
         activity();
-        const response = await fetch(`/api/v1/event${query.size ? `?${query}` : ""}`, {
+        const response = await fetch("/api/v1/event?client=web", {
           headers: { ...this.headers(), ...(this.lastEventID ? { "Last-Event-ID": this.lastEventID } : {}) },
           signal: abort.signal,
         });
