@@ -8,6 +8,11 @@ const { fileCompletionItems, fileMentionContext } = await import(new URL("sessio
 const { parseShellRun, shellCommand } = await import(new URL("session/shell-run.js", js));
 const { rewindMove, rewindStops } = await import(new URL("session/rewind-logic.js", js));
 const { rememberCommand, recentCommands } = await import(new URL("state/recent-commands.js", js));
+const { bareText, citationLabel, citationSource, citedPrompt, promptParts } = await import(new URL("lib/citations.js", js));
+const { panelPosition } = await import(new URL("session/cite/selection.js", js));
+const { mergeRecoveredDraft } = await import(new URL("session/composer/draft-recovery.js", js));
+const { projectTimeline } = await import(new URL("session/timeline-projection.js", js));
+const { sessionAfterSettling } = await import(new URL("state/session-order.js", js));
 
 test("long pastes fold, come back, and are erased whole", () => {
   assert.equal(foldPaste("short"), null);
@@ -84,4 +89,73 @@ test("one Escape stops, two while idle rewind, and a used one does neither", () 
   press();
   assert.deepEqual(log, ["stop", "rewind"]);
   delete globalThis.document;
+});
+
+test("quotes go out as Markdown with their comments, and come apart again", () => {
+  assert.equal(citedPrompt([], "hi"), "hi");
+  const text = citedPrompt([{ id: "1", text: "one\n\ntwo", comment: " why? " }, { id: "2", text: "three" }], "And then?");
+  assert.equal(text, "> one\n>\n> two\n\nwhy?\n\n> three\n\nAnd then?");
+  assert.deepEqual(promptParts(text), [
+    { quote: true, text: "one\n\ntwo" }, { quote: false, text: "why?" }, { quote: true, text: "three" }, { quote: false, text: "And then?" },
+  ]);
+  assert.equal(citedPrompt([{ id: "1", text: "only" }], " "), "> only");
+  // Code and arrows are not quotes.
+  assert.deepEqual(promptParts("```\n> x\n```\n>= 3"), [{ quote: false, text: "```\n> x\n```\n>= 3" }]);
+  assert.equal(citationLabel({ text: "a\n b", comment: "" }), "a b");
+  assert.equal(citationLabel({ text: "x".repeat(80) }), `${"x".repeat(64)}…`);
+});
+
+test("a quote is found in the reply it came from", () => {
+  const reply = (key, text) => ({ kind: "message", key, message: { type: "assistant", content: [{ type: "text", text }] } });
+  const items = [reply("a", "The **parser** reads [one line](https://e.com/x) at a time."), { kind: "message", key: "u", message: { type: "user", content: [{ type: "text", text: "the parser" }] } }, reply("b", "The parser again")];
+  assert.equal(bareText("`a_b` **c**"), "abc");
+  assert.equal(citationSource(items, { text: "parser reads one line at" }), "a");
+  assert.equal(citationSource(items, { text: "The parser" }), "b");
+  assert.equal(citationSource(items, { text: "The parser", source: "a" }), "a");
+  assert.equal(citationSource(items, { text: "The parser" }, "u"), "a");
+  assert.equal(citationSource(items, { text: "nothing like it" }), null);
+});
+
+test("the cite button lands under the mouse and stays inside the conversation", () => {
+  const space = { size: { width: 80, height: 36 }, bounds: { left: 300, top: 50, right: 900, bottom: 700 }, screen: { width: 1000, height: 800 }, rect: { left: 400, top: 200, bottom: 240 } };
+  assert.deepEqual(panelPosition({ ...space, point: { x: 500, y: 300 } }), { x: 482, y: 284 });
+  assert.deepEqual(panelPosition({ ...space, point: { x: 895, y: 300 } }), { x: 812, y: 306 });
+  assert.deepEqual(panelPosition(space), { x: 400, y: 158 });
+  assert.deepEqual(panelPosition({ ...space, under: true }), { x: 400, y: 246 });
+  assert.deepEqual(panelPosition({ ...space, under: true, rect: { left: 400, top: 660, bottom: 690 } }), { x: 400, y: 618 });
+  assert.deepEqual(panelPosition({ ...space, rect: { left: 400, top: 60, bottom: 90 } }), { x: 400, y: 96 });
+});
+
+test("a prompt that fails to send gives its quotes back", () => {
+  const sent = [{ id: "1", text: "q" }];
+  assert.deepEqual(mergeRecoveredDraft({ text: "", attachments: [] }, "t", [], [], sent), { text: "t", attachments: [], citations: sent });
+  assert.deepEqual(mergeRecoveredDraft({ text: "new", attachments: [], citations: [{ id: "2", text: "r" }] }, "t", [], [], sent).citations.map((item) => item.id), ["1", "2"]);
+});
+
+test("tool calls of separate turns stay together when nothing was said between them", () => {
+  const tool = (id) => [{ id, type: "assistant", content: null, toolCalls: [{ id: `call-${id}`, name: "read", arguments: "{}" }] }, { id: `${id}-result`, type: "tool", callID: `call-${id}`, result: "{}" }];
+  const silent = (id, turnSummary = null) => ({ id, type: "assistant", content: null, toolCalls: [], turnSummary });
+  const said = { id: "said", type: "assistant", content: [{ type: "text", text: "Done." }], toolCalls: [] };
+  const { items } = projectTimeline({ messages: [...tool("a"), silent("x", { durationSeconds: 3 }), ...tool("b"), silent("y"), ...tool("c"), said] });
+  assert.deepEqual(items.map((item) => [item.key, item.compact]), [["message:a", true], ["message:b", true], ["message:c", false], ["message:said", false]]);
+  // A long turn still says how long it took.
+  const long = projectTimeline({ messages: [...tool("a"), silent("x", { durationSeconds: 90 }), ...tool("b")] });
+  assert.deepEqual(long.items.map((item) => item.kind), ["message", "summary", "message"]);
+});
+
+test("settling the open session leads to the one below it, or above the last", () => {
+  const session = (id, extra = {}) => ({ id, title: id, location: { directory: id === "d" ? "/two" : "/one" }, ...extra });
+  const state = (selectedSessionID, ui = {}) => ({
+    sessions: { a: session("a"), b: session("b", { pinned: true }), c: session("c"), d: session("d"), old: session("old", { archivedAt: "2026-01-01" }) },
+    sessionOrder: ["a", "b", "c", "d"], archivedOrder: ["old"], delegation: {}, ui: { selectedSessionID, sidebarSettledOpen: true, ...ui },
+  });
+  // The sidebar shows b, a, c, d.
+  assert.equal(sessionAfterSettling(state("b"), "b"), "a");
+  assert.equal(sessionAfterSettling(state("a"), "a"), "c");
+  assert.equal(sessionAfterSettling(state("d"), "d"), "c");
+  // Another project is not next, nor is a settled session.
+  assert.equal(sessionAfterSettling(state("c", { sidebarProjectScope: "/one" }), "c"), "a");
+  assert.equal(sessionAfterSettling(state("d", { search: "x", searchResults: ["d", "old"] }), "d"), null);
+  // Settling one that is not open changes nothing.
+  assert.equal(sessionAfterSettling(state("a"), "c"), null);
 });

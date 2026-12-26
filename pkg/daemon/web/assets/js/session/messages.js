@@ -5,6 +5,7 @@ import { workingDuration } from "../lib/duration.js";
 import { projectedMessageText } from "../lib/messages.js";
 import { callOutcome } from "../lib/tool-outcome.js";
 import { useStore } from "../state/hooks.js";
+import { PromptText } from "./cite/quotes.js";
 import { DelegateLink } from "./delegate-link.js";
 import { FileReferencePopup } from "./file-reference.js";
 import { MessageImages } from "./image-preview.js";
@@ -61,7 +62,7 @@ function UserMessage({ sessionID, message, entryID }) {
     <div class="turn__copy-area">
       <div class="turn__body user-content">
         ${message.content?.filter((part) => part.type === "text").map((part, index) => html`
-          <div key=${index} class="plain-text">${part.text}</div>`)}
+          <${PromptText} key=${index} text=${part.text} />`)}
         <${MessageImages} images=${(message.content || []).filter((part) => part.type === "image")} sessionID=${sessionID} entryID=${entryID} />
       </div>
       <${MessageActions} text=${projectedMessageText(message)} sessionID=${sessionID} entryID=${entryID} time=${message.timeCreated} prompt />

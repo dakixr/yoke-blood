@@ -176,6 +176,8 @@ priv fn on_settled(mut u: Ui, input: str, outcome: Outcome, text: str, now: u64)
     drop_id(mut u.local, input)
     let mine = u.turn.input == input
     match outcome {
+        // A turn that a delegate's result started may have nothing to add.
+        .Completed if !local && text.trim().len() == 0 => {},
         .Completed => u.say(if u.setup.basic { .Remark(text.trim_end()) } else { .Agent(text.clone()) }),
         .Failed => { if local { u.say(.Error(text.clone())) } else { u.note("Current turn failed. Check the daemon error for details.") } },
         .Stopped => u.note(STOPPED),

@@ -1,5 +1,6 @@
 import { html, useEffect, useLayoutEffect, useRef, useState } from "../../../vendor/htm-preact.js";
 import { Icon } from "../../components/icons.js";
+import { CitationChips } from "../cite/quotes.js";
 import { foldPaste, pasteLabelLength } from "../../lib/pastes.js";
 import { controller } from "../../state/controller.js";
 import { useStore } from "../../state/hooks.js";
@@ -30,6 +31,8 @@ export function usePromptInput({
   const overlayOpen = useStore((state) => Boolean(state.ui.inspector || state.ui.commandPaletteOpen || state.ui.settingsOpen || state.ui.rewind));
   const text = draft.text || "";
   const attachments = draft.attachments || [];
+  const citations = draft.citations || [];
+  const removeCitation = (id) => updateDraft({ citations: (readDraft()?.citations || []).filter((item) => item.id !== id) });
   const [cursorPosition, setCursorPosition] = useState(() => text.length);
   const [expanded, setExpanded] = useState(false);
   const input = useRef(null);
@@ -43,7 +46,7 @@ export function usePromptInput({
   const imageInput = useImageAttachmentInput({ enabled: images && enabled && !locked, addFiles: uploads.add });
   const menu = useSlashCompletions({
     text, cursorPosition, enabled, sessionID, directory, hasSession: Boolean(sessionID),
-    allowCommands: !attachments.length && !uploads.blocked,
+    allowCommands: !attachments.length && !citations.length && !uploads.blocked,
   });
   useLayoutEffect(() => { resizeComposerInput(input.current); }, [text, expanded]);
   useEffect(() => {
@@ -63,7 +66,7 @@ export function usePromptInput({
 
   /** Runs `value` when it is a command of ours or, after `!`, of the shell. */
   const runCommand = async (value) => {
-    if (attachments.length || !store.getState().connection.current) return false;
+    if (attachments.length || citations.length || !store.getState().connection.current) return false;
     const command = shellCommand(value);
     if (command) {
       if (!sessionID) await controller.drafts.runShell(draftID, command);
@@ -94,6 +97,11 @@ export function usePromptInput({
   const onKeyDown = (event) => {
     if (event.isComposing || locked) return;
     if (erasePaste(event, setText)) return;
+    if (event.key === "Backspace" && citations.length && !event.currentTarget.selectionEnd) {
+      event.preventDefault();
+      removeCitation(citations.at(-1).id);
+      return;
+    }
     if (handleSlashMenuKey(event, menu, choose)) return;
     const control = event.ctrlKey && !event.metaKey ? event.key.toLowerCase() : "";
     const now = performance.now();
@@ -126,8 +134,8 @@ export function usePromptInput({
   const menuOpen = Boolean(menu.items.length || menu.loading);
 
   return {
-    text, attachments, uploads, runCommand, setCursorPosition,
-    hasContent: Boolean(text.trim() || attachments.length),
+    text, attachments, citations, uploads, runCommand, setCursorPosition,
+    hasContent: Boolean(text.trim() || attachments.length || citations.length),
     /** The box with `footer` in its last row. */
     view: ({ className = "", inputClass = "", rows = 1, placeholder, autofocus = false, footer }) => html`<div class="composer-shell-wrap">
       <${SlashCompletionMenu} items=${menu.items} activeIndex=${menu.activeIndex} loading=${menu.loading} onChoose=${choose} />
@@ -144,6 +152,7 @@ export function usePromptInput({
           setExpanded(!expanded);
           requestAnimationFrame(() => input.current?.focus());
         }} />` : null}
+        <${CitationChips} sessionID=${sessionID} citations=${citations} disabled=${locked} onRemove=${removeCitation} />
         <${ComposerImages} attachments=${attachments} uploads=${uploads} sessionID=${sessionID} />
         <textarea
           ref=${input}

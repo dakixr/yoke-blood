@@ -31,15 +31,18 @@
 struct asset { const char *path, *mime, *data; size_t len; };
 #include "assets.h"
 
-enum { LIMIT=384, MAX_PENDING=32*1024*1024 };
-static struct pollfd fds[LIMIT];
+// Clients share a number of connections. Workers take as many as the computer has.
+enum { CLIENTS=334, FILES=65536, SPARE=32, MAX_PENDING=32*1024*1024 };
+static struct pollfd *fds;
 static struct peer {
     int local, closing, seen, control;
     pid_t pid;
     char *data;
     size_t off, len;
     time_t since;
-} peers[LIMIT];
+} *peers;
+static int size;
+static struct rlimit files;
 static size_t pending;
 static int lockfd=-1;
 static char sockpath[108], info[PATH_MAX], exe[PATH_MAX];
@@ -64,9 +67,29 @@ static int setup(int i,int fd) {
     peers[i]=(struct peer){.since=time(NULL)};
     return i;
 }
+// Moves both tables, so nothing may point into them across a call.
+static int grow(void) {
+    int more=size?size*2:64;
+    struct pollfd *f=realloc(fds,(size_t)more*sizeof(*f));
+    if(!f) return -1;
+    fds=f;
+    struct peer *p=realloc(peers,(size_t)more*sizeof(*p));
+    if(!p) return -1;
+    peers=p;
+    for(int i=size;i<more;i++) { fds[i]=(struct pollfd){.fd=-1}; peers[i]=(struct peer){0}; }
+    size=more;
+    return 0;
+}
 static int slot(int worker) {
-    for(int i=2;i<LIMIT-(worker?0:50);i++) if(fds[i].fd<0) return i;
-    return -1;
+    int free=-1, clients=0;
+    for(int i=2;i<size;i++) {
+        if(fds[i].fd<0) { if(free<0) free=i; }
+        else if(!peers[i].pid) clients++;
+    }
+    if(!worker && clients>=CLIENTS) return -1;
+    if(free>=0) return free;
+    int next=size;
+    return grow()?-1:next;
 }
 int32_t yb_pid(void) { return getpid(); }
 int32_t yb_dir(const char *p,size_t n) {
@@ -89,10 +112,13 @@ int32_t yb_start(const char *p,size_t n,int32_t port,int32_t fallback) {
     char base[PATH_MAX], lock[PATH_MAX];
     if(!n || p[0]!='/' || n+13>=sizeof(sockpath) || executable()) return -1;
     memcpy(base,p,n); base[n]=0;
-    struct rlimit rl;
-    if(!getrlimit(RLIMIT_NOFILE,&rl) && rl.rlim_cur<1024) {
-        rl.rlim_cur=rl.rlim_max<1024?rl.rlim_max:1024;
-        setrlimit(RLIMIT_NOFILE,&rl);
+    if(!getrlimit(RLIMIT_NOFILE,&files)) {
+        // Each worker takes two. macOS starts at 256 and refuses more than it allows a process.
+        for(rlim_t want=FILES;want>files.rlim_cur && want>=1024;want/=2) {
+            struct rlimit rl=files;
+            rl.rlim_cur=files.rlim_max<want?files.rlim_max:want;
+            if(!setrlimit(RLIMIT_NOFILE,&rl)) break;
+        }
     }
     umask(077);
     if(mkdir(base,0700) && errno!=EEXIST) return -1;
@@ -101,7 +127,7 @@ int32_t yb_start(const char *p,size_t n,int32_t port,int32_t fallback) {
     snprintf(lock,sizeof(lock),"%s/daemon.lock",base);
     lockfd=open(lock,O_CREAT|O_RDWR|O_CLOEXEC|O_NOFOLLOW,0600);
     if(lockfd<0 || flock(lockfd,LOCK_EX|LOCK_NB)) return -1;
-    for(int i=0;i<LIMIT;i++) fds[i].fd=-1;
+    if(!size && grow()) return -1;
     snprintf(info,sizeof(info),"%s/daemon.json",base);
     snprintf(sockpath,sizeof(sockpath),"%s/daemon.sock",base);
     struct sockaddr_un un={.sun_family=AF_UNIX};
@@ -141,7 +167,7 @@ static int same_user(int fd) {
 #endif
 }
 void yb_close(int32_t i) {
-    if(i<2 || i>=LIMIT || fds[i].fd<0) return;
+    if(i<2 || i>=size || fds[i].fd<0) return;
     if(peers[i].pid>0) {
         kill(peers[i].pid,SIGKILL);
         while(waitpid(peers[i].pid,NULL,0)<0 && errno==EINTR) {}
@@ -155,16 +181,17 @@ void yb_close(int32_t i) {
 #include <stdatomic.h>
 static _Atomic uint64_t stopped_turn;
 void yb_cancel(int32_t i,uint64_t turn) {
-    if(i>=2 && i<LIMIT && peers[i].control>0) {
+    if(i>=2 && i<size && peers[i].control>0) {
         ssize_t n=send(peers[i].control,&turn,sizeof(turn),MSG_DONTWAIT|MSG_NOSIGNAL);
         (void)n;
     }
 }
 uint64_t yb_stopped(void) { return atomic_load(&stopped_turn); }
 int32_t yb_send(int32_t i,const char *p,size_t n,int32_t done) {
-    if(i<2 || i>=LIMIT || fds[i].fd<0) return -1;
+    if(i<2 || i>=size || fds[i].fd<0) return -1;
     struct peer *c=&peers[i];
-    if(n>MAX_PENDING-c->len || pending+n>128*1024*1024) {
+    // Readers that fall behind share a limit. A worker always reads its job.
+    if(n>MAX_PENDING-c->len || (!c->pid && pending+n>128*1024*1024)) {
         shutdown(fds[i].fd,SHUT_RDWR);
         return -1;
     }
@@ -207,13 +234,13 @@ static int flush(int i) {
 int64_t yb_next(int32_t *id,int32_t *local,char *buf,size_t len) {
     static int cursor=1;
     if(stopping) return -2;
-    int end=LIMIT;
+    int end=size;
     while(end>2 && fds[end-1].fd<0) end--;
     int count=poll(fds,end,250);
     if(count<0) return 0;
     time_t now=time(NULL);
-    for(int k=0;k<LIMIT;k++) {
-        int i=cursor=(cursor+1)%LIMIT;
+    for(int k=0;k<size;k++) {
+        int i=cursor=(cursor+1)%size;
         struct pollfd *f=&fds[i];
         if(i>=end || f->fd<0) continue;
         if(i>=2 && !peers[i].seen && !peers[i].pid && now-peers[i].since>15) {
@@ -248,6 +275,11 @@ int32_t yb_spawn(const char *env,size_t n) {
     if(socketpair(AF_UNIX,SOCK_DGRAM,0,ctl)) {
         free(vars); close(pair[0]); close(pair[1]); return -1;
     }
+    // The daemon itself needs files too: for the database, uploads and clients.
+    struct rlimit now;
+    if(!getrlimit(RLIMIT_NOFILE,&now) && (rlim_t)ctl[1]+SPARE>now.rlim_cur) {
+        free(vars); close(pair[0]); close(pair[1]); close(ctl[0]); close(ctl[1]); return -1;
+    }
     fcntl(ctl[0],F_SETFD,FD_CLOEXEC);
     pid_t parent=getpid(), pid=fork();
     if(pid==0) {
@@ -262,6 +294,8 @@ int32_t yb_spawn(const char *env,size_t n) {
         close(pair[1]);
         if(dup2(ctl[1],3)<0) _exit(1);
         close(ctl[1]);
+        // Programs that tools start expect the usual limit.
+        if(files.rlim_cur) setrlimit(RLIMIT_NOFILE,&files);
         char *argv[]={exe,"daemon-worker",NULL};
         execve(exe,argv,n?vars:environ);
         _exit(127);
@@ -274,14 +308,14 @@ int32_t yb_spawn(const char *env,size_t n) {
     return i;
 }
 void yb_reap(void) {
-    for(int i=2;i<LIMIT;i++) {
+    for(int i=2;i<size;i++) {
         struct peer *c=&peers[i];
         if(c->pid>0 && waitpid(c->pid,NULL,WNOHANG)>0) { c->pid=0; c->seen=1; }
         if(fds[i].fd>=0 && c->closing && time(NULL)-c->since>30) yb_close(i);
     }
 }
 void yb_finish(void) {
-    for(int i=2;i<LIMIT;i++) if(fds[i].fd>=0) {flush(i); yb_close(i);}
+    for(int i=2;i<size;i++) if(fds[i].fd>=0) {flush(i); yb_close(i);}
     close(fds[0].fd); close(fds[1].fd);
     unlink(info); unlink(sockpath); close(lockfd);
 }
@@ -470,7 +504,7 @@ void yb_emit(const char *data,size_t len) {
     pthread_mutex_unlock(&output);
 }
 int32_t yb_control(int32_t i,const char *data,size_t len) {
-    if(i<2 || i>=LIMIT || !peers[i].control || len>65536) return -1;
+    if(i<2 || i>=size || !peers[i].control || len>65536) return -1;
     return send(peers[i].control,data,len,MSG_DONTWAIT|MSG_NOSIGNAL)==(ssize_t)len?0:-1;
 }
 // A worker without work or processes sleeps until its owner speaks or a job starts.

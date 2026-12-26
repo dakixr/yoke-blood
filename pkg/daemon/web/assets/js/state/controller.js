@@ -17,7 +17,7 @@ import { eventInvalidatesMessages, liveEventCoalesceKey, reconcileMessageSnapsho
 import { installSessionLists, installSessionSummary, mergeServerSessionSummary, optimisticSessionPatch } from "./optimistic-projections.js";
 import { DEFAULT_PREFERENCES, normalizePreferences, writePreferences } from "./preferences.js";
 import { installActiveSnapshot, mergeSessionSummary, reducePublicEvent } from "./reducer.js";
-import { adjacentSidebarSessionID, sidebarSessionGroups } from "./session-order.js";
+import { adjacentSidebarSessionID, sessionAfterSettling, sidebarSessionGroups } from "./session-order.js";
 import { patchSession } from "./session/metadata.js";
 import { store } from "./store.js";
 import { WorkspaceController } from "./workspace/controller.js";
@@ -1168,7 +1168,18 @@ export class AppController {
   }
 
   async patchSession(sessionID, patch) {
-    return patchSession(this, sessionID, patch);
+    const before = store.getState();
+    const next = patch.archived ? sessionAfterSettling(before, sessionID) : null;
+    if (!next) return patchSession(this, sessionID, patch);
+    const shown = before.ui.selectedSessionID;
+    const settling = patchSession(this, sessionID, patch);
+    this.selectSession(next);
+    try {
+      return await settling;
+    } catch (error) {
+      if (store.getState().ui.selectedSessionID === next) this.selectSession(shown);
+      throw error;
+    }
   }
 
   regenerateTitle(sessionID) {

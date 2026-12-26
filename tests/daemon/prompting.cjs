@@ -126,18 +126,33 @@ const { chromium, firefox } = require(modules);
     await page.getByText("first answer").waitFor();
     assert.equal(await input.inputValue(), "");
 
-    // A running delegate shows its step and opens.
+    // The button at the top counts running delegates. Its dialog shows their step and opens them.
     const delegated = await page.request.post(new URL("/api/v1/session/demo/coordinate", process.env.UI_URL).href, {
       headers: { Authorization: `Bearer ${new URL(process.env.UI_URL).hash.slice("#token=".length)}` },
       data: { command: "/delegate", argument: "Check the parser" },
     });
     assert.equal(delegated.status(), 200);
-    const row = page.locator(".delegate-live__row");
+    await page.getByRole("button", { name: "Delegates, 1 active" }).click();
+    const row = page.locator(".delegate-row");
     await row.filter({ hasText: "Check the parser" }).waitFor();
     await row.filter({ hasText: "Command Exec sleep 5" }).waitFor();
     await shot("delegate");
-    await row.click();
+    await row.getByRole("button", { name: /^Open child/ }).click();
     await page.getByText("Delegated task from demo").first().waitFor();
+    await page.getByText("child done").first().waitFor();
+
+    // It turns amber while a delegate waits for a permission.
+    const api = (method, path, data) => page.request.fetch(new URL(`/api/v1/session/${path}`, process.env.UI_URL).href, {
+      method, data, headers: { Authorization: `Bearer ${new URL(process.env.UI_URL).hash.slice("#token=".length)}` },
+    });
+    assert.equal((await api("PUT", "demo/client", { owner: "asks", kind: "acp", mode: "approval-required" })).status(), 200);
+    assert.equal((await api("POST", "demo/task", { task: "Run something", clientID: "asks" })).status(), 200);
+    await page.locator(".session-title-parent").click();
+    const waiting = page.getByRole("button", { name: "Delegates, one needs an answer" });
+    await waiting.waitFor();
+    const colour = (node) => getComputedStyle(node).color;
+    assert.notEqual(await waiting.evaluate(colour), await page.getByRole("button", { name: "Rename" }).first().evaluate(colour));
+    await shot("waiting");
     assert.deepEqual(errors, []);
   } catch (error) {
     if (process.env.UI_SHOT) await page.screenshot({ path: process.env.UI_SHOT });

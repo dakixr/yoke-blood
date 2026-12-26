@@ -28,7 +28,7 @@ export function updateSessionComposerDraft(sessionID, patch) {
     updatedAt: new Date().toISOString(),
   };
   const next = { ...drafts };
-  if (!draft.text.length && !draft.attachments.length) delete next[sessionID];
+  if (!draft.text.length && !draft.attachments.length && !draft.citations?.length) delete next[sessionID];
   else next[sessionID] = draft;
   install(next);
 }

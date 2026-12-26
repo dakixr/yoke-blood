@@ -232,7 +232,6 @@
 .tool-line:hover > :is(span, code) { color: inherit; }
 .tool-line:focus-visible { position: relative; outline-offset: -2px; }
 .tool-line__glyph { display: grid; width: 17px; flex: none; place-items: center; color: var(--faint); }
-.tool-line--failed .tool-line__glyph, .tool-line--failed .tool-line__summary { color: var(--danger); }
 .tool-line:is(.tool-line--running, .tool-line--pending) .tool-line__name { animation: tool-running 1.6s ease-in-out infinite; }
 @keyframes tool-running { 50% { color: var(--text); } }
 .tool-line__name { flex: none; white-space: nowrap; }
@@ -532,15 +531,6 @@
 .workspace-notice p { margin: 6px 0; overflow-wrap: anywhere; }
 .workspace-notice__picker { max-width: 640px; }
 
-.delegate-live { display: grid; gap: 1px; margin-bottom: 6px; }
-.delegate-live__row { display: grid; grid-template-columns: auto fit-content(40%) minmax(0, 1fr) auto; align-items: center; gap: 10px; min-height: 28px; padding: 3px 9px; border-radius: 9px; background: transparent; color: var(--muted); font-size: 12.5px; text-align: left; }
-.delegate-live__row .icon { color: var(--working); }
-.delegate-live__row:hover, .delegate-live__row:focus-visible { background: var(--raised); }
-.delegate-live__title, .delegate-live__step { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.delegate-live__title { color: var(--text); font-weight: 500; }
-.delegate-live__row.is-waiting :is(.icon, .delegate-live__step) { color: var(--attention); }
-.delegate-live__row time { font-family: ui-monospace, monospace; font-size: 11px; }
-.delegate-live__more { padding: 2px 9px; color: var(--faint); font-size: 11px; }
 .timeline { position: relative; }
 .timeline-virtual-row { transition: opacity .22s ease, filter .22s ease; }
 .is-rewinding .timeline { cursor: default; user-select: none; }
@@ -574,3 +564,33 @@
 .shell-run__command { overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; white-space: pre-wrap; }
 .shell-run__output { max-height: 320px; margin: 0; overflow: auto; padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--muted); font-size: 11.5px; line-height: 1.45; }
 .shell-run__status { color: var(--muted); font-size: 11.5px; }
+.header-action.is-waiting { color: var(--attention); }
+
+/* Quoting a reply: the button beside a selection, its comment, and the quotes in prompts. */
+::highlight(cited) { background: color-mix(in srgb, var(--attention) 34%, transparent); color: inherit; }
+.cite-toolbar, .cite-comment { position: fixed; z-index: 60; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--panel-2); box-shadow: var(--shadow); }
+.cite-toolbar { padding: 3px; }
+.cite-toolbar button { display: flex; min-height: 30px; align-items: center; gap: 7px; padding: 0 11px 0 9px; border-radius: 7px; color: var(--text); font-size: 13px; font-weight: 500; }
+.cite-toolbar button:hover, .cite-toolbar button:focus-visible { background: var(--raised); }
+.cite-toolbar button:disabled { color: var(--muted); }
+.cite-comment { width: min(340px, calc(100vw - 24px)); padding: 8px; }
+.cite-comment textarea { display: block; width: 100%; max-height: 180px; padding: 5px 6px; border: 0; outline: none; background: none; color: var(--text); font-size: 13.5px; line-height: 1.45; resize: none; field-sizing: content; }
+.cite-comment__actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
+.cite-comment__actions button { min-height: 28px; padding: 0 10px; border-radius: 7px; color: var(--muted); font-size: 12px; }
+.cite-comment__actions button.primary { color: var(--accent-foreground); }
+.cite-comment__actions kbd { padding: 0; border: 0; background: none; color: inherit; font: inherit; opacity: .65; }
+.citation-chips { display: flex; flex-wrap: wrap; gap: 5px; padding: 11px 48px 1px 12px; }
+.citation-chip { display: flex; min-width: 0; max-width: 100%; align-items: center; padding: 0 3px 0 0; border-radius: 8px; background: var(--raised); color: var(--muted); }
+.citation-chip__label { display: flex; min-width: 0; min-height: 28px; align-items: center; gap: 6px; padding: 0 4px 0 9px; color: var(--text); font-size: 12.5px; }
+.citation-chip__label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.citation-chip__label .icon { flex: none; color: var(--muted); }
+.citation-chip__action { display: grid; width: 22px; height: 22px; flex: none; place-items: center; border-radius: 5px; color: var(--faint); }
+.citation-chip__action:hover { background: var(--border-strong); color: var(--text); }
+.quote-card { display: block; width: 100%; margin: 3px 0 8px; padding: 6px 10px; border-left: 2px solid var(--faint); border-radius: 4px 8px 8px 4px; background: color-mix(in srgb, var(--bg) 38%, transparent); color: var(--muted); font-size: 13px; line-height: 1.45; text-align: left; }
+.quote-card:hover { color: var(--text); }
+.quote-card span { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 4; white-space: pre-line; overflow-wrap: anywhere; }
+.quote-card:last-child { margin-bottom: 3px; }
+@media (max-width: 760px) {
+  .cite-toolbar button { min-height: 40px; padding-inline: 14px; }
+  .citation-chip__action { width: 32px; height: 32px; }
+}

@@ -1,11 +1,13 @@
 import { html, useEffect, useState } from "../../vendor/htm-preact.js";
 import { Icon } from "../components/icons.js";
+import { citedPrompt } from "../lib/citations.js";
 import { controller } from "../state/controller.js";
 import { useStore } from "../state/hooks.js";
 import { imageUploadEntries } from "../state/image-uploads.js";
 import { clearSessionComposerDraft, getSessionComposerDraft, updateSessionComposerDraft } from "../state/session-composer-drafts.js";
 import { store } from "../state/store.js";
 import { workspaceUnavailable } from "../state/workspace/status.js";
+import { sendPrompt, showLatest } from "./cite/bridge.js";
 import { useColdCompaction } from "./composer/cold-compaction.js";
 import { ContextWindowUsage } from "./composer/context-usage.js";
 import { useSessionComposerDraft } from "./composer/draft.js";
@@ -51,6 +53,8 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
 
   async function submit(delivery) {
     if (!hasContent || sending || cold.blocked || !store.getState().connection.current || unavailable || uploads.isBlocked()) return;
+    // A comment saved just now is in the draft before it is on screen.
+    const citations = getSessionComposerDraft(sessionID).citations || [];
     const sent = { text, attachments: [...attachments] };
     let handedOff = false;
     setSending(true);
@@ -60,16 +64,19 @@ export function SessionComposer({ sessionID, session, runtime, data, attentionCo
         // The transcript shows the prompt before the daemon answers. It must not be in both places.
         clearSessionComposerDraft(sessionID);
         handedOff = true;
-        await controller.submissions.submit(sessionID, { ...sent, delivery, coldCompaction: delivery === "steer" ? cold.choice : null });
+        // Quoting leaves the view at what was quoted.
+        if (citations.length && delivery === "steer") showLatest.call();
+        await controller.submissions.submit(sessionID, { ...sent, text: citedPrompt(citations, text), delivery, coldCompaction: delivery === "steer" ? cold.choice : null });
       }
       cold.reset();
     } catch (error) {
-      if (handedOff) updateDraft((current) => mergeRecoveredDraft(current, sent.text, sent.attachments, imageUploadEntries(uploadKey)));
+      if (handedOff) updateDraft((current) => mergeRecoveredDraft(current, sent.text, sent.attachments, imageUploadEntries(uploadKey), citations));
       controller.report(error);
     } finally {
       setSending(false);
     }
   }
+  useEffect(() => sendPrompt.listen(() => void submit(running && !steers ? "queue" : "steer")));
   const cannotSend = unavailable || !hasContent || sending || !connected || uploads.blocked;
   const stop = () => controller.interrupt(sessionID, runtime?.executionID).catch(controller.report);
 

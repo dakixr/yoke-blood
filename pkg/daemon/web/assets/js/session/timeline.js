@@ -1,10 +1,14 @@
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from "../../vendor/htm-preact.js";
 import { Icon } from "../components/icons.js";
+import { citationSource } from "../lib/citations.js";
 import { controller } from "../state/controller.js";
 import { useStore } from "../state/hooks.js";
 import { getScroll, getScrollAnchor, setScroll, setScrollAnchor } from "../state/local-state.js";
 import { pendingSubmissionLabel } from "../state/pending-submissions.js";
 import { chatActivityForRuntime } from "./activity.js";
+import { showCitation, showLatest } from "./cite/bridge.js";
+import { highlightQuote, quoteRange } from "./cite/selection.js";
+import { CiteSelection } from "./cite/toolbar.js";
 import { DelegateLink, delegateTaskFromResult } from "./delegate-link.js";
 import { HtmlToolArtifact } from "./inline-html.js";
 import { ActivityIndicator, AssistantMessage, TimelineMessage } from "./messages.js";
@@ -15,6 +19,10 @@ import { toolPresentation } from "./tool-presentation.js";
 import { formatTurnSummary } from "./turn-summary.js";
 import { useVirtualTimeline } from "./virtual-timeline.js";
 
+/** How long a quoted passage stays marked. */
+const SHOWN_MS = 2600;
+const JUMP_FRAMES = 8;
+
 export function Timeline({ sessionID, data, runtime }) {
   const viewport = useRef(null);
   const followingRef = useRef(true);
@@ -22,6 +30,7 @@ export function Timeline({ sessionID, data, runtime }) {
   const scrollOwner = useRef(sessionID);
   const suppressScroll = useRef(false);
   const latestRequest = useRef(null);
+  const unmark = useRef(null);
   const [following, setFollowing] = useState(true);
   const messages = data?.messages || [];
   const liveTools = useMemo(
@@ -112,6 +121,35 @@ export function Timeline({ sessionID, data, runtime }) {
   const rewinding = rewind.active;
   useEffect(() => { if (!rewinding && restore.current.complete) onScroll(); }, [rewinding]);
 
+  useEffect(() => showCitation.listen((citation, before) => {
+    const key = citationSource(projection.items, citation, before);
+    if (!key) return controller.notice("That reply is not loaded. Scroll up to load older turns.");
+    followingRef.current = false;
+    setFollowing(false);
+    virtual.restoreAnchor({ key, offset: 60 });
+    unmark.current?.();
+    // The row may have been far away. It is drawn first, then its place is known.
+    let frames = 0;
+    const settle = () => {
+      const node = viewport.current;
+      const row = [...(node?.querySelectorAll(".timeline-virtual-row[data-timeline-key]") || [])].find((item) => item.dataset.timelineKey === key);
+      if (!row || (frames += 1) < 4) {
+        if (frames < 30 && node) requestAnimationFrame(settle);
+        return;
+      }
+      const range = quoteRange(row.querySelector(".markdown"), citation.text);
+      const rect = (range || row).getBoundingClientRect();
+      const area = node.getBoundingClientRect();
+      if (rect.top < area.top + 40 || rect.bottom > area.bottom - 40) node.scrollTop += rect.top - area.top - area.height * 0.3;
+      const clear = highlightQuote(range);
+      const timer = setTimeout(clear, SHOWN_MS);
+      unmark.current = () => { clearTimeout(timer); clear(); };
+    };
+    requestAnimationFrame(settle);
+  }));
+  useEffect(() => () => unmark.current?.(), [sessionID]);
+  useEffect(() => showLatest.listen(() => void jumpToLatest()));
+
   async function jumpToLatest() {
     if (latestRequest.current?.sessionID === sessionID) return;
     const request = { sessionID };
@@ -119,13 +157,19 @@ export function Timeline({ sessionID, data, runtime }) {
     try {
       if (data?.hasNewerMessages) await controller.conversation.loadLatest(sessionID);
       if (restore.current.sessionID !== sessionID) return;
+      controller.conversation.setAnchor?.(sessionID, null);
+      // Rows at the end are measured once they are drawn, which moves the end again.
+      let frames = 0;
+      const follow = () => {
+        const node = viewport.current;
+        if (!node || restore.current.sessionID !== sessionID) return;
+        followingRef.current = true;
+        node.scrollTop = node.scrollHeight;
+        if ((frames += 1) < JUMP_FRAMES) requestAnimationFrame(follow);
+      };
       followingRef.current = true;
       setFollowing(true);
-      controller.conversation.setAnchor?.(sessionID, null);
-      requestAnimationFrame(() => {
-        const node = viewport.current;
-        if (node && restore.current.sessionID === sessionID && followingRef.current) node.scrollTop = node.scrollHeight;
-      });
+      requestAnimationFrame(follow);
     } catch (error) {
       if (restore.current.sessionID === sessionID) controller.report(error);
     } finally {
@@ -164,6 +208,7 @@ export function Timeline({ sessionID, data, runtime }) {
         ${rewind.marker}
       </div>
       ${rewind.hint}
+      <${CiteSelection} sessionID=${sessionID} viewport=${viewport} disabled=${rewind.active} />
       ${!rewind.active && (!following || data?.hasNewerMessages) ? html`<button class="jump-latest" title="Jump to latest" aria-label="Jump to latest" onClick=${jumpToLatest}><${Icon} name="down" /></button>` : null}
     </div>
   `;

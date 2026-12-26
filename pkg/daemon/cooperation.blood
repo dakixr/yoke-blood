@@ -65,9 +65,11 @@ priv fn task_view(s: Server,mut db: store.Store,id: str,r: Request) -> Response 
             .bool("hasMore",page.more).raw("nextCursor",if page.more { q("$last") } else { "null" }).done())
     }
     let active: Vec<str> = []
-    for t in db.task_page(id,"active",0,200)?.tasks { active.push(task_row(s,mut db,t)?.done()) }
+    for t in db.task_page(id,"active",0,ACTIVE_MAX)?.tasks { active.push(task_row(s,mut db,t)?.done()) }
     data(out.raw("activeTasks",yoke.json_list(active)).done())
 }
+
+priv const ACTIVE_MAX: u64 = 100000
 
 /// The running delegates of all sessions, so a list of sessions needs one request.
 priv fn running_tasks(s: Server,mut db: store.Store) -> Response needs { Needs } fails { store.Error } {
@@ -167,7 +169,6 @@ priv fn spawn_conversation(mut s: Server,mut db: store.Store,id: str,a: std.json
     let source=db.info(id)?
     let client=if owner!="" { owner.clone() } else { (s.owners.lookup(id) ?? []).get_cloned(0) ?? "" }
     if client!="" && !s.clients.contains("$id:$client") && !s.bindings.contains("$id:${runtime(s,id).input}") { return problem(409,"client_unavailable") }
-    if s.bindings.len()>=512 { return problem(429,"queue_full") }
     if a.get_view("target") is .Some(target) { if !target.is_object() && !target.is_null() { return bad() } }
     let role=yoke.opt_str(a,"role") ?? "general"
     if !["implementation","research","design","review","test","general"].any({ r => r==role }) { return bad() }
@@ -196,7 +197,8 @@ priv fn spawn_conversation(mut s: Server,mut db: store.Store,id: str,a: std.json
     let parent=id.clone()
     for depth in 0..5 {
         let active=db.tasks(parent,"",true)?
-        if active.len()>=17 || depth==4 { return problem(409,"delegate_limit") }
+        // Any number may run at once. Only delegates of delegates of delegates end somewhere.
+        if depth==4 { return problem(409,"delegate_depth","Delegates can be nested four levels deep. Do this work here instead.") }
         let next: str=""
         for t in active { if t.child==parent { next=t.owner.clone() } }
         if next=="" { break }

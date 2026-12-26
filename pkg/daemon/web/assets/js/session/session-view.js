@@ -11,7 +11,6 @@ import { workspaceUnavailable } from "../state/workspace/status.js";
 import { WorkspaceNotice } from "./workspace-notice.js";
 import { DelegatesButton } from "./delegation.js";
 import { delegateTitle, firstTitle } from "./delegation-logic.js";
-import { DelegateRows } from "./delegate-rows.js";
 import { Icon } from "../components/icons.js";
 import { ConnectionDot } from "../components/connection-dot.js";
 
@@ -53,7 +52,6 @@ function SessionView({ showConnectionBrand = false } = {}) {
     <div class="session-bottom">
       <div class="session-bottom__inner">
         <${HumanInput} sessionID=${sessionID} permissions=${data?.permissions || []} questions=${data?.questions || []} />
-        <${DelegateRows} key=${`delegates:${sessionID}`} sessionID=${sessionID} />
         <${QueueEditor} sessionID=${sessionID} queue=${data?.queue} unavailable=${Boolean(workspaceUnavailable(session, runtime))} />
         <${SessionComposer} key=${sessionID} sessionID=${sessionID} session=${session} runtime=${runtime} data=${data} attentionCount=${attentionCount} />
       </div>

@@ -610,3 +610,16 @@ test "the preview scrolls and keeps its place" {
     v.scroll(true, 1000)
     assert v.view("a", 40, 5)[0].string().contains("line 0") && v.view("b", 40, 5).len() == 0
 }
+
+test "a turn started elsewhere that says nothing prints nothing" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = started()
+        let _ = output(mut u)
+        u.on(.Settled { input: "woken", outcome: .Completed, text: "" }, SECOND)
+        assert output(mut u) == ""
+        u.on(.Settled { input: "woken2", outcome: .Completed, text: "All done" }, SECOND)
+        assert output(mut u).contains("All done")
+    }
+    Shared.release_mutex(move fake)
+}

@@ -293,7 +293,7 @@ pub fn Store.task_page(mut s: Store,owner: str,status: str,before: u64,limit: u6
 /// Every running task of every session, newest first.
 pub fn Store.running_tasks(mut s: Store) -> Vec<TaskView> needs { std.sys.Fs } fails { Error } {
     let out: Vec<TaskView> = []
-    for r in rows(mut s.db,"${VIEW}state IN ('running','waiting_for_children') ORDER BY rowid DESC LIMIT 1000",[])? { out.push(task_view(r)?) }
+    for r in rows(mut s.db,"${VIEW}state IN ('running','waiting_for_children') ORDER BY rowid DESC",[])? { out.push(task_view(r)?) }
     out
 }
 

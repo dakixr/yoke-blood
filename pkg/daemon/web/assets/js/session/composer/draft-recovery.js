@@ -1,6 +1,12 @@
 import { remapImageReferences } from "../../lib/image-references.js";
 
-export function mergeRecoveredDraft(current, submittedText, submittedAttachments, pendingImages = []) {
+/** What to put back in the prompt box after a failure, with what was written there since. */
+export function mergeRecoveredDraft(current, submittedText, submittedAttachments, pendingImages = [], submittedCitations = []) {
+  const draft = mergeTextAndImages(current, submittedText, submittedAttachments, pendingImages);
+  return submittedCitations.length ? { ...draft, citations: [...submittedCitations, ...(current.citations || [])] } : draft;
+}
+
+function mergeTextAndImages(current, submittedText, submittedAttachments, pendingImages) {
   const currentText = current.text || "";
   const currentAttachments = current.attachments || [];
   if (!currentText.length && !currentAttachments.length && !pendingImages.length) {

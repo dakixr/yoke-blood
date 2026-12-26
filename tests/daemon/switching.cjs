@@ -80,8 +80,31 @@ const { chromium } = require(modules);
     await row("Renamed").waitFor();
     assert.equal(await page.locator(".sidebar .is-selected").count(), 1);
     assert.match(await page.locator(".sidebar .is-selected").innerText(), /Other/);
+
+    // Settling the open session opens the next one. A refusal comes back to it.
+    const title = (name) => page.locator(".session-header h1").filter({ hasText: name }).waitFor();
+    const settle = page.locator(".session-header").getByRole("button", { name: /^Settle/ }).first();
+    await page.route("**/api/v1/session/other", (route) => route.request().method() === "PATCH"
+      ? route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ error: { code: "session_busy", message: "It is working." } }) }) : route.continue());
+    await settle.click();
+    await page.getByText("It is working.").first().waitFor();
+    await title("Other");
+    await page.unroute("**/api/v1/session/other");
+    await settle.click();
+    await title("Long");
+    await page.getByText("the newest answer").waitFor();
+    await row("Other").waitFor({ state: "detached" });
+    // One that is not open settles where it is.
+    await row("Renamed").hover();
+    await page.getByRole("button", { name: "Settle Renamed" }).click();
+    await row("Renamed").waitFor({ state: "detached" });
+    await title("Long");
+    // The last one has nowhere to go.
+    await settle.click();
+    await row("Long").waitFor({ state: "detached" });
+    await title("Long");
     assert.deepEqual(errors, []);
-    console.log("Prefetch, one event stream, reading position, older pages and background updates passed");
+    console.log("Prefetch, one event stream, reading position, older pages, background updates and settling passed");
   } finally {
     await browser.close();
   }

@@ -53,3 +53,8 @@ test "a saved shell command looks as it did when it ran" {
     assert shown_history("$SHELL_MARK\n```sh\ntrue\n```\nIt printed nothing.") == "---\nuser:\n! true\n---\n"
     assert shown_history("$SHELL_MARK oops") == "---\nuser:\n$SHELL_MARK oops\n---\n"
 }
+
+test "a failed call is as quiet as the others" {
+    let rows = failure_block("read", "{\"error\":\"no such file\"}").rows(60, false)
+    assert rows[0].string() == "✗ Read · no such file" && rows[0].pieces.all({ p => p.style == FAINT })
+}

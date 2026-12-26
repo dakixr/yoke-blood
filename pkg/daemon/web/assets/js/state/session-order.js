@@ -52,3 +52,13 @@ export function adjacentSidebarSessionID(state, delta) {
   if (current < 0) return delta < 0 ? ids.at(-1) : ids[0];
   return ids[(current + delta + ids.length) % ids.length];
 }
+
+/** The session to open when the one on screen is settled: the one below, or else above. Null when it is not on screen or is alone. */
+export function sessionAfterSettling(state, sessionID) {
+  const groups = sidebarSessionGroups(state);
+  if (groups.selectedID !== sessionID) return null;
+  const ids = [...new Set(groups.search ?? [...groups.pinned, ...groups.inbox])]
+    .filter((id) => id === sessionID || !state.sessions[id].archivedAt);
+  const index = ids.indexOf(sessionID);
+  return index < 0 ? null : ids[index + 1] ?? ids[index - 1] ?? null;
+}

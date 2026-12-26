@@ -62,6 +62,8 @@ for the next turn. Mail can wake an idle recipient and use provider tokens.
 Independent sessions have no callback. Cancelling a task stops its descendants.
 Permission decisions stay with the user.
 
+In the web UI, settling the session you are looking at opens the next one in the sidebar.
+
 ## Switching sessions in the terminal
 
 Press `Left` at the start of the prompt for the sessions sidebar, or start with it:
@@ -100,6 +102,9 @@ These work in the terminal and the web UI.
   `/regenerate-title`.
 - A paste of more than 10 lines or 2,000 characters shows as one label, such as
   `[Pasted #1 · 240 lines]`. The model gets all of it. Backspace removes it whole.
+- In the web UI, select a passage of a reply and press **Cite** to quote it, with a comment
+  if you like. Quotes wait above the prompt and are sent as Markdown quotes. In the
+  conversation, click one to see where it was said.
 - `Ctrl+G` in the terminal opens the prompt in `$VISUAL` or `$EDITOR`.
 
 One `Esc` stops the running turn. Press it twice while idle, or use `/rewind`, to go
@@ -109,8 +114,9 @@ arrow keys, `j` and `k`, `g` and `G`, the wheel or a click, then `Enter`. A prom
 back to the editor, and an answer stays as the last message. Rewinding changes only the
 conversation, never files, and `/tree` keeps the branch you left.
 
-Running delegates each have a row with their current step above the prompt. Press
-`Down` below the prompt and `Enter`, or click the row, to open one.
+In the terminal, running delegates each have a row with their current step above the
+prompt. Press `Down` below the prompt and `Enter` to open one. In the web UI the robot
+button at the top counts them, and turns amber when one needs an answer.
 
 When the terminal changes width, byoke prints the conversation again so it wraps
 correctly. This clears the terminal's scrollback, including what was there before byoke

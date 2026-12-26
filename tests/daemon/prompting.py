@@ -22,7 +22,8 @@ REPLIES = [
     {"text": "branch answer"},
     {"calls": [["command_exec", {"cmd": "sleep 5"}]]},
     {"text": "child done"},
-    {"text": "parent done"},
+    {"calls": [["command_exec", {"cmd": "echo allowed"}]]},
+    {"text": "second child done"},
 ]
 
 

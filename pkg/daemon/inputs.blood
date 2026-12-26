@@ -108,7 +108,6 @@ priv fn submit(mut s: Server,mut db: store.Store,id: str,b: std.json.Value) -> R
         if k.len()==0 || k.len()>128 || k.contains("\0") { return bad() }
         fresh = db.input(id,k)?.is_none()
     }
-    if fresh && owner.is_some() && s.bindings.len()>=512 { return problem(429,"queue_full") }
     let cold=match cold_choice(s.home,b.get("coldCompaction") ?? .Null) { .Ok(mark) => mark, .Err(response) => return response }
     let n = store.NewInput { id:key,prompt,delivery,skill:cold,client_id:owner,attachments,continuation:yoke.flag(p,"continuation") }
     let input = db.admit(id,n,resume && fresh)?
@@ -213,7 +212,6 @@ priv fn edit(mut s: Server,mut db: store.Store,id: str,b: std.json.Value) -> Res
     }
     let resume = yoke.flag(b,"resume",true)
     let images: Option<str> = if b.get_view("pendingImages").is_some() { .Some(std.json.encode(yoke.str_list(b,"pendingImages"))) } else { .None }
-    if s.bindings.len()+admissions.len()>512 { return problem(429,"queue_full") }
     let queue = db.edit_queue(id,expected,changes,resume,images,admissions)?
     for change in changes {
         if change is .Remove {id:key} { let _ = s.bindings.remove("$id:$key") }

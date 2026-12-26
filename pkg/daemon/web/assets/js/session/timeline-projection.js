@@ -2,6 +2,7 @@
 
 import { assistantMetadataMessageIDs, effectiveAssistantPhase, projectedMessageText } from "../lib/messages.js";
 import { liveItemBoundary } from "../state/pending-submissions.js";
+import { formatTurnSummary } from "./turn-summary.js";
 
 const HIDDEN_CONTROLS = new Set(["delegate_lifecycle", "command_completion"]);
 const EMPTY_MESSAGES = [];
@@ -218,6 +219,12 @@ function toolOnly(item) {
     !(item.message.content || []).some((part) => part.type === "image"));
 }
 
+/** A turn can end without a word, as after a delegate's result. An empty row would only push the others apart. */
+function blankAnswer(message) {
+  return message.type === "assistant" && !message.toolCalls?.length && !projectedMessageText(message).trim() &&
+    !(message.content || []).some((part) => part.type === "image");
+}
+
 function appliedInput(item) {
   return item.lifecycle?.saved || item.lifecycle?.execution || item.lifecycle?.outcome === "settled" ||
     ["active", "settled"].includes(item.status);
@@ -266,8 +273,8 @@ export function projectTimeline(data = {}, runtime = null, activity = null) {
       HIDDEN_CONTROLS.has(message.control) || (message.control === "control" && !message.text)
     );
     const foldedTool = message.type === "tool" && calls.has(message.callID);
-    if (hidden || foldedTool) {
-      if (message.turnSummary) items.push({ kind: "summary", key: `summary:${message.id}`, summary: message.turnSummary });
+    if (hidden || foldedTool || blankAnswer(message)) {
+      if (formatTurnSummary(message.turnSummary)) items.push({ kind: "summary", key: `summary:${message.id}`, summary: message.turnSummary });
       continue;
     }
     for (const row of saved.rows.get(message)) items.push(messageItem(row, message.type === "user" ? input || null : null, true));
@@ -306,7 +313,7 @@ export function projectTimeline(data = {}, runtime = null, activity = null) {
   for (let index = 0; index < ordered.length; index += 1) {
     const item = ordered[index], next = ordered[index + 1];
     const showAssistantMetadata = metadata.has(asMessage(item).id) && Boolean(projectedMessageText(asMessage(item)).trim());
-    const compact = Boolean(next && containsTools(item) && toolOnly(next) && !item.message?.turnSummary);
+    const compact = Boolean(next && containsTools(item) && toolOnly(next) && !formatTurnSummary(item.message?.turnSummary));
     const batchSpacing = item.message && next?.message?.timelineKey && item.sourceMessageID === next.sourceMessageID
       ? toolOnly(item) ? 0 : 6 : null;
     let variants = decoratedItems.get(item);

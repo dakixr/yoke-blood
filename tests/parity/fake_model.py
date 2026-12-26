@@ -122,6 +122,8 @@ def main() -> None:
             self.wfile.flush()
 
     port = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+    # macOS refuses connections beyond this. The default is 5.
+    ThreadingHTTPServer.request_queue_size = 512
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     ports = [server.server_address[1]]
     if len(sys.argv) > 4:

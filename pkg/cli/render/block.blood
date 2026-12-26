@@ -129,9 +129,10 @@ pub fn call_block(name: str, arguments: str) -> Block {
 }
 
 /// Calls can run together, so a failure names its tool.
+/// It is not in red: agents try things, and most failures are theirs to deal with.
 pub fn failure_block(name: str, result: str) -> Block {
     let why = tool_failure(result)
-    .Tool { text: if name.len() > 0 { "✗ ${tool_view(name, "").name} · $why" } else { "✗ $why" }, failed: true }
+    .Tool { text: if name.len() > 0 { "✗ ${tool_view(name, "").name} · $why" } else { "✗ $why" }, failed: false }
 }
 
 pub fn compaction_line(c: Compaction) -> str {

@@ -31,8 +31,10 @@ uses `serve --daemon` and exits after five idle seconds without work or
 leases. A delayed restart exits when drained. The next connecting client
 starts the replacement.
 
-The daemon owns the database and serializes state transitions. Up to 50
-isolated workers run concurrently. A turn gets a copy of the owner's
+The daemon owns the database and serializes state transitions. Each
+turn runs in an isolated worker, as many at once as the computer has room for.
+Without room, a turn waits until another ends. Up to 50 idle workers stay for
+five minutes for the next prompt of their session. A turn gets a copy of the owner's
 environment and approval mode captured at admission. These bindings stay
 in memory. After a crash, reconnect the owner before resuming held work.
 Worker control uses a private socket pair. HTTP headers are limited to
@@ -196,9 +198,12 @@ python3 -B tests/daemon/uploads.py build/daemonprobe
 python3 -B tests/daemon/artifacts.py build/daemonprobe
 python3 -B tests/daemon/prompting.py build/daemonprobe chrome
 python3 -B tests/daemon/prompting.py build/daemonprobe firefox
+python3 -B tests/daemon/citing.py build/daemonprobe chrome
+python3 -B tests/daemon/citing.py build/daemonprobe firefox
 python3 -B tests/daemon/switching.py build/daemonprobe
 python3 -B tests/daemon/web.py build/daemonprobe
 python3 -B tests/daemon/idle.py build/daemonprobe
+python3 -B tests/daemon/crowd.py build/daemonprobe     # 120 delegates at once
 python3 -B tests/daemon/title.py build/daemonprobe
 python3 -B tests/daemon/settings.py build/daemonprobe
 node --import ./tests/web/setup.mjs --test tests/web/*.test.mjs

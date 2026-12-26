@@ -8,12 +8,35 @@ import { controller } from "../state/controller.js";
 import { useStore } from "../state/hooks.js";
 import { store } from "../state/store.js";
 import { activeDelegates, delegateTitle, firstTitle, taskElapsed, taskIsTerminal, taskModelLabel, taskPreview, taskStatusLabel } from "./delegation-logic.js";
+import { toolPresentation } from "./tool-presentation.js";
+
+const REFRESH_MS = 2000;
+
+/** What a delegate does now, or what it answered, in a few words. */
+function delegateStep(task) {
+  if (taskIsTerminal(task) || !task.step?.name) return taskPreview(task);
+  const { name, target } = toolPresentation(task.step.name, task.step.arguments, null, "running");
+  return [name, target].filter(Boolean).join(" ");
+}
 
 export function DelegatesButton({ sessionID }) {
   const [open, setOpen] = useState(false);
   const entry = useStore((state) => state.delegation[sessionID]);
-  const count = activeDelegates(entry).length;
-  return html`<button class="header-action" aria-label=${count ? `Delegates, ${count} active` : "Delegates"} title="Delegates" aria-haspopup="dialog" aria-expanded=${open} onClick=${() => setOpen(true)}><${Icon} name="robot" />${count ? html`<span class="delegates-count" aria-hidden="true">${count}</span>` : null}</button>
+  const connected = useStore((state) => state.connection.current);
+  const tasks = activeDelegates(entry);
+  const count = tasks.length;
+  const waiting = tasks.some((task) => task.hasPendingPermission);
+  const live = connected && count > 0;
+  useEffect(() => {
+    if (!live) return undefined;
+    // The daemon announces when a delegate starts or ends, not each step it takes.
+    const timer = setInterval(() => {
+      if (!document.hidden) void controller.delegation.refresh(sessionID, { compact: true });
+    }, REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [live, sessionID]);
+  const label = waiting ? "Delegates, one needs an answer" : count ? `Delegates, ${count} active` : "Delegates";
+  return html`<button class=${`header-action ${waiting ? "is-waiting" : ""}`} aria-label=${label} title=${waiting ? label : "Delegates"} aria-haspopup="dialog" aria-expanded=${open} onClick=${() => setOpen(true)}><${Icon} name="robot" />${count ? html`<span class="delegates-count" aria-hidden="true">${count}</span>` : null}</button>
     ${open ? html`<${DelegatesModal} key=${sessionID} sessionID=${sessionID} onClose=${() => setOpen(false)} />` : null}`;
 }
 
@@ -221,7 +244,7 @@ function TaskRow({ sessionID, task, now, connected, onNavigate, onChanged }) {
   const readButtonRef = useRef(null);
   const title = delegateTitle(task, useStore((state) => state.sessions[task.childSessionID]?.title));
   const terminal = taskIsTerminal(task);
-  const preview = taskPreview(task);
+  const preview = delegateStep(task);
   useEffect(() => {
     ownership.current += 1;
     setAction(null);

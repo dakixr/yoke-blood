@@ -52,26 +52,33 @@ priv fn wake(mut s: Server,mut db: store.Store,id: str) needs { Needs } fails { 
         return
     }
     let running = db.start_input(id,input.id,input.seq)?
-    let t = Runtime { input:input.id.clone(),turn:input.seq,started:store.now(),activity:if s.workers.len()>=50 { "Waiting for a slot" } else { "Loading session" } }
+    let t = Runtime { input:input.id.clone(),turn:input.seq,started:store.now(),activity:"Loading session" }
     transition(mut s,mut db,id,move t)?
     changed(s,mut db,id,running,"promoted","start")?
     s.ready.push(id.clone())
     schedule(mut s,mut db)?
 }
 
+priv const NO_ROOM: str = "Waiting for free memory or processes"
+/// Workers that wait for the next prompt of their session. More of them only take memory.
+priv const IDLE_WORKERS: u64 = 50
+
+/// Ends the worker that has been idle the longest. False when none is.
+priv fn retire_idle(mut s: Server) -> bool needs { Net } {
+    let victim: i32 = -1
+    let oldest = std.u64.MAX
+    for fd in s.expires.keys_view() {
+        let expiry = s.expires.lookup(fd) ?? continue
+        if expiry<oldest { victim=fd
+            oldest=expiry }
+    }
+    if victim<0 { return false }
+    retire(mut s,victim)
+    true
+}
+
 priv fn schedule(mut s: Server,mut db: store.Store) needs { Needs } fails { store.Error } {
     while s.ready.len()>0 {
-        if s.workers.len()>=50 && !s.parked.contains(s.ready[0]) {
-            let victim: i32 = -1
-            let oldest = tick()+300001
-            for fd in s.expires.keys_view() {
-                let expiry = s.expires.lookup(fd) ?? continue
-                if expiry<oldest { victim=fd
-                    oldest=expiry }
-            }
-            if victim<0 { break }
-            retire(mut s,victim)
-        }
         let id = s.ready[0].clone()
         s.ready = s.ready.slice(1,s.ready.len())
         let t = runtime(s,id)
@@ -131,6 +138,18 @@ priv fn schedule(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
             }
         }
         if fd<0 { fd=Net.spawn(env) }
+        while fd<0 && retire_idle(mut s) { fd=Net.spawn(env) }
+        if fd<0 && s.workers.len()>0 {
+            // The computer has no room now. A turn that ends makes some.
+            let first=[id.clone()].to_vec()
+            first.append_move(std.mem.replace(mut s.ready,[]))
+            s.ready=first
+            if t.activity!=NO_ROOM {
+                t.activity=NO_ROOM.clone()
+                transition(mut s,mut db,id,move t)?
+            }
+            break
+        }
         if fd<0 || Net.send(fd,"$job\n",0)!=0 {
             retire(mut s,fd)
             finish_turn(mut s,mut db,id,.Null)?
@@ -309,6 +328,7 @@ priv fn worker_bytes(mut s: Server,mut db: store.Store,fd: i32,id: str,buf: [u8]
         if kind=="done" || kind=="failed" {
             s.parked.insert(id.clone(),fd)
             s.expires.insert(fd,tick()+300000)
+            if s.expires.len()>IDLE_WORKERS { let _ = retire_idle(mut s) }
             finish_turn(mut s,mut db,id,v)?
             if !s.workers.contains(fd) { return }
             continue
