@@ -225,12 +225,17 @@ export function SlashCompletionMenu({ items, activeIndex, loading = false, onCho
           type="button"
           role="option"
           aria-selected=${index === activeIndex}
+          aria-label=${item.path}
+          title=${item.path}
           class=${`slash-menu__item ${index === activeIndex ? "is-active" : ""}`}
           disabled=${item.disabled}
           onMouseDown=${(event) => event.preventDefault()}
           onClick=${() => onChoose(item, { submit: false })}
         >
-          <span class="slash-menu__copy"><strong>${item.label}</strong>${item.description ? html`<small>${item.description}</small>` : null}</span>
+          <span class=${`slash-menu__copy ${item.path ? "slash-menu__copy--path" : ""}`}>
+            <strong>${item.label}</strong>
+            ${item.description ? html`<small><bdi>${item.description}</bdi></small>` : null}
+          </span>
           ${item.disabled ? html`<span class="slash-menu__tag">session</span>` : null}
         </button>
       `)}

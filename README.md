@@ -17,7 +17,7 @@ byoke models list
 byoke models set codex:gpt-6.1-sol:high
 byoke                          # open the terminal UI
 byoke serve --open             # open the web UI
-byoke resume                   # pick a saved session
+byoke resume                   # open the sessions sidebar
 byoke "fix the failing test"   # send the prompt and stay interactive
 byoke --headless "review this" # print the answer and exit
 ```
@@ -67,12 +67,34 @@ for the next turn. Mail can wake an idle recipient and use provider tokens.
 Independent sessions have no callback. Cancelling a task stops its descendants.
 Permission decisions stay with the user.
 
+## Switching sessions in the terminal
+
+Press `Left` at the start of the prompt for the sessions sidebar, or start with it:
+`byoke resume`. `/resume TEXT` opens it with a search. It lists the sessions of every
+folder with their state, and shows the end of the selected conversation beside them when
+the terminal has at least 90 columns.
+
+| Key | Does |
+| --- | --- |
+| `Up` `Down` `j` `k` `g` `G` | Move. The wheel and clicks work too. |
+| `Right` or `Enter` | Open the session, or fold and unfold **Settled** |
+| `s` | Settle a session, or bring it back |
+| `p` `r` | Pin or rename |
+| `n` | New session in the same folder |
+| `/` | Search titles, folders and conversations. An arrow goes back to the list. |
+| `Tab` | Only this folder, or all of them |
+| `Esc` | Clear the search, then go back |
+
+A turn goes on while another session is open. What you typed and did not send stays with
+its session until you leave byoke.
+
 ## Writing prompts
 
 These work in the terminal and the web UI.
 
 - `@` finds a file of the workspace by any part of its path. Files that Git ignores
-  are left out. The model gets the path and reads the file itself.
+  are left out. In a folder of projects, each repository follows its own ignore rules.
+  The model gets the path and reads the file itself.
 - `!command` runs a shell command at once, outside a turn. The model sees the command
   and its output with your next prompt. `Esc` stops it.
 - `/` lists the commands you used last first, then matches loosely: `/rgt` finds
@@ -94,7 +116,7 @@ Running delegates each have a row with their current step above the prompt. Pres
 When the terminal changes width, byoke prints the conversation again so it wraps
 correctly. This clears the terminal's scrollback, including what was there before byoke
 started, because a terminal does not let a program change only its own lines. Rewinding
-does the same.
+and switching sessions in the sidebar do the same.
 
 ## After an interruption
 

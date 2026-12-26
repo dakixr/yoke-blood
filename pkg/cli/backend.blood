@@ -48,9 +48,12 @@ pub service Backend {
     /// Answered by `Compacted`.
     Compact,
     /// These three are answered by `Opened`.
-    NewSession,
+    /// In the folder of the open session when `directory` is empty.
+    NewSession { directory: str },
     ForkSession,
     OpenSession { id: str },
+    /// Of any session, open or not.
+    ChangeSession { id: str, change: SessionChange },
     SetTitle { title: str },
     RegenerateTitle,
     SetPinned { pinned: bool },
@@ -72,6 +75,8 @@ pub service Backend {
     Detach,
 }
 
+@derive(Eq, Show) pub enum SessionChange { Title(str), Pinned(bool), Settled(bool) }
+
 @derive(Eq, Show) pub enum Query {
     Models,
     Skills,
@@ -88,6 +93,8 @@ pub service Backend {
     Processes,
     AgentRuns,
     Sessions { search: str, all: bool },
+    /// The last messages of a session.
+    Preview { id: str },
 }
 
 // ---------------------------------------------------------------- events
@@ -131,7 +138,9 @@ pub service Backend {
     ToolCalls(Vec<ToolCall>),
     Processes(Vec<Process>),
     AgentRuns(Vec<AgentRun>),
-    Sessions(Vec<SessionInfo>),
+    /// The latest sessions, or those `search` finds. Repeats the question.
+    Sessions { search: str, all: bool, list: Vec<SessionInfo>, settled: u64 },
+    Preview { id: str, messages: Vec<Message> },
     /// `request` could not be done. `text` is for the user.
     Failed { request: Request, text: str },
     /// Something to tell the user that no request asked for.
@@ -222,6 +231,13 @@ pub fn View.busy(v: View) -> bool { v.state != .Idle && v.state != .Error }
     cold: Cold = Cold {}
     /// Where a search found its text, with `<mark>` around each match.
     snippet: str = ""
+    /// The rest is known in a list. Seconds since the last prompt, or since it was settled.
+    age_s: u64 = 0
+    settled: bool = false
+    /// `running`, `waiting_input`, `stopping` or `error`. Empty when idle.
+    state: str = ""
+    work_ms: u64 = 0
+    queued: u64 = 0
 }
 
 @derive(Eq, Show) pub struct ColdChoice { provider: str = "", model: str = "", effort: str = "" }

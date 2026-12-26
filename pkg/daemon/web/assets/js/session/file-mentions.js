@@ -52,8 +52,9 @@ export function fileCompletionItems(files, context) {
     .map(({ path }) => ({
       id: `file:${path}`,
       kind: "file",
-      label: path,
-      description: "",
+      path,
+      label: path.slice(path.lastIndexOf("/") + 1),
+      description: path.slice(0, Math.max(0, path.lastIndexOf("/"))),
       value: /\s/.test(path) ? `@"${path}"` : `@${path}`,
       submitOnEnter: false,
       disabled: false,

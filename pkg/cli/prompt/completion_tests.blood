@@ -19,7 +19,7 @@ test "commands, skills and image paths complete" {
         assert labels("hello /t") == []
         assert labels("/rgtitle") == ["/regenerate-title"]
         assert labels("/")[0..2].to_vec() == ["/tree", "/usage"]
-        assert labels("see @pain") == ["src/painter.blood"]
+        assert labels("see @pain") == ["painter.blood"]
         assert labels("mail a@src") == [] && labels("@src done") == []
     }
 }
@@ -45,6 +45,16 @@ test "text after a command that takes none is a prompt" {
     assert find_slash(" /TITLE  a b ") is .Some(x) && x.1 == "a b"
     assert find_slash("/pin now") is .Some(_)
     assert find_slash("/nope").is_none()
+}
+
+test "a file shows its name, then the end of its folder" {
+    provide { std.sys.MemFs } {
+        let files: Vec<str> = ["one/two/three/four/five/six/seven/eight/notes.md", "notes.txt"]
+        let .Some(c) = complete_text("@notes", Sources { files }) else { fail NotFound {} }
+        let rows = c.view(50, 6).map({ r => r.string() })
+        assert rows.any({ r => r.starts_with("notes.md ") && r.contains(" ...") && r.contains("/seven/eight") })
+        assert rows.any({ r => r.starts_with("notes.txt ") })
+    }
 }
 
 test "the menu scrolls and keeps to the width" {

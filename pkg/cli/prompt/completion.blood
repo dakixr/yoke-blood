@@ -95,9 +95,15 @@ priv fn file_choices(token: str, files: Vec<str>) -> Vec<Choice> {
     let matcher = fuzzy.Matcher.new(.Smart)
     for hit in matcher.rank_lines(token, files.view_of(), FILES_SHOWN, .Fuzzy) {
         let path = files[hit.index].clone()
-        out.push(Choice { insert: if has_space(path) { "@\"$path\"" } else { "@$path" }, label: path, mention: true, file: true })
+        let (about, label) = split_path(path)
+        out.push(Choice { insert: if has_space(path) { "@\"$path\"" } else { "@$path" }, label, about, mention: true, file: true })
     }
     out
+}
+
+/// A path's folder and name.
+priv fn split_path(path: str) -> (str, str) {
+    match try path.rfind("/") { .Ok(at) => (path[0..at].clone(), path[at + 1..].clone()), .Err(_) => ("", path.clone()) }
 }
 
 /// No menu when there is nothing left to complete.
@@ -171,6 +177,15 @@ priv fn trimmed(s: str, width: u64) -> str {
     "${cut(s, width - 3)}..."
 }
 
+/// Cuts the start instead: the end of a folder says more.
+priv fn trimmed_start(s: str, width: u64) -> str {
+    if cells(s) <= width { return s.clone() }
+    if width <= 3 { return ".".repeat(width) }
+    let rest = s.clone()
+    while cells(rest) > width - 3 { rest = rest[first_chars(rest, 1).len()..].clone() }
+    "...$rest"
+}
+
 /// The menu rows, at most `limit` of them, in `width` cells.
 pub fn Completion.view(c: Completion, width: u64, limit: u64) -> Vec<Text> {
     let widest: u64 = LABEL_MIN
@@ -196,7 +211,7 @@ pub fn Completion.view(c: Completion, width: u64, limit: u64) -> Vec<Text> {
         let main = if current { Style { fg: ACCENT, attrs: BOLD } } else { Style { fg: .Rgb(0xffffff) } }
         row.push(pad(trimmed(item.label, label), label), main)
         if about_room > 0 {
-            let s = trimmed(item.about, about_room)
+            let s = if item.file { trimmed_start(item.about, about_room) } else { trimmed(item.about, about_room) }
             row.push("${spaces(GAP)}${pad(s, about_room)}", if current { Style { fg: ACCENT } } else { Style { fg: .Rgb(0x9a9a9a) } })
         }
         row.push(" ", if k >= thumb_at && k <= thumb_at + thumb { Style { bg: .Rgb(0x555555) } } else { PLAIN })

@@ -279,7 +279,7 @@ test "mentions, folded pastes and shell commands" {
         keys(mut u, "@ p a i", SECOND)
         assert u.completion.is_none()
         u.on(.Files(["src/main.blood", "src/painter.blood"]), SECOND)
-        assert screen(mut u, SECOND).contains("src/painter.blood")
+        assert screen(mut u, SECOND).contains("painter.blood")
         // Enter takes the file and leaves the prompt open.
         keys(mut u, "enter", SECOND)
         assert u.editor.text() == "@src/painter.blood "
@@ -343,7 +343,7 @@ test "Esc Esc marks earlier messages in the conversation, and Enter goes back" {
         let row: u64 = 0
         let lines = screen(mut u, 5 * SECOND).split("\n")
         for i in 0..lines.len() { if lines[i].contains("answer one") { row = i } }
-        u.mouse(.Click { row }, 5 * SECOND)
+        u.mouse(.Click { row, col: 0 }, 5 * SECOND)
         assert screen(mut u, 6 * SECOND).contains("▌ answer one")
         u.mouse(.WheelDown, 6 * SECOND)
         assert screen(mut u, 7 * SECOND).contains("▌ second")
@@ -417,6 +417,124 @@ test "a new width prints the output again, and a rewind starts it over" {
         let after = paint(mut p, mut u)
         assert after.contains("\x1b[3J") && after.contains("other") && !after.contains("one two")
         assert !paint(mut p, mut u).contains("\x1b[3J")
+    }
+    Shared.release_mutex(move fake)
+}
+
+priv fn saved() -> Vec<SessionInfo> {
+    [
+        SessionInfo { id: "a", title: "Fix the parser", root: "/h/dev/app", model: "gpt", age_s: 7300 },
+        SessionInfo { id: "b", title: "Write notes", root: "/h/dev/book", state: "running", work_ms: 65000 },
+        SessionInfo { id: "c", root: "/x", age_s: 864000, pinned: true },
+        SessionInfo { id: "d", title: "Old work", root: "/x", age_s: 60, settled: true },
+    ]
+}
+
+test "the sidebar opens a saved session at the start" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = Ui.new(Setup { version: "9", home: "/h", tag: "t" })
+        u.open_sidebar()
+        // Something shows before the first answer.
+        assert screen(mut u, SECOND).contains("This folder · All folders") && screen(mut u, SECOND).contains("Loading sessions")
+        u.on(.Sessions { search: "", all: true, list: saved(), settled: 1 }, SECOND)
+        let lines = screen(mut u, SECOND).split("\n")
+        assert lines[3].starts_with(" ▌ ★ Untitled session") && lines[3].ends_with("10d ago")
+        assert lines[5].contains("Fix the parser") && lines[5].ends_with("2h ago") && lines[6].contains("~/dev/app · gpt")
+        assert lines[7].ends_with("● 1m05s") && lines[9].contains("▸ Settled (1)") && !lines[11].contains("Old work")
+        // Titles and folders filter at once. The conversation text follows, one request at a time.
+        keys(mut u, "/ b o o k", SECOND)
+        assert screen(mut u, SECOND).contains(" ▌ Write notes") && !screen(mut u, SECOND).contains("Fix the parser")
+        u.on(.Sessions { search: "bo", all: true, list: [], settled: 0 }, SECOND)
+        u.on(.Sessions { search: "book", all: true, list: [SessionInfo { id: "z", title: "Old", root: "/x", snippet: "a <mark>book</mark> on it" }], settled: 0 }, SECOND)
+        assert screen(mut u, SECOND).contains("/x · a book on it")
+        // An answer for the other folders is not shown.
+        keys(mut u, "escape tab", SECOND)
+        u.on(.Sessions { search: "", all: true, list: saved(), settled: 1 }, SECOND)
+        assert screen(mut u, SECOND).contains("Loading sessions")
+        keys(mut u, "tab", SECOND)
+        u.on(.Sessions { search: "", all: true, list: saved(), settled: 1 }, SECOND)
+        u.mouse(.Click { row: 7, col: 0 }, SECOND)
+        assert screen(mut u, SECOND).contains(" ▌ Write notes")
+        keys(mut u, "enter", SECOND)
+        assert screen(mut u, SECOND).contains("Opening")
+        // A failure keeps the list.
+        u.on(.Failed { request: .OpenSession { id: "b" }, text: "It is gone." }, SECOND)
+        assert screen(mut u, SECOND).contains("It is gone.") && !u.done(SECOND)
+        keys(mut u, "enter", SECOND)
+        u.on(.Opened { session: info(), messages: [], images: [], reason: .Resumed }, SECOND)
+        assert u.mode == .Prompt && !u.wipe
+        let sent = Shared.with_mutex(fake, { mut f => f.take_requests() })
+        assert sent[0] == .Load(.Sessions { search: "", all: true })
+        assert sent[1] == .Load(.Sessions { search: "bo", all: true }) && sent[2] == .Load(.Sessions { search: "book", all: true })
+        // With no session open, Esc ends the program.
+        let v = Ui.new(Setup { version: "9" })
+        v.open_sidebar("notes")
+        assert screen(mut v, SECOND).contains(" › notes")
+        keys(mut v, "escape", SECOND)
+        assert !v.done(SECOND)
+        keys(mut v, "q", SECOND)
+        assert v.done(SECOND)
+    }
+    Shared.release_mutex(move fake)
+}
+
+/// The whole of a wide screen, with the preview.
+priv fn wide(mut u: Ui) -> str { std.text.join(u.frame(120, 24, 0, SECOND).rows.map({ r => r.string().trim_end() }), "\n") }
+
+test "the sidebar opens with Left, changes sessions and keeps drafts apart" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = started()
+        // Left moves in the text first. Held down, it stops at the start.
+        write(mut u, "my draft", "home", SECOND)
+        keys(mut u, "right left left", 2 * SECOND)
+        assert u.mode == .Prompt
+        keys(mut u, "left", 4 * SECOND)
+        assert u.mode == .Sessions
+        let _ = wide(mut u)
+        let _ = Shared.with_mutex(fake, { mut f => f.take_requests() })
+        u.on(.Sessions { search: "", all: true, list: saved(), settled: 1 }, SECOND)
+        let sent = Shared.with_mutex(fake, { mut f => f.take_requests() })
+        assert sent[0] == .Load(.Preview { id: "c" })
+        u.on(.Preview { id: "c", messages: [Message { id: "m", kind: .User, text: "what was said" }] }, SECOND)
+        let shown = wide(mut u)
+        assert shown.contains("Sessions   This folder · All folders") && shown.contains("│ Untitled session") && shown.contains("what was said")
+        // A working session cannot be settled. An idle one goes to the shelf, and the next is selected.
+        keys(mut u, "j j s", SECOND)
+        assert wide(mut u).contains("still working")
+        keys(mut u, "k s", SECOND)
+        assert wide(mut u).contains(" ▌ Write notes") && wide(mut u).contains("▸ Settled (2)") && !wide(mut u).contains("Fix the parser")
+        // The shelf unfolds, and gives them back.
+        keys(mut u, "j enter j s", SECOND)
+        assert wide(mut u).contains("▾ Settled (1)") && wide(mut u).contains("Fix the parser")
+        keys(mut u, "g p r c-u N e w enter", SECOND)
+        assert wide(mut u).contains("New")
+        let changes: Vec<Request> = []
+        for r in Shared.with_mutex(fake, { mut f => f.take_requests() }) { if r is .ChangeSession { .. } { changes.push(r.clone()) } }
+        assert changes[0] == .ChangeSession { id: "a", change: .Settled(true) } && changes[1] == .ChangeSession { id: "a", change: .Settled(false) }
+        assert changes[2] == .ChangeSession { id: "c", change: .Pinned(false) } && changes[3] is .ChangeSession { change: .Title(_), .. }
+        // Letters search after a slash. An arrow goes back to the list.
+        keys(mut u, "/ n o t e s", SECOND)
+        assert wide(mut u).contains(" ▌ Write notes") && !wide(mut u).contains("Fix the parser")
+        // Work that ended meanwhile is marked.
+        u.on(.Preview { id: "x", messages: [] }, SECOND)
+        let later = saved()
+        later[1].state = ""
+        u.sessions.receive("", true, later, 1)
+        assert wide(mut u).contains("✓ Done")
+        keys(mut u, "down right", SECOND)
+        let b = info()
+        b.id = "b"
+        u.on(.Opened { session: b, messages: [], images: [], reason: .Resumed }, SECOND)
+        assert u.mode == .Prompt && u.wipe && u.editor.text() == ""
+        write(mut u, "other", "c-x s", SECOND)
+        assert u.mode == .Sessions
+        u.on(.Opened { session: info(), messages: [], images: [], reason: .Resumed }, SECOND)
+        assert u.editor.text() == "my draft"
+        // Esc changes nothing.
+        keys(mut u, "c-x s escape", 9 * SECOND)
+        assert u.mode == .Prompt && !u.done(SECOND) && u.editor.text() == "my draft"
     }
     Shared.release_mutex(move fake)
 }

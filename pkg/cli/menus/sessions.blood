@@ -1,0 +1,372 @@
+/// The saved sessions, as a sidebar on the terminal's other screen: to switch between them, settle,
+/// pin, rename or start one. `byoke resume` starts with it.
+///
+/// Typing filters at once by title and folder, and the backend adds the sessions that say it
+/// somewhere in the conversation. `sessions_view` draws it.
+namespace cli
+
+/// Shorter searches would match nearly everything.
+priv const SEARCH_MIN: u64 = 2
+
+pub enum SessionEntry {
+    One(SessionInfo),
+    /// Folds and unfolds the settled sessions below it.
+    Shelf,
+}
+
+/// The end of the selected conversation.
+priv struct Look {
+    priv id: str = ""
+    priv blocks: Vec<Block> = []
+    priv rows: Vec<Text> = []
+    priv width: u64 = 0
+    /// Shown until a newer copy arrives.
+    priv old: bool = false
+}
+
+pub struct SessionPicker {
+    priv home: str = ""
+    /// The session that is open now, if any.
+    priv current: str = ""
+    /// Letters are commands until `/`.
+    priv typing: bool = false
+    /// Every folder, or the one of the open session.
+    priv all: bool = true
+    priv query: str = ""
+    /// The title being typed.
+    priv naming: Option<str> = .None
+    priv recent: Vec<SessionInfo> = []
+    priv settled: u64 = 0
+    priv unfolded: bool = false
+    priv loaded: bool = false
+    priv stale: bool = false
+    priv found: Vec<SessionInfo> = []
+    priv found_for: str = ""
+    /// One request at a time, so keys never pile them up.
+    priv waiting: bool = false
+    priv shown: Vec<SessionEntry> = []
+    priv cursor: ListCursor = ListCursor {}
+    priv opening: bool = false
+    priv notice: str = ""
+    /// Seen working, and finished since without being opened.
+    priv worked: Vec<str> = []
+    priv done: Vec<str> = []
+    priv look: Look = Look {}
+    /// Whether there was room to show it, and where the list ended then.
+    priv split: u64 = 0
+    priv from: u64 = 0
+    priv wheeled: u64 = 0
+}
+
+pub enum SessionAnswer { Open, Closed, Picked(str), New { directory: str }, Change { id: str, change: SessionChange } }
+
+/// Opens it, with what it showed last until the backend answers.
+pub fn SessionPicker.open(mut p: SessionPicker, search: str, home: str, current: str) {
+    // The open session may be in another folder now.
+    if !p.all { p.show_folders(false) }
+    p.home = home.clone()
+    p.current = current.clone()
+    p.typing = false
+    p.query = search.clone()
+    p.naming = .None
+    p.opening = false
+    p.notice = ""
+    p.stale = true
+    p.done = p.done.filter({ id => id != current })
+    p.cursor = ListCursor {}
+    p.filter(current)
+}
+
+/// What to ask the backend for now, if anything.
+pub fn SessionPicker.request(mut p: SessionPicker) -> Option<Query> {
+    if p.waiting || p.opening { return .None }
+    let out: Option<Query> = .None
+    if !p.loaded || p.stale {
+        p.stale = false
+        out = .Some(.Sessions { search: "", all: p.all })
+    } else if p.query.len() >= SEARCH_MIN && p.query != p.found_for {
+        out = .Some(.Sessions { search: p.query.clone(), all: p.all })
+    } else if p.split > 0 && p.selected() is .Some(s) {
+        if s.id != p.look.id || p.look.old { out = .Some(.Preview { id: s.id.clone() }) }
+    }
+    p.waiting = out.is_some()
+    out
+}
+
+/// Something may have changed. The next request asks again.
+pub fn SessionPicker.refresh(mut p: SessionPicker) { if !p.waiting { p.stale = true } }
+
+pub fn SessionPicker.receive(mut p: SessionPicker, search: str, all: bool, list: Vec<SessionInfo>, settled: u64) {
+    p.waiting = false
+    if all != p.all { return }
+    if search.len() > 0 {
+        p.found = list.clone()
+        p.found_for = search.clone()
+    } else {
+        p.loaded = true
+        p.recent = list.clone()
+        p.settled = settled
+        p.look.old = true
+        p.notice_work()
+    }
+    p.filter("")
+}
+
+pub fn SessionPicker.receive_preview(mut p: SessionPicker, id: str, messages: Vec<Message>) {
+    p.waiting = false
+    p.look = Look { id: id.clone(), blocks: history_blocks(messages) }
+}
+
+/// A request failed. The list stays.
+pub fn SessionPicker.fail(mut p: SessionPicker, what: str) {
+    p.waiting = false
+    p.opening = false
+    p.loaded = true
+    p.found_for = p.query.clone()
+    p.notice = what.clone()
+}
+
+/// Whether there is nothing to pick at all.
+pub fn SessionPicker.is_empty(p: SessionPicker) -> bool { p.all && p.loaded && p.recent.len() == 0 }
+
+priv fn SessionPicker.show_folders(mut p: SessionPicker, all: bool) {
+    p.all = all
+    p.loaded = false
+    p.recent = []
+    p.settled = 0
+    p.found = []
+    p.found_for = ""
+    p.notice = ""
+}
+
+priv fn SessionPicker.notice_work(mut p: SessionPicker) {
+    for s in p.recent {
+        let busy = s.state.len() > 0 && s.state != "error"
+        if busy {
+            if !p.worked.contains(s.id) { p.worked.push(s.id.clone()) }
+        } else if p.worked.contains(s.id) {
+            p.worked = p.worked.filter({ id => id != s.id })
+            if s.id != p.current && !p.done.contains(s.id) { p.done.push(s.id.clone()) }
+        }
+    }
+}
+
+pub fn session_title(s: SessionInfo) -> str { if s.title.trim().len() > 0 { one_line(s.title) } else { "Untitled session" } }
+
+pub fn SessionPicker.selected(p: SessionPicker) -> Option<SessionInfo> {
+    if p.cursor.index >= p.shown.len() { return .None }
+    match p.shown[p.cursor.index] { .One(s) => .Some(s.clone()), .Shelf => .None }
+}
+
+/// Lists what matches. `follow`, or else the selected session, is selected afterwards. One that
+/// left the list passes the selection on to its neighbour.
+priv fn SessionPicker.filter(mut p: SessionPicker, follow: str) {
+    let id: str = if follow.len() > 0 { follow.clone() } else { match p.selected() { .Some(s) => s.id, .None => "" } }
+    let words = words_of(p.query.lower())
+    let out: Vec<SessionEntry> = []
+    let seen: Vec<str> = []
+    if words.len() == 0 {
+        for s in p.recent { if !s.settled && s.pinned { out.push(.One(s.clone())) } }
+        for s in p.recent { if !s.settled && !s.pinned { out.push(.One(s.clone())) } }
+        if p.settled > 0 {
+            out.push(.Shelf)
+            if p.unfolded { for s in p.recent { if s.settled { out.push(.One(s.clone())) } } }
+        }
+    } else {
+        for s in p.recent {
+            let text = "${session_title(s)} ${root_label(s.root, p.home)} ${s.id} ${s.model}".lower()
+            if words.any({ w => !text.contains(w) }) { continue }
+            seen.push(s.id.clone())
+            out.push(.One(s.clone()))
+        }
+        if p.found_for == p.query { for s in p.found { if !seen.contains(s.id) { out.push(.One(s.clone())) } } }
+    }
+    p.shown = out
+    let at = p.cursor.index
+    if id.len() > 0 { for i in 0..p.shown.len() { if p.shown[i] is .One(s) { if s.id == id { at = i } } } }
+    p.cursor.select(at, p.shown.len())
+}
+
+priv fn SessionPicker.search(mut p: SessionPicker, query: str) {
+    p.query = query.clone()
+    p.notice = ""
+    p.cursor = ListCursor {}
+    p.shown = []
+    p.filter("")
+}
+
+/// Opens the selected session, or folds the shelf.
+priv fn SessionPicker.choose(mut p: SessionPicker) -> SessionAnswer {
+    if p.cursor.index >= p.shown.len() { return .Open }
+    let .Some(s) = p.selected() else {
+        p.unfolded = !p.unfolded
+        p.filter("")
+        return .Open
+    }
+    if s.id == p.current { return .Closed }
+    p.opening = true
+    p.notice = ""
+    p.done = p.done.filter({ id => id != s.id })
+    .Picked(s.id)
+}
+
+priv fn change_entry(mut list: Vec<SessionInfo>, id: str, change: SessionChange) {
+    for s in mut list {
+        if s.id != id { continue }
+        match change {
+            .Title(t) => { s.title = t.clone() },
+            .Pinned(on) => { s.pinned = on },
+            .Settled(on) => {
+                s.settled = on
+                s.age_s = 0
+            },
+        }
+    }
+}
+
+/// Shows a change before the backend has made it. The next list corrects a wrong guess.
+priv fn SessionPicker.apply(mut p: SessionPicker, id: str, change: SessionChange) -> SessionAnswer {
+    change_entry(mut p.recent, id, change)
+    change_entry(mut p.found, id, change)
+    let follow = id.clone()
+    if change is .Settled(on) {
+        p.settled = if on { p.settled + 1 } else { p.settled.saturating_sub(1) }
+        // The next session takes the selection.
+        follow = ""
+        if on && p.query.len() == 0 { if p.cursor.index + 1 < p.shown.len() && p.shown[p.cursor.index + 1] is .One(next) { follow = next.id.clone() } }
+    }
+    p.filter(follow)
+    .Change { id: id.clone(), change: change.clone() }
+}
+
+priv fn SessionPicker.settle(mut p: SessionPicker) -> SessionAnswer {
+    let .Some(s) = p.selected() else { return .Open }
+    if !s.settled && s.state.len() > 0 && s.state != "error" {
+        p.notice = "It is still working. Stop its turn before settling it."
+        return .Open
+    }
+    if !s.settled && s.queued > 0 {
+        p.notice = "It still has queued prompts."
+        return .Open
+    }
+    p.apply(s.id, .Settled(!s.settled))
+}
+
+pub fn SessionPicker.press(mut p: SessionPicker, k: Press, height: u64) -> SessionAnswer {
+    if k.name == "c-c" { return .Closed }
+    if p.opening { return .Open }
+    if p.naming is .Some(title) { return p.name_key(title.clone(), k) }
+    if k.name.len() > 0 && !k.pasted { p.notice = "" }
+    let count = p.shown.len()
+    let page = std.num.max(height.saturating_sub(TOP_ROWS + BOTTOM_ROWS) / ENTRY_ROWS, 1)
+    let name: view str = if k.pasted { "" } else { k.name[0..k.name.len()] }
+    let moved = true
+    match name {
+        "up" | "c-p" => p.cursor.up(1, count),
+        "down" | "c-n" => p.cursor.down(1, count),
+        "pageup" => p.cursor.up(page, count),
+        "pagedown" => p.cursor.down(page, count),
+        "home" => p.cursor.select(0, count),
+        "end" => p.cursor.select(count, count),
+        _ => { moved = false },
+    }
+    if moved {
+        // The keys go to the list again, which stays filtered.
+        p.typing = false
+        return .Open
+    }
+    match name {
+        "enter" => return p.choose(),
+        "tab" => {
+            p.show_folders(!p.all)
+            p.search(p.query.clone())
+        },
+        "escape" | "escape escape" => {
+            if p.query.len() > 0 { p.search("") } else if p.typing { p.typing = false } else { return .Closed }
+        },
+        _ => {
+            if !p.typing { return p.command(name) }
+            if edited(p.query, k) is .Some(s) { p.search(s) }
+        },
+    }
+    .Open
+}
+
+/// A letter in the sidebar.
+priv fn SessionPicker.command(mut p: SessionPicker, name: view str) -> SessionAnswer {
+    let count = p.shown.len()
+    match name {
+        "k" => p.cursor.up(1, count),
+        "j" => p.cursor.down(1, count),
+        "g" => p.cursor.select(0, count),
+        "G" => p.cursor.select(count, count),
+        "right" | "l" => return p.choose(),
+        "q" => return .Closed,
+        "/" => { p.typing = true },
+        "s" => return p.settle(),
+        "p" => { if p.selected() is .Some(s) { return p.apply(s.id, .Pinned(!s.pinned)) } },
+        "r" => { if p.selected() is .Some(s) { p.naming = .Some(s.title) } },
+        "n" => {
+            let directory: str = match p.selected() { .Some(s) => s.root, .None => "" }
+            p.opening = true
+            return .New { directory }
+        },
+        _ => {},
+    }
+    .Open
+}
+
+priv fn SessionPicker.name_key(mut p: SessionPicker, title: str, k: Press) -> SessionAnswer {
+    if !k.pasted && (k.name == "escape" || k.name == "escape escape") {
+        p.naming = .None
+        return .Open
+    }
+    if !k.pasted && k.name == "enter" {
+        p.naming = .None
+        let .Some(s) = p.selected() else { return .Open }
+        let clean = title.trim().clone()
+        return if clean.len() == 0 || clean == s.title { .Open } else { p.apply(s.id, .Title(clean)) }
+    }
+    if edited(title, k) is .Some(s) { p.naming = .Some(s) }
+    .Open
+}
+
+/// A one-line text after a key, or None when the key does not change it.
+priv fn edited(text: str, k: Press) -> Option<str> {
+    if k.pasted { return .Some("$text${one_line(k.text)}") }
+    let name: view str = k.name[0..k.name.len()]
+    match name {
+        "backspace" | "c-h" => if text.len() > 0 { .Some(text[0..std.text.prev_grapheme(text, text.len())].clone()) } else { .None },
+        "c-u" => .Some(""),
+        "c-w" => {
+            let kept = text.trim_end()
+            .Some(match try kept.rfind(" ") { .Ok(at) => kept[0..at + 1].clone(), .Err(_) => "" })
+        },
+        _ => if k.text.len() > 0 { .Some("$text${k.text}") } else { .None },
+    }
+}
+
+/// A click marks a session, and one on the marked session or its preview opens it.
+pub fn SessionPicker.point(mut p: SessionPicker, m: Mouse, now: u64) -> SessionAnswer {
+    if p.opening || p.naming.is_some() { return .Open }
+    match m {
+        .Click { row, col } => {
+            if row < TOP_ROWS { return .Open }
+            if p.split > 0 && col >= p.split { return if p.selected().is_some() { p.choose() } else { .Open } }
+            let at = p.from + (row - TOP_ROWS) / ENTRY_ROWS
+            if at >= p.shown.len() { return .Open }
+            if at == p.cursor.index || p.shown[at] is .Shelf {
+                p.cursor.select(at, p.shown.len())
+                return p.choose()
+            }
+            p.cursor.select(at, p.shown.len())
+        },
+        .WheelUp | .WheelDown => {
+            // One notch arrives as several events.
+            if now < p.wheeled + WHEEL_NS { return .Open }
+            p.wheeled = now
+            if m == .WheelUp { p.cursor.up(1, p.shown.len()) } else { p.cursor.down(1, p.shown.len()) }
+        },
+    }
+    .Open
+}

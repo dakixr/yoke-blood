@@ -94,7 +94,7 @@ priv fn info_lines(s: Session) -> cli.Event needs { Socket } fails { Error } {
     .Info(lines)
 }
 
-priv fn query(s: Session,q: cli.Query) -> cli.Event needs { Socket } fails { Error } {
+priv fn query(s: Session,q: cli.Query) -> cli.Event needs { Socket, std.sys.Clock } fails { Error } {
     let id = escape(s.info.id)
     match q {
         .Models => .Models(models(s)?),
@@ -145,13 +145,56 @@ priv fn query(s: Session,q: cli.Query) -> cli.Event needs { Socket } fails { Err
             }
             .AgentRuns(list)
         },
-        .Sessions { search, all } => {
-            let path: str = "/session?limit=200"
-            if !all { path.push("&directory=${escape(s.root)}") }
-            if search != "" { path.push("&search=${escape(search)}") }
-            let list: Vec<cli.SessionInfo> = []
-            for v in pages(s.ep,path)? { list.push(metadata(v)) }
-            .Sessions(list)
+        .Sessions { search, all } => sessions(s,search,all)?,
+        .Preview { id } => {
+            let t = Transcript {}
+            let latest = rows(get_data(s.ep,"/session/${escape(id)}/message?order=desc&limit=$PREVIEW_MESSAGES")?)
+            for i in 0..latest.len() {
+                let v = latest[latest.len()-1-i]
+                // A result whose call is on an earlier page would go to the wrong call.
+                if t.messages.len() > 0 || field(v,"type") != "tool" { add_message(mut t,v) }
+            }
+            .Preview { id: id.clone(), messages: t.messages }
         },
     }
+}
+
+priv const PREVIEW_MESSAGES: u64 = 30
+/// The latest ones. A search reaches the rest.
+priv const SESSIONS_MAX: u64 = 200
+
+priv fn sessions(s: Session,search: str,all: bool) -> cli.Event needs { Socket, std.sys.Clock } fails { Error } {
+    let path: str = "/session?limit=$SESSIONS_MAX&delegates=false&order=lastUserDesc"
+    if !all { path.push("&directory=${escape(s.root)}") }
+    let list: Vec<std.json.Value> = []
+    let settled: u64 = 0
+    if search != "" {
+        list = rows(get_data(s.ep,"$path&search=${escape(search)}")?)
+    } else {
+        list = rows(get_data(s.ep,"$path&archived=false")?)
+        let shelf = request(s.ep,"GET","$path&archived=true")?
+        settled = number(shelf,"total")
+        list.append_move(rows(get(shelf,"data")))
+    }
+    let active = get_data(s.ep,"/session/active")?
+    let now = std.sys.Clock.wall().ns
+    let out: Vec<cli.SessionInfo> = []
+    for v in list {
+        let info = metadata(v)
+        let time = get(v,"time")
+        info.settled = field(v,"archivedAt") != ""
+        info.age_s = since(if info.settled { field(v,"archivedAt") } else if field(time,"lastUserMessage") != "" { field(time,"lastUserMessage") } else { field(time,"created") },now)/1000
+        info.queued = number(get(v,"queue"),"total")
+        let runtime = get(active,info.id)
+        let state = field(runtime,"state")
+        if state == "running" { info.work_ms = since(field(runtime,"startedAt"),now) }
+        if state != "idle" { info.state = state }
+        out.push(info)
+    }
+    .Sessions { search: search.clone(), all, list: out, settled }
+}
+
+/// Milliseconds from `time` until `now`.
+priv fn since(time: str,now: i64) -> u64 {
+    match (try std.time.parse_rfc3339(time)) { .Ok(at) => if now > at.ns { ((now-at.ns)/1_000_000).to_u64() } else { 0 }, .Err(_) => 0 }
 }

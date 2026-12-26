@@ -13,27 +13,25 @@ pub struct Setup {
     /// Sent as soon as the session is open.
     prompt: str = ""
     images: Vec<str> = []
-    /// Ask which saved session to open. The answer is sent as `OpenSession`.
-    choose: Option<SessionSearch> = .None
+    /// Start with the sessions sidebar, searching for this.
+    choose: Option<str> = .None
     /// Makes the input IDs of this UI unlike those of any other.
     tag: str = ""
     /// Line mode, for when the output is not a terminal.
     basic: bool = false
 }
 
-pub struct SessionSearch { text: str = "", all: bool = false }
-
-@derive(Copy, Eq) pub enum Mode { Prompt, Menu, Panes, Tree, Queue, Line, Rewind }
+@derive(Copy, Eq) pub enum Mode { Prompt, Menu, Panes, Tree, Queue, Line, Rewind, Sessions }
 
 @derive(Copy, Eq) pub enum Closing { No, WhenIdle { until: u64 }, Now }
 
 /// Data the user is waiting for, and what it is for.
-@derive(Eq) pub enum Ask { None, Models, ColdModels, Tools, Mcp { open: str }, McpTools { server: str }, Tree { at: str }, Info, Calls, Processes, Agents, Sessions, Rewind }
+@derive(Eq) pub enum Ask { None, Models, ColdModels, Tools, Mcp { open: str }, McpTools { server: str }, Tree { at: str }, Info, Calls, Processes, Agents, Rewind }
 
-@derive(Eq) pub enum LineUse { Label { entry: str }, Summary { entry: str }, QueueItem, Session, Answer { id: str } }
+@derive(Eq) pub enum LineUse { Label { entry: str }, Summary { entry: str }, QueueItem, Answer { id: str } }
 
 /// A one-line question under the output, such as a tree label.
-pub struct LineInput { label: str = "", hint: str = "", purpose: LineUse = .Session, editor: Editor = Editor {} }
+pub struct LineInput { label: str = "", hint: str = "", purpose: LineUse = .QueueItem, editor: Editor = Editor {} }
 
 /// The turn whose output is on screen.
 pub struct Turn {
@@ -90,7 +88,11 @@ pub struct Ui {
     models: Vec<Model> = []
     /// Chosen with `/cold` for the next prompt.
     cold: Option<ColdChoice> = .None
-    sessions: Vec<SessionInfo> = []
+    sessions: SessionPicker = SessionPicker {}
+    /// What was typed and not sent in the other sessions.
+    drafts: Map<str, str> = Map.new()
+    /// When Left last moved in the text.
+    left_at: u64 = 0
     tools: Vec<Tool> = []
     calls: Vec<ToolCall> = []
     turn: Turn = Turn {}
@@ -113,6 +115,7 @@ pub struct Ui {
     said_goodbye: bool = false
 }
 
+priv const HELD_NS: u64 = 400_000_000
 pub const CHORD_NS: u64 = 1_000_000_000
 priv const CLOSE_NS: u64 = 3_000_000_000
 
@@ -193,6 +196,7 @@ pub fn Ui.press(mut u: Ui, p: Press, now: u64) needs { Backend, std.sys.Fs, std.
         },
         .Line => line_key(mut u, p),
         .Rewind => rewind_answer(mut u, u.rewind.press(p.name, now)),
+        .Sessions => session_answer(mut u, u.sessions.press(p, u.height)),
     }
     next_request(mut u)
 }
@@ -205,7 +209,46 @@ priv fn rewind_answer(mut u: Ui, a: RewindAnswer) needs { Backend } {
     }
 }
 
-pub fn Ui.mouse(mut u: Ui, m: Mouse, now: u64) needs { Backend } { if u.mode == .Rewind { rewind_answer(mut u, u.rewind.point(m, now)) } }
+pub fn Ui.mouse(mut u: Ui, m: Mouse, now: u64) needs { Backend } {
+    if u.mode == .Rewind { rewind_answer(mut u, u.rewind.point(m, now)) }
+    if u.mode == .Sessions { session_answer(mut u, u.sessions.point(m, now)) }
+}
+
+/// Whether there is something to point at. Otherwise the terminal keeps its own selection.
+pub fn Ui.pointable(u: Ui) -> bool { u.mode == .Rewind || u.mode == .Sessions }
+
+/// Shows the saved sessions, to switch between them and tidy up.
+pub fn Ui.open_sidebar(mut u: Ui, search: str = "") needs { Backend } {
+    if u.setup.basic {
+        Backend.send(.Load(.Sessions { search: search.clone(), all: true }))
+        return
+    }
+    u.sessions.open(search, u.setup.home, u.session.id)
+    u.mode = .Sessions
+    ask_sessions(mut u)
+}
+
+priv fn ask_sessions(mut u: Ui) needs { Backend } { if u.sessions.request() is .Some(q) { Backend.send(.Load(q)) } }
+
+/// Called now and then while the sessions are on screen.
+pub fn Ui.refresh_sessions(mut u: Ui) needs { Backend } {
+    u.sessions.refresh()
+    ask_sessions(mut u)
+}
+
+priv fn session_answer(mut u: Ui, a: SessionAnswer) needs { Backend } {
+    match a {
+        .Open => ask_sessions(mut u),
+        .Closed => {
+            u.mode = .Prompt
+            if !u.open { u.closing = .Now }
+        },
+        // The list stays until the session is there.
+        .Picked(id) => Backend.send(.OpenSession { id: id.clone() }),
+        .New { directory } => Backend.send(.NewSession { directory: directory.clone() }),
+        .Change { id, change } => Backend.send(.ChangeSession { id: id.clone(), change: change.clone() }),
+    }
+}
 
 /// Whether the next frame differs without any key or event.
 pub fn Ui.animating(u: Ui) -> bool { u.mode == .Rewind && u.rewind.moving() }
@@ -232,6 +275,16 @@ priv fn prompt_key(mut u: Ui, p: Press, now: u64) needs { Backend, std.sys.Fs, s
         u.editor.insert(u.pastes.fold(p.text))
         complete(mut u, now)
         return
+    }
+    if p.name == "left" {
+        // Holding the key to reach the start does not go on into the sidebar.
+        let again = u.left_at > 0 && now < u.left_at + HELD_NS
+        u.left_at = if again || u.editor.cursor() > 0 { now } else { 0 }
+        if !again && u.editor.cursor() == 0 && u.chord.len() == 0 {
+            u.completion = .None
+            u.open_sidebar()
+            return
+        }
     }
     let first = u.chord.clone()
     u.chord = ""
@@ -341,6 +394,7 @@ priv fn act(mut u: Ui, a: Action, now: u64) needs { Backend, std.sys.Fs, std.sys
         .ProcessInspector => u.load(.Processes, .Processes),
         .QueueManager => u.open_queue(),
         .ModelMenu => u.load(.Models, .Models),
+        .Sidebar => u.open_sidebar(),
         .SessionTree => u.load(.Tree { at: "" }, .Tree),
         .Rewind => { if u.busy() { u.note("Stop the current turn before going back.") } else { u.load(.Rewind, .Transcript) } },
         .OutsideEditor => { u.outside = true },

@@ -303,10 +303,10 @@ pub fn Sim.handle(mut s: Sim, r: cli.Request, now: u64) {
             for m in models() { if m.id == model && m.provider == provider { s.out.push(.ModelSwitched { model: m.clone(), effort: "high", warning: "" }) } }
         },
         .Compact => s.out.push(.Compacted(cli.Compaction { reason: "manual", before: 42_000, after: 3100 })),
-        .NewSession | .ForkSession => {
+        .NewSession { .. } | .ForkSession => {
             s.sessions += 1
             s.session.id = "demo-${s.sessions}"
-            let fresh = r == .NewSession
+            let fresh = r is .NewSession { .. }
             if fresh {
                 s.session.title = ""
                 s.tree = []
@@ -336,7 +336,7 @@ pub fn Sim.handle(mut s: Sim, r: cli.Request, now: u64) {
             s.out.push(.Done(r.clone()))
         },
         .Load(q) => load(mut s, q, now),
-        .Shell { .. } | .StopShell | .RecoverQueue { .. } | .Coordinate { .. } | .SetImages { .. } | .ReplyPermission { .. } | .ReplyQuestion { .. } | .RejectQuestion { .. } | .Detach => return,
+        .ChangeSession { .. } | .Shell { .. } | .StopShell | .RecoverQueue { .. } | .Coordinate { .. } | .SetImages { .. } | .ReplyPermission { .. } | .ReplyQuestion { .. } | .RejectQuestion { .. } | .Detach => return,
     }
     if !(r is .Load(_)) { send_view(mut s, now) }
 }
@@ -389,10 +389,11 @@ priv fn load(mut s: Sim, q: cli.Query, now: u64) {
         .ToolCalls => .ToolCalls(s.calls.clone()),
         .Processes => .Processes(processes(s, now)),
         .AgentRuns => .AgentRuns(if s.calls.len() == 0 { [] } else { [cli.AgentRun { agent: "agent-1", name: "helper", model: "codex/gpt-6.1-sol", status: "completed", observation: "live", last_tool: "read", tools: .Some(4), started: "2026-01-01" }] }),
-        .Sessions { search, .. } => .Sessions([
+        .Sessions { search, all } => .Sessions { search: search.clone(), all, list: [
             cli.SessionInfo { id: "demo-1", title: "Fix the notes", snippet: if search.len() > 0 { "the <mark>$search</mark> was here" } else { "" } },
             cli.SessionInfo { id: "demo-0" },
-        ]),
+        ], settled: 0 },
+        .Preview { id } => .Preview { id: id.clone(), messages: s.messages.clone() },
     }
     s.out.push(e)
 }

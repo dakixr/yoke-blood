@@ -104,10 +104,10 @@ priv fn on_answer(mut u: Ui, e: Event, now: u64) needs { Backend } {
             let rest = std.mem.replace(mut u.after_skill, "")
             if rest.len() > 0 { u.submit(rest, false, now) }
         },
-        .Sessions(list) => {
-            if !asked(mut u, .Sessions) { return }
-            u.sessions = list.clone()
-            choose_session(mut u)
+        .Sessions { search, all, list, settled } => on_sessions(mut u, search, all, list, settled),
+        .Preview { id, messages } => {
+            u.sessions.receive_preview(id, messages)
+            if u.mode == .Sessions { ask_sessions(mut u) }
         },
         .QueueConflict => u.note("Queue changed while the manager was open. Reloaded the latest queue; your manager changes were not saved."),
         .Done(r) => on_done(mut u, r),
@@ -147,35 +147,28 @@ priv fn on_servers(mut u: Ui, list: Vec<McpServer>) {
     }
 }
 
-/// Prints the saved sessions and asks for a number.
-priv fn choose_session(mut u: Ui) {
-    if u.sessions.len() == 0 {
-        let all = match u.setup.choose { .Some(c) => c.all, .None => true }
-        u.say(.Rows([error_line(if all { "No sessions found." } else { "No sessions found for this workspace." })]))
+priv fn on_sessions(mut u: Ui, search: str, all: bool, list: Vec<SessionInfo>, settled: u64) needs { Backend } {
+    if u.setup.basic {
+        let open = list.filter({ s => search.len() > 0 || !s.settled })
+        u.say(.Rows(if open.len() == 0 { [error_line("No sessions found.")] } else { session_lines(open, u.setup.home) }))
+        if !u.open { u.closing = .Now }
+        return
+    }
+    u.sessions.receive(search, all, list, settled)
+    if u.mode != .Sessions { return }
+    if u.sessions.is_empty() && !u.open {
+        u.mode = .Prompt
+        u.say(.Rows([plain("No saved sessions yet. Run `byoke` to start one.")]))
         u.closing = .Now
         return
     }
-    let rows: Vec<Text> = [plain("Sessions:")]
-    for i in 0..u.sessions.len() {
-        let s = u.sessions[i]
-        rows.push(plain("${i + 1}. ${if s.title.len() > 0 { one_line(s.title) } else { "Untitled session" }} (${s.id})"))
-        if s.snippet.len() > 0 {
-            let row = styled("   ", FAINT)
-            let strong = false
-            for part in one_line(s.snippet).replace("</mark>", "<mark>").split("<mark>") {
-                row.push(part, if strong { Style { attrs: BOLD } } else { FAINT })
-                strong = !strong
-            }
-            rows.push(row)
-        }
-    }
-    u.say(.Rows(rows))
-    u.ask_line("Resume session: ", "", .Session, "")
+    ask_sessions(mut u)
 }
 
 priv fn on_done(mut u: Ui, r: Request) needs { Backend } {
     match r {
         .SelectTools { .. } => u.note(u.tool_note.clone()),
+        .ChangeSession { .. } => { if u.mode == .Sessions { u.refresh_sessions() } },
         .SetMcpServer { server, scope, enabled } => {
             u.note("MCP server $server ${if enabled { "enabled" } else { "disabled" }} for ${scope_name(scope)}.")
             u.load(.Mcp { open: "" }, .Mcp { tools: false })
@@ -188,7 +181,7 @@ priv fn on_done(mut u: Ui, r: Request) needs { Backend } {
     }
 }
 
-priv fn on_failed(mut u: Ui, r: Request, text: str, now: u64) {
+priv fn on_failed(mut u: Ui, r: Request, text: str, now: u64) needs { Backend } {
     match r {
         .Submit { id, delivery, .. } => {
             if u.local.contains(id) { on_settled(mut u, id, .Failed, text, now) } else { u.say(.Error(text.clone())) }
@@ -205,11 +198,20 @@ priv fn on_failed(mut u: Ui, r: Request, text: str, now: u64) {
             if u.mode == .Rewind { u.mode = .Prompt }
             u.say(.Error(text.clone()))
         },
+        .OpenSession { id } if u.mode == .Sessions && id.len() > 0 => u.sessions.fail(text),
         .OpenSession { .. } => {
+            u.mode = .Prompt
             u.say(.Rows([error_line(text)]))
             if !u.open { u.closing = .Now }
         },
         .Load(.Files) => {},
+        .Load(.Sessions { .. }) if u.mode == .Sessions => u.sessions.fail(text),
+        .Load(.Preview { id }) => u.sessions.receive_preview(id, []),
+        .NewSession { .. } if u.mode == .Sessions => u.sessions.fail(text),
+        .ChangeSession { .. } if u.mode == .Sessions => {
+            u.sessions.fail(text)
+            u.refresh_sessions()
+        },
         .Shell { .. } => {
             u.shell = ""
             u.say(.Error(text.clone()))

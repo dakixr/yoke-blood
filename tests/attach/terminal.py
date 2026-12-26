@@ -57,7 +57,7 @@ def run(binary):
                 until("deepseek")
                 # Mentions come from the files Git knows.
                 term.send("read @")
-                until("src/painter.txt")
+                until("painter.txt")
                 assert "ignored.log" not in text() and ".git/" not in text(), text()
                 term.send("pain" + key("enter"))
                 until("read @src/painter.txt")
@@ -169,6 +169,94 @@ def delegates(binary):
                 term.close()
 
 
+def sidebar(binary):
+    """`byoke resume` without an ID, then Left at the start of the prompt."""
+    with tempfile.TemporaryDirectory() as tmp:
+        home, work, other = Path(tmp) / "home", Path(tmp) / "work", Path(tmp) / "other"
+        work.mkdir()
+        other.mkdir()
+        with start(binary, home, replies=[{"text": "the walrus answer"}, {"text": "slow words " * 5, "chunks": 50, "delay": 0.2}]) as (_, rec):
+            for name, title, folder in (("one", "Fix the parser", work), ("two", "Write the notes", work), ("far", "Far away", other)):
+                call(rec, "session", dict(id=name, title=title, location=dict(directory=str(folder)), startup=True))
+            call(rec, "session/one/prompt", dict(prompt=dict(text="hello")))
+            call(rec, "session/one/wait?timeoutMs=8000", {})
+            env = dict(os.environ, HOME=str(home), TERM="xterm-256color", OPENCODE_API_KEY="test-key", YOKE_OPENCODE_GO_BASE_URL=rec["fake_url"])
+            command = [str(Path(binary).resolve()), "resume"]
+            term = Term(command, 120, 30, env=env, cwd=str(home))
+            text = lambda: "\n".join(term.lines())
+            saved = lambda name: call(rec, f"session/{name}")[1]["data"]
+
+            def until(what):
+                assert term.until(what, 8), f"no {what!r} in\n{text()}"
+
+            def eventually(check):
+                end = time.monotonic() + 5
+                while not check() and time.monotonic() < end:
+                    term.run(0.05)
+                assert check(), text()
+
+            opened = lambda: eventually(lambda: "All folders" not in text() and "deepseek" in text())
+
+            def shot(name):
+                if folder := os.environ.get("UI_TEXT"):
+                    Path(folder, name).write_text(text())
+
+            try:
+                # Every folder, wherever it was started. The preview shows the conversation.
+                until("the walrus answer")
+                assert "▌ Fix the parser" in text() and "Write the notes" in text() and "Far away" in text(), text()
+                shot("resume.txt")
+                term.send("/walrus")
+                eventually(lambda: "Far away" not in text() and "Fix the parser" in text())
+                term.send(key("enter"))
+                opened()
+                assert "the walrus answer" in text(), text()
+
+                # A turn goes on while another session is open, each with its own draft.
+                term.send("go on" + key("enter"))
+                until("Thinking")
+                term.send("draft one" + key("home"))
+                term.run(0.6)
+                term.send(key("left"))
+                until("▌ Fix the parser")
+                until("● ")
+                shot("sidebar.txt")
+                term.send("s")
+                until("still working")
+                term.send("/notes")
+                eventually(lambda: "Far away" not in text())
+                term.send(key("enter"))
+                opened()
+                eventually(lambda: "draft one" not in text() and "walrus" not in text())
+
+                # Settling, pinning, renaming and the shelf.
+                term.send(key("left"))
+                until("▌ Write the notes")
+                term.send("s")
+                eventually(lambda: saved("two")["archivedAt"])
+                until("Settled (1)")
+                term.send("G" + key("enter") + "Gs")
+                eventually(lambda: not saved("two")["archivedAt"])
+                term.send("/far" + key("down") + "pr" + key("c-u") + "Nearby" + key("enter"))
+                eventually(lambda: saved("far")["pinned"] and saved("far")["title"] == "Nearby")
+                term.send(key("esc"))
+                until("★ Nearby")
+                until("Press / to search")
+                term.send("n")
+                opened()
+                assert str(other)[-6:] in text(), text()
+                term.send(key("left"))
+                until("All folders")
+                term.send("/parser" + key("enter"))
+                until("› draft one")
+            finally:
+                term.close()
+            piped = subprocess.run(command, env=env, cwd=work, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+            assert "Fix the parser" in piped.stdout and "byoke resume ID" in piped.stdout, piped
+            print("the sessions sidebar passed in the terminal")
+
+
 if __name__ == "__main__":
+    sidebar(sys.argv[1])
     run(sys.argv[1])
     delegates(sys.argv[1])

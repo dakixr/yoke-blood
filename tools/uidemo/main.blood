@@ -72,7 +72,7 @@ pub fn main() -> u8 {
         let off = std.sys.Env.var("YOKE_MERMAID") ?? "1"
         let setup = cli.Setup {
             version: "5.0.1", home: std.sys.Env.var("HOME") ?? "", parts: cli.BarParts.from_env(), diagrams: off != "0",
-            prompt: if files.len() > 1 { files[1].clone() } else { "" }, tag: "demo", choose: if choose { .Some(cli.SessionSearch { text: "note" }) } else { .None },
+            prompt: if files.len() > 1 { files[1].clone() } else { "" }, tag: "demo", choose: if choose { .Some("note") } else { .None },
         }
         let requests = std.sync.Channel.new<cli.Request>(0)
         let state = Shared.new_mutex(cli.FakeState {})

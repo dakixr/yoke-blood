@@ -8,6 +8,7 @@ priv const GATHER_NS: u64 = 25_000_000
 priv const RESIZE_NS: u64 = 80_000_000
 priv const FRAME_NS: u64 = 16_000_000
 priv const PROCESS_NS: u64 = 500_000_000
+priv const SESSIONS_NS: u64 = 2_000_000_000
 priv const READ_MAX: u64 = 65_536
 /// Slot of the terminal's exit cleanup that `terminal.Host` uses for inline screens.
 priv const EXIT_SLOT: i32 = 4
@@ -28,8 +29,10 @@ pub fn run_ui(setup: Setup) -> u8 needs {
     }
     Backend.attach(wake.waker())
     let ui = Ui.new(setup)
-    if setup.choose is .Some(c) { ui.load(.Sessions, .Sessions { search: c.text.clone(), all: c.all }) }
-    let status = if std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(0) { run_screen(mut ui, wake) } else { run_lines(mut ui, wake) }
+    let screen = std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(0)
+    ui.setup.basic = !screen
+    if setup.choose is .Some(c) { ui.open_sidebar(c) }
+    let status = if screen { run_screen(mut ui, wake) } else { run_lines(mut ui, wake) }
     Backend.send(.Detach)
     status
 }
@@ -62,6 +65,7 @@ priv fn run_screen(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
     let draw_at: u64 = 0
     let tick_at: u64 = 0
     let list_at: u64 = 0
+    let sessions_at: u64 = 0
     let lost = false
     let pointing = false
     while !lost {
@@ -89,8 +93,7 @@ priv fn run_screen(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
                 if draw_at == 0 { draw_at = now }
             }
         }
-        // Only while there is something to point at, so the terminal keeps its own selection.
-        if pointing != (u.mode == .Rewind) {
+        if pointing != u.pointable() {
             pointing = !pointing
             let _ = host.write(if pointing { "\x1b[?1000h\x1b[?1006h" } else { "\x1b[?1000l\x1b[?1006l" })
         }
@@ -99,6 +102,12 @@ priv fn run_screen(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
             Backend.send(.Load(.Processes))
             list_at = now + PROCESS_NS
         }
+        if u.mode == .Sessions {
+            if now >= sessions_at {
+                u.refresh_sessions()
+                sessions_at = now + SESSIONS_NS
+            }
+        } else { sessions_at = 0 }
         if u.outside {
             u.outside = false
             out.clear()
@@ -134,6 +143,7 @@ priv fn run_screen(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
         let expiry = u.session.cold.idle_at
         if expiry > now { until = earlier(until, expiry) }
         if watching { until = earlier(until, list_at) }
+        until = earlier(until, sessions_at)
         if u.closing is .WhenIdle { until: end } { until = earlier(until, end) }
         let ready = wake.wait_host(mut host, -1, wait_ns(until))
         let then = std.perf.now_ns()
@@ -215,7 +225,6 @@ priv fn wait_ns(until: u64) -> i64 {
 priv fn run_lines(mut u: Ui, wake: terminal.WakeChannel) -> u8 needs {
     Backend, terminal.TermWakeCtlSys, std.os.Libc, std.sys.Stdio, std.sys.Fs,
 } {
-    u.setup.basic = true
     let pending = std.bytes.Bytes.new()
     let open = true
     while true {

@@ -68,7 +68,7 @@ priv fn run_slash(mut u: Ui, id: Slash, rest: str) needs { Backend, std.sys.Fs }
             u.compacting = true
             Backend.send(.Compact)
         },
-        .New => Backend.send(.NewSession),
+        .New => Backend.send(.NewSession { directory: "" }),
         .Fork => Backend.send(.ForkSession),
         .Pin => Backend.send(.SetPinned { pinned: !u.session.pinned }),
         .Info => u.load(.Info, .Info),
@@ -76,6 +76,7 @@ priv fn run_slash(mut u: Ui, id: Slash, rest: str) needs { Backend, std.sys.Fs }
         .RegenerateTitle => Backend.send(.RegenerateTitle),
         .Tree => u.load(.Tree { at: "" }, .Tree),
         .Rewind => { if u.stoppable() { u.note("Stop the current turn before going back.") } else { u.load(.Rewind, .Transcript) } },
+        .Resume => u.open_sidebar(rest),
         .Model => { if rest.len() > 0 { u.note("Usage: /model") } else { u.load(.Models, .Models) } },
         .Tools => u.load(.Tools, .Tools),
         .Mcp => u.load(.Mcp { open: rest.clone() }, .Mcp { tools: false }),
@@ -226,15 +227,6 @@ priv fn answer_line(mut u: Ui, answer: Option<str>) needs { Backend } {
                     u.queue.items[u.queue.index].text = s.clone()
                     u.queue.notice = "Saved queue item."
                 }
-            }
-        },
-        .Session => {
-            let n = std.num.parse_u64((answer ?? "").trim()) ?? 0
-            if n >= 1 && n <= u.sessions.len() {
-                Backend.send(.OpenSession { id: u.sessions[n - 1].id.clone() })
-            } else {
-                u.say(.Rows([error_line("Invalid session selection.")]))
-                u.closing = .Now
             }
         },
         .Answer { id } => { if answer is .Some(s) { Backend.send(.ReplyQuestion { id: id.clone(), answers: [s.clone()] }) } else { Backend.send(.RejectQuestion { id: id.clone() }) } },

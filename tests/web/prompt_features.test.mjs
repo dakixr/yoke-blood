@@ -26,8 +26,10 @@ test("file mentions rank names before folders and quote spaces", () => {
   const context = fileMentionContext("see @pain now", 9);
   assert.deepEqual(context, { kind: "file", token: "pain", replaceStart: 4, replaceEnd: 9 });
   const files = ["paint/readme.md", "src/painter.js", "p/a/i/n.txt", "other.js", "my paint.md"];
-  assert.deepEqual(fileCompletionItems(files, context).map((item) => item.label), ["src/painter.js", "my paint.md", "paint/readme.md", "p/a/i/n.txt"]);
+  assert.deepEqual(fileCompletionItems(files, context).map((item) => item.path), ["src/painter.js", "my paint.md", "paint/readme.md", "p/a/i/n.txt"]);
   assert.equal(fileCompletionItems(["my paint.md"], context)[0].value, '@"my paint.md"');
+  const [nested, top] = fileCompletionItems(["a/b/paint.md", "paint.txt"], context).sort((x, y) => y.path.length - x.path.length);
+  assert.deepEqual([nested.label, nested.description, top.label, top.description], ["paint.md", "a/b", "paint.txt", ""]);
 });
 
 test("shell messages come apart again", () => {

@@ -110,8 +110,9 @@ priv fn switch_model(mut s: Session,provider: str,model: str) needs { Socket, st
     s.out.push(.ModelSwitched { model: chosen, effort: s.info.effort.clone(), warning })
 }
 
-priv fn replace_session(mut s: Session,id: str,reason: cli.Opening) needs { Needs } fails { Error } {
-    let o = Options { endpoint: s.ep.clone(), directory: s.root.clone(), resume: id.clone(),
+priv fn replace_session(mut s: Session,id: str,reason: cli.Opening,directory: str = "") needs { Needs } fails { Error } {
+    let root = if directory != "" { directory.clone() } else { s.root.clone() }
+    let o = Options { endpoint: s.ep.clone(), directory: root.clone(), resume: id.clone(),
         fork_from: if reason == .Forked { s.info.id.clone() } else { "" },
         provider: if reason == .New { s.info.provider.clone() } else { "" }, model: if reason == .New { s.info.model.clone() } else { "" },
         effort: if reason == .New { s.info.effort.clone() } else { "" } }
@@ -121,7 +122,7 @@ priv fn replace_session(mut s: Session,id: str,reason: cli.Opening) needs { Need
         o.effort = s.initial.effort.clone()
         o.skills = s.initial.skills.clone()
     }
-    let next = Session { initial: o.clone(), env: s.env.clone(), ep: s.ep.clone(), owner: s.owner.clone(), root: s.root.clone(), headless: false, features: s.features.clone() }
+    let next = Session { initial: o.clone(), env: s.env.clone(), ep: s.ep.clone(), owner: s.owner.clone(), root, headless: false, features: s.features.clone() }
     errdefer { detach(mut next) }
     open_session(mut next,o,reason)?
     detach(mut s)
@@ -136,7 +137,13 @@ priv fn handle(mut s: Session,r: cli.Request) needs { Needs } fails { Error } {
             s.out.push(event)
             return
         },
-        .NewSession => return replace_session(mut s,"",.New)?,
+        .NewSession { directory } => return replace_session(mut s,"",.New,directory)?,
+        .ChangeSession { id,change } => {
+            let body = yoke.Obj.new()
+            body = match change { .Title(t) => body.str("title",t), .Pinned(on) => body.bool("pinned",on), .Settled(on) => body.bool("archived",on) }
+            let _ = request(s.ep,"PATCH","/session/${escape(id)}",body.done())?
+            if id == s.info.id { refresh(mut s)? }
+        },
         .ForkSession => return replace_session(mut s,"",.Forked)?,
         .OpenSession { id } => return replace_session(mut s,id,.Resumed)?,
         .Submit { id,text,images,delivery,cold } => return submit(mut s,id,text,images,delivery,cold)?,

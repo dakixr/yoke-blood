@@ -84,7 +84,7 @@ priv fn pick(mut r: Rewinder, now: u64) -> RewindAnswer {
 pub fn Rewinder.point(mut r: Rewinder, m: Mouse, now: u64) -> RewindAnswer {
     if r.left.is_some() { return .Open }
     match m {
-        .Click { row } => {
+        .Click { row, .. } => {
             if row >= r.body { return .Open }
             let at = offset(r) + row
             for i in 0..r.stops.len() {

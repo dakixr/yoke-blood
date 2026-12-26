@@ -48,9 +48,10 @@ priv fn files(s: Server,r: Request) -> Response needs { Net } {
     Response {body:yoke.Obj.new().raw("location",location(dir)).raw("data",yoke.json_list(entries)).done()}
 }
 
-priv const FILES_MAX: str = "20000"
+priv const FILES_MAX: u64 = 20000
+priv const REPOS_MAX: u64 = 200
 
-/// Every file of a workspace that Git does not ignore, for `@` mentions. A large tree takes a
+/// The files of a workspace that Git does not ignore, for `@` mentions. A large tree takes a
 /// moment to walk, so a worker does it and the listener goes on.
 priv fn start_listing(mut s: Server,r: Request) -> Response needs { Net,std.sys.Clock } {
     let dir=param(r,"directory")
@@ -65,18 +66,57 @@ priv fn start_listing(mut s: Server,r: Request) -> Response needs { Net,std.sys.
     Response {status:0}
 }
 
-/// In the worker. The answer is the packet `menu_bytes` expects.
-priv fn list_files(job: std.json.Value,binary: str) -> str needs { std.sys.Process } {
+priv fn finder(root: str,binary: str,args: Vec<str>) -> std.sys.Command {
     let cmd=std.sys.command(binary)
-    cmd.args=["daemon-search","fd","--type","f","--hidden","--exclude",".git","--color","never","--max-results",FILES_MAX.clone()]
-    cmd.cwd=field(job,"root")
-    cmd.timeout_ns=20_000_000_000
+    cmd.args=["daemon-search","fd","--color","never"]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd=root.clone()
+    cmd.timeout_ns=10_000_000_000
+    cmd
+}
+
+priv fn found_paths(run: std.sys.BytesOutput) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.from_utf8_lossy(run.stdout.view_of()).split("\n") {
+        let path=if line.starts_with("./") { line[2..].clone() } else { line.clone() }
+        if path!="" { out.push(path) }
+    }
+    out
+}
+
+/// In the worker. The answer is the packet `menu_bytes` expects.
+///
+/// A home folder has more files than fit, most of them in caches, and a folder of projects may
+/// ignore them all. So visible files come first, then those of the repositories below, each
+/// by its own ignore rules, and what room is left goes to everything else.
+priv fn list_files(job: std.json.Value,binary: str) -> str needs { std.sys.Process } {
+    let root=field(job,"root")
+    let most="$FILES_MAX"
+    let visible=finder(root,binary,["--type","f","--exclude","node_modules","--exclude","Library","--max-results",most.clone()])
+    let all=finder(root,binary,["--type","f","--hidden","--exclude",".git","--max-results",most.clone()])
+    // `.[!g]*` keeps the walk out of hidden folders but lets it see `.git`.
+    let repos=finder(root,binary,["--hidden","--no-ignore-vcs","--max-depth","5","--exclude",".[!g]*","--exclude","node_modules","--exclude","Library","--max-results","$REPOS_MAX","^\\.git$$"])
+    let runs=std.sys.run_capture_batch([visible,all,repos],3) ?? []
+    let lists: Vec<Vec<str>> = []
+    if runs.len()==3 {
+        lists.push(found_paths(runs[0]))
+        let args: Vec<str> = ["--type","f","--exclude","node_modules","--max-results",most.clone(),""]
+        let fixed=args.len()
+        for found in found_paths(runs[2]) {
+            let path=if found.ends_with("/") { found[0..found.len()-1].clone() } else { found.clone() }
+            if path.ends_with("/.git") { args.push("./${path[0..path.len()-5]}") }
+        }
+        if args.len()>fixed {
+            for run in std.sys.run_capture_batch([finder(root,binary,args)],1) ?? [] { lists.push(found_paths(run)) }
+        }
+        lists.push(found_paths(runs[1]))
+    }
     let files: Vec<str> = []
-    let runs=std.sys.run_capture_batch([cmd],1) ?? []
-    if runs.len()>0 {
-        for line in std.text.from_utf8_lossy(runs[0].stdout.view_of()).split("\n") {
-            let path=if line.starts_with("./") { line[2..].clone() } else { line.clone() }
-            if path!="" { files.push(path) }
+    let seen: Set<str> = Set.new()
+    for list in lists {
+        for path in list {
+            if files.len()>=FILES_MAX { break }
+            if seen.insert(path.clone()) { files.push(path.clone()) }
         }
     }
     files.sort()

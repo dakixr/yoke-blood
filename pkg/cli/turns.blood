@@ -73,6 +73,20 @@ priv fn switch_turn(mut u: Ui, input: str, now: u64) {
 
 priv fn on_opened(mut u: Ui, session: SessionInfo, messages: Vec<Message>, images: Vec<str>, reason: Opening, now: u64) needs { Backend } {
     let old = u.session.id.clone()
+    if u.mode == .Sessions {
+        u.mode = .Prompt
+        // The screen now belongs to the other conversation.
+        if u.open {
+            u.wipe = true
+            u.blocks = []
+        }
+    }
+    if u.open && old != session.id && reason != .Forked {
+        // The labels of pastes stay valid: they are kept for the whole run.
+        u.drafts.insert(old.clone(), u.editor.text().to_owned())
+        u.editor.set(u.drafts.remove(session.id) ?? "")
+        u.completion = .None
+    }
     if !u.open && !u.setup.basic { u.say(.Remark("Version ${u.setup.version}")) }
     u.session = session.clone()
     u.images = images.clone()

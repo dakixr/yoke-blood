@@ -3,7 +3,7 @@ namespace cli
 
 @derive(Copy, Eq, Show) pub enum Action {
     Stop, Submit, QueuePrompt, Resume, Effort, Newline, Paste, RemoveImage,
-    ToolInspector, ProcessInspector, QueueManager, ModelMenu, SessionTree, Rewind, OutsideEditor,
+    ToolInspector, ProcessInspector, QueueManager, ModelMenu, Sidebar, SessionTree, Rewind, OutsideEditor,
 }
 
 pub struct Binding {
@@ -31,6 +31,7 @@ pub fn bindings() -> Vec<Binding> {
         binding(.QueueManager, ["c-x q"], "Press `Ctrl+X` then `Q` to open the queue manager."),
         binding(.ModelMenu, ["c-x m"], "Press `Ctrl+X` then `M` to switch model."),
         binding(.OutsideEditor, ["c-g", "c-x c-e"], "Press `Ctrl+G` to write the prompt in `$$EDITOR`."),
+        binding(.Sidebar, ["c-x s"], "Press `Left` at the start of the prompt, or `Ctrl+X` then `S`, for the sessions sidebar."),
         binding(.SessionTree, ["c-x t"], "Press `Ctrl+X` then `T` to open the session tree."),
     ]
 }

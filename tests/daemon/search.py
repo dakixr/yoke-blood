@@ -105,6 +105,15 @@ def run(binary):
             assert results[7]["output"] == []
             assert results[8]["output"][0].removeprefix("./") == "test.txt"
             assert results[9]["output"][0]["text"] == "x"
+            # Mentions list a folder of projects even when it ignores them all, each by its own rules.
+            projects = Path(tmp) / "projects"
+            for path in (".git/HEAD", "app/.git/HEAD", "app/src/main.txt", "app/out.log", "app/node_modules/m.js"):
+                (projects / path).parent.mkdir(parents=True, exist_ok=True)
+                (projects / path).write_text("x\n")
+            (projects / ".gitignore").write_text("/**\n!/.gitignore\n")
+            (projects / "app/.gitignore").write_text("*.log\nnode_modules\n")
+            listed = call(rec, f"fs/files?directory={projects}")[1]["data"]["files"]
+            assert listed == [".gitignore", "app/src/main.txt"], listed
             print("embedded fd and rg passed with no binaries on PATH")
 
 

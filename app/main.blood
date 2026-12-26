@@ -104,8 +104,7 @@ fn open(move o: Options, config: yoke.Config, endpoints: Vec<Endpoint>, home: st
         if prompt.len() == 0 && images.len() == 0 { return complain("A headless run needs a prompt.") }
         return attach.headless(options, prompt, images)
     }
-    let choose: Option<cli.SessionSearch> =
-        if resuming && options.resume.len() == 0 { .Some(cli.SessionSearch { text: o.search.clone(), all: o.all }) } else { .None }
+    let choose: Option<str> = if resuming && options.resume.len() == 0 { .Some(o.search.clone()) } else { .None }
     let diagrams = (std.sys.Env.var("YOKE_MERMAID") ?? "1") != "0"
     attach.interactive(options, cli.Setup { version: VERSION.clone(), home: home.clone(), parts: cli.BarParts.from_env(), diagrams,
         prompt, images, choose, basic: !std.sys.Stdio.is_tty(1) })

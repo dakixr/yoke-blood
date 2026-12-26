@@ -1,6 +1,6 @@
 namespace app
 
-pub const VERSION: str = "0.16.0"
+pub const VERSION: str = "0.17.0"
 
 priv const USAGE: str = """
     Usage: byoke [OPTIONS] [PROMPT]
@@ -20,7 +20,7 @@ priv const USAGE: str = """
           --image FILE     Attach an image to the first prompt (repeatable)
 
     Commands:
-      resume [ID]          Continue a saved session (--search TEXT, --all)
+      resume [ID]          Continue a saved session, or pick one (--search TEXT)
       login codex          Sign in with a ChatGPT subscription
       models               list, set
       providers            list, doctor
@@ -45,7 +45,6 @@ priv struct Options {
     skills: Vec<str> = []
     images: Vec<str> = []
     search: str = ""
-    all: bool = false
     /// Everything that is not an option.
     words: Vec<str> = []
 }
@@ -63,7 +62,6 @@ priv fn parse_options(args: Vec<str>) -> Result<Options, str> {
         }
         if arg == "--headless" || arg == "-p" { o.headless = true; continue }
         if arg == "--help" || arg == "-h" { o.help = true; continue }
-        if arg == "--all" { o.all = true; continue }
         if !arg.starts_with("--") {
             o.words.push(arg)
             continue
