@@ -11,7 +11,7 @@ priv fn names(bytes: str) -> str {
             .Pressed(p) => out.push(if p.pasted { "paste:${p.text}" } else { p.name.clone() }),
             .Resized { cols, rows } => out.push("$cols by $rows"),
             .CursorAt { row } => out.push("row $row"),
-            .Pointed(m) => out.push(match m { .Click { row, .. } => "click $row", .WheelUp => "wheel up", .WheelDown => "wheel down" }),
+            .Pointed(m) => out.push(match m { .Click { row, .. } => "click $row", .Wheel { up, .. } => if up { "wheel up" } else { "wheel down" } }),
         }
     }
     std.text.join(out, ",")

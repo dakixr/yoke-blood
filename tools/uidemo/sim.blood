@@ -336,7 +336,7 @@ pub fn Sim.handle(mut s: Sim, r: cli.Request, now: u64) {
             s.out.push(.Done(r.clone()))
         },
         .Load(q) => load(mut s, q, now),
-        .ChangeSession { .. } | .Shell { .. } | .StopShell | .RecoverQueue { .. } | .Coordinate { .. } | .SetImages { .. } | .ReplyPermission { .. } | .ReplyQuestion { .. } | .RejectQuestion { .. } | .Detach => return,
+        .ChangeSession { .. } | .Shell { .. } | .StopShell | .RecoverQueue { .. } | .SetCold { .. } | .PromptSession { .. } | .StartDelegate { .. } | .StopSession { .. } | .SetImages { .. } | .ReplyPermission { .. } | .ReplyQuestion { .. } | .RejectQuestion { .. } | .Detach => return,
     }
     if !(r is .Load(_)) { send_view(mut s, now) }
 }
@@ -388,7 +388,8 @@ priv fn load(mut s: Sim, q: cli.Query, now: u64) {
         .Info => .Info(info(s)),
         .ToolCalls => .ToolCalls(s.calls.clone()),
         .Processes => .Processes(processes(s, now)),
-        .AgentRuns => .AgentRuns(if s.calls.len() == 0 { [] } else { [cli.AgentRun { agent: "agent-1", name: "helper", model: "codex/gpt-6.1-sol", status: "completed", observation: "live", last_tool: "read", tools: .Some(4), started: "2026-01-01" }] }),
+        .Usage => .Table { title: "Token use", heads: ["", "Total"], rows: [["This session", "1.2k"]] },
+        .Delegates { of } => .DelegatesOf { id: of.clone(), above: .None, list: [] },
         .Sessions { search, all } => .Sessions { search: search.clone(), all, list: [
             cli.SessionInfo { id: "demo-1", title: "Fix the notes", snippet: if search.len() > 0 { "the <mark>$search</mark> was here" } else { "" } },
             cli.SessionInfo { id: "demo-0" },

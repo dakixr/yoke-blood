@@ -2,7 +2,7 @@
 namespace cli
 
 @derive(Copy, Eq, Show) pub enum Slash {
-    Coordinate, Compact, Shortcuts, New, Pin, Info, Fork, Title, RegenerateTitle, Tree, Rewind, Resume, Model, Tools, Mcp, Queue, Ps, Agents, Image, Skill, Help,
+    Usage, Cold, Delegates, Compact, Shortcuts, New, Pin, Info, Fork, Title, RegenerateTitle, Tree, Rewind, Model, Tools, Mcp, Queue, Ps, Image, Skill, Help,
 }
 
 pub struct SlashCommand {
@@ -24,20 +24,12 @@ pub struct SlashCommand {
 
 pub fn slash_commands() -> Vec<SlashCommand> {
     [
-        SlashCommand { id: .Coordinate, name: "/usage", about: "Token use and estimated cost including delegates.", rejects_args: true },
-        SlashCommand { id: .Coordinate, name: "/cold", about: "Choose who summarizes an idle session, or turn that on or off.", usage: "[on|off]", takes_args: true },
-        SlashCommand { id: .Coordinate, name: "/tasks", about: "List delegates and the parent task." },
-        SlashCommand { id: .Coordinate, name: "/task", about: "Read a delegate result.", usage: "<task-id>", takes_args: true, needs_arg: true },
-        SlashCommand { id: .Coordinate, name: "/delegate", about: "Start a delegate.", usage: "<task>", takes_args: true, needs_arg: true },
-        SlashCommand { id: .Coordinate, name: "/cancel", about: "Cancel an owned delegate.", usage: "<task-id>", takes_args: true, needs_arg: true },
-        SlashCommand { id: .Coordinate, name: "/parent", about: "Open the parent session." },
-        SlashCommand { id: .Coordinate, name: "/open", about: "Open a session.", usage: "<session-id>", takes_args: true, needs_arg: true },
-        SlashCommand { id: .Coordinate, name: "/send", about: "Send a peer message.", usage: "<session-id> <message>", takes_args: true, needs_arg: true },
-        SlashCommand { id: .Coordinate, name: "/inbox", about: "Read peer messages." },
+        SlashCommand { id: .Usage, name: "/usage", about: "Token use and estimated cost including delegates.", rejects_args: true },
+        SlashCommand { id: .Cold, name: "/cold", about: "Choose who summarizes an idle session, or turn that on or off.", usage: "[on|off]", takes_args: true },
+        SlashCommand { id: .Delegates, name: "/delegates", about: "Read, prompt, start or stop this session's delegates.", rejects_args: true, in_basic: false },
         SlashCommand { id: .Compact, name: "/compact", about: "Summarize older conversation context into memory." },
         SlashCommand { id: .Shortcuts, name: "/shortcuts", about: "Show interactive keyboard shortcuts.", alias: "?" },
         SlashCommand { id: .New, name: "/new", about: "Start a fresh session in the current workspace.", changes_session: true },
-        SlashCommand { id: .Resume, name: "/resume", about: "Open the sessions sidebar.", usage: "[search]", takes_args: true, in_basic: false },
         SlashCommand { id: .Pin, name: "/pin", about: "Pin or unpin the active session.", rejects_args: true },
         SlashCommand { id: .Info, name: "/info", about: "Show active session metadata.", rejects_args: true },
         SlashCommand { id: .Fork, name: "/fork", about: "Copy this session and continue in the fork.", changes_session: true, rejects_args: true },
@@ -50,7 +42,6 @@ pub fn slash_commands() -> Vec<SlashCommand> {
         SlashCommand { id: .Mcp, name: "/mcp", about: "Manage MCP servers and tools for this session, repo, or globally.", usage: "server", takes_args: true },
         SlashCommand { id: .Queue, name: "/queue", about: "Manage pending prompts or review interrupted work.", usage: "[recover HOLD_ID]", takes_args: true },
         SlashCommand { id: .Ps, name: "/ps", about: "Inspect command processes for this live runtime.", rejects_args: true },
-        SlashCommand { id: .Agents, name: "/agents", about: "Show the latest SDK agent runs for this live runtime.", rejects_args: true },
         SlashCommand { id: .Image, name: "/image", about: "Attach an image file to the next prompt.", usage: "<path>", takes_args: true, needs_arg: true },
         SlashCommand { id: .Skill, name: "/skill", about: "Activate a discovered skill for this session.", usage: "<name> [prompt]", takes_args: true, needs_arg: true },
         SlashCommand { id: .Help, name: "/help", about: "Show available commands." },

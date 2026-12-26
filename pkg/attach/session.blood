@@ -83,6 +83,7 @@ priv fn metadata(v: std.json.Value) -> cli.SessionInfo {
     let ctx = get(v,"contextUsage")
     cli.SessionInfo { id: field(v,"id"), title: field(v,"title"), root: field(get(v,"location"),"directory"),
         pinned: yoke.flag(v,"pinned"), provider: field(sel,"provider"), model: field(sel,"model"),
+        parent: if field(v,"parentSessionID") != "" { .Some(cli.Place { id: field(v,"parentSessionID"), title: field(v,"parentTitle") }) } else { .None },
         effort: field(sel,"reasoningEffort"), snippet: field(v,"searchSnippet"),
         usage: if ctx.is_object() { .Some(usage(ctx)) } else { .None } }
 }

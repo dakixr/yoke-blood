@@ -16,6 +16,7 @@ pub enum Block {
     Rows(Vec<Text>),
     /// Like `Rows`, but long ones wrap.
     Lines(Vec<Text>),
+    Table { title: str, heads: Vec<str>, rows: Vec<Vec<str>> },
     Bell,
 }
 
@@ -53,6 +54,13 @@ pub fn Block.rows(b: Block, width: u64, diagrams: bool) -> Vec<Text> {
         .Lines(rows) => {
             let out: Vec<Text> = []
             for r in rows { out.append_move(r.wrap(room)) }
+            out
+        },
+        .Table { title, heads, rows } => {
+            let out: Vec<Text> = [Text {}]
+            if title.len() > 0 { out.append_move(styled(title, Style { attrs: BOLD }).wrap(room)) }
+            out.append_move(text_table(heads, rows, room))
+            out.push(Text {})
             out
         },
         .Bell => [],
@@ -100,6 +108,13 @@ pub fn Block.plain_text(b: Block) -> str {
                 out.push(r.string().trim_end())
                 out.push("\n")
             }
+            out
+        },
+        .Table { title, heads, rows } => {
+            let cols = Columns.of(heads, rows, heads.map({ _ => 0u64 }))
+            let out: str = if title.len() > 0 { "$title\n" } else { "" }
+            out.push("${cols.header().trim_end()}\n")
+            for r in rows { out.push("${cols.row(r).trim_end()}\n") }
             out
         },
         .Bell => "\x07",

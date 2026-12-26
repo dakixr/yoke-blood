@@ -1,4 +1,4 @@
-/// Draws the sessions sidebar: the list, and beside it the end of the selected conversation.
+/// Draws the sessions sidebar: the list, and beside it the selected conversation.
 namespace cli
 
 /// Heading, search, rule.
@@ -11,25 +11,20 @@ priv const QUIET: Style = Style { fg: GREY }
 
 /// Where the cursor stands while there is text to type.
 pub fn SessionPicker.caret(p: SessionPicker, width: u64) -> Option<(u64, u64)> {
-    let at = if p.naming is .Some(s) { cells(NAMING) + cells(s) } else if p.typing { 3 + cells(p.query) } else { return .None }
+    let at = if p.writing is .Some(w) { cells(typing_label(w.0)) + cells(w.1) } else if p.typing { 3 + cells(p.query) } else { return .None }
     .Some((1, std.num.min(at, width.saturating_sub(1))))
 }
 
-priv const NAMING: str = " Rename › "
+priv fn typing_label(what: Typing) -> str { match what { .Title => " Rename › ", .Prompt => " Message › ", .Task => " New delegate › " } }
 
-pub fn SessionPicker.view(mut p: SessionPicker, width: u64, height: u64, diagrams: bool) -> Vec<Text> {
-    let on = Style { attrs: BOLD }
-    let head = styled(" Sessions", Style { fg: ACCENT, attrs: BOLD })
-    head.push("   ")
-    head.push("This folder", if p.all { QUIET } else { on })
-    head.push(" · ", QUIET)
-    head.push("All folders", if p.all { on } else { QUIET })
+pub fn SessionPicker.view(mut p: SessionPicker, width: u64, height: u64) -> Vec<Text> {
+    let head = p.heading()
     let out: Vec<Text> = [head, p.search_row(), styled("─".repeat(width), FAINT)]
     let body = height.saturating_sub(TOP_ROWS + BOTTOM_ROWS)
     p.split = if width >= SPLIT_MIN { std.num.min(std.num.max(width * 2 / 5, 40), 56) } else { 0 }
     let list = p.list_rows(if p.split > 0 { p.split } else { width }, body)
     if p.split > 0 {
-        let side = p.preview_rows(width - p.split - 3, body, diagrams)
+        let side = p.preview_rows(width - p.split - 3, body)
         for i in 0..body {
             let row = if i < list.len() { list[i].fit(p.split) } else { Text {} }
             row.push(spaces(p.split.saturating_sub(row.width())))
@@ -46,14 +41,33 @@ pub fn SessionPicker.view(mut p: SessionPicker, width: u64, height: u64, diagram
     out.map({ r => r.fit(width) })
 }
 
+priv fn SessionPicker.heading(p: SessionPicker) -> Text {
+    let on = Style { attrs: BOLD }
+    if p.place is .Some(at) {
+        let head = styled(" Delegates", HEADS)
+        head.push("   ${shorten(at.title, 60)}", on)
+        let working: u64 = 0
+        for s in p.recent { if s.is_working() { working += 1 } }
+        if p.loaded { head.push("   $working working · ${p.recent.len() - working} finished", QUIET) }
+        return head
+    }
+    let head = styled(" Sessions", HEADS)
+    head.push("   ")
+    head.push("This folder", if p.all { QUIET } else { on })
+    head.push(" · ", QUIET)
+    head.push("All folders", if p.all { on } else { QUIET })
+    head.push("  Tab", FAINT)
+    head
+}
+
 priv fn SessionPicker.search_row(p: SessionPicker) -> Text {
-    if p.naming is .Some(s) {
-        let row = styled(NAMING, Style { fg: ACCENT })
-        row.push(s)
+    if p.writing is .Some(w) {
+        let row = styled(typing_label(w.0), Style { fg: ACCENT })
+        row.push(w.1)
         return row
     }
     let row = styled(" › ", if p.typing { Style { fg: ACCENT } } else { FAINT })
-    if p.query.len() > 0 { row.push(p.query) } else { row.push(if p.typing { "Type to search titles and conversations" } else { "Press / to search" }, FAINT) }
+    if p.query.len() > 0 { row.push(p.query) } else { row.push(if p.typing { if p.place.is_some() { "Type to search" } else { "Type to search titles and conversations" } } else { "Press / to search" }, FAINT) }
     row
 }
 
@@ -109,6 +123,14 @@ priv fn SessionPicker.status(p: SessionPicker, s: SessionInfo) -> (str, Ink) {
         "running" => return ("● ${duration_text(s.work_ms)}", ACCENT),
         _ => {},
     }
+    let outcome: view str = s.outcome[0..s.outcome.len()]
+    match outcome {
+        "" => {},
+        "completed" => return ("✓ ${duration_text(s.work_ms)}", ACCENT),
+        "failed" => return ("Failed", .Ansi(1)),
+        "cancelled" => return ("Stopped", GREY),
+        _ => return ("Interrupted", AMBER),
+    }
     if s.queued > 0 { return ("${s.queued} queued", GREY) }
     if p.done.contains(s.id) { return ("✓ Done", ACCENT) }
     if s.id == p.current { return ("open", GREY) }
@@ -117,14 +139,17 @@ priv fn SessionPicker.status(p: SessionPicker, s: SessionInfo) -> (str, Ink) {
 
 priv fn SessionPicker.nothing(p: SessionPicker) -> str {
     if !p.loaded { return "Loading sessions…" }
+    if p.place.is_some() && p.query.len() == 0 { return "No delegates yet. Press n to start one." }
     if p.query.len() == 0 { return if p.all { "No saved sessions yet." } else { "No sessions in this folder. Press Tab for all folders." } }
     if p.waiting { return "Searching conversations…" }
-    "Nothing matches “${p.query}”.${if p.all { "" } else { " Press Tab to search all folders." }}"
+    "Nothing matches “${p.query}”.${if p.all || p.place.is_some() { "" } else { " Press Tab to search all folders." }}"
 }
 
 /// The folder and model, or the words a search found.
 priv fn SessionPicker.about(p: SessionPicker, s: SessionInfo) -> Text {
+    if p.place.is_some() { return styled(if s.note.len() > 0 { one_line(s.note) } else { s.model.clone() }, QUIET) }
     let t = Text {}
+    if s.delegates > 0 { t.push("${s.delegates} ${if s.delegates == 1 { "delegate" } else { "delegates" }} · ", Style { fg: ACCENT }) }
     if s.settled && p.query.len() > 0 { t.push("settled · ", QUIET) }
     if p.all {
         // The preview has the whole path.
@@ -151,44 +176,52 @@ priv fn marked_text(s: str) -> Text {
     t
 }
 
-priv fn SessionPicker.preview_rows(mut p: SessionPicker, width: u64, body: u64, diagrams: bool) -> Vec<Text> {
+priv fn SessionPicker.preview_rows(mut p: SessionPicker, width: u64, body: u64) -> Vec<Text> {
     let .Some(s) = p.selected() else { return [] }
-    let out: Vec<Text> = [styled(session_title(s), Style { attrs: BOLD })]
-    let where_ = root_label(s.root, p.home)
-    out.push(styled(if s.model.len() > 0 { "$where_ · ${s.provider}:${s.model}" } else { where_ }, QUIET))
-    out.push(Text {})
-    if s.id != p.look.id { return out }
-    if p.look.width != width {
-        p.look.width = width
-        p.look.rows = []
-        for b in p.look.blocks { p.look.rows.append_move(b.rows(width, diagrams)) }
-        while p.look.rows.len() > 0 && p.look.rows[p.look.rows.len() - 1].is_empty() { p.look.rows.truncate(p.look.rows.len() - 1) }
-        while p.look.rows.len() > 0 && p.look.rows[0].is_empty() { p.look.rows = p.look.rows.slice(1, p.look.rows.len()) }
-    }
-    if p.look.rows.len() == 0 { out.push(styled("No messages yet.", QUIET)) }
-    let room = body.saturating_sub(out.len())
-    let first = p.look.rows.len().saturating_sub(room)
-    for i in first..p.look.rows.len() { out.push(p.look.rows[i].clone()) }
+    let facts: Vec<str> = []
+    if s.role.len() > 0 { facts.push(s.role.clone()) }
+    if s.root.len() > 0 { facts.push(root_label(s.root, p.home)) }
+    if s.model.len() > 0 { facts.push("${s.provider}:${s.model}") }
+    let out: Vec<Text> = [styled(session_title(s), Style { attrs: BOLD }), styled(std.text.join(facts, " · "), QUIET), Text {}]
+    let below = body.saturating_sub(out.len())
+    // A turn is saved step by step, so the first one may have nothing yet.
+    if s.is_working() && p.look.is_empty() { out.push(styled("Working…", QUIET)) } else { out.append_move(p.look.view(s.id, width, below)) }
     out
 }
 
 priv fn SessionPicker.foot(p: SessionPicker, width: u64) -> Text {
     if p.opening { return styled(" Opening…", Style { fg: ACCENT }) }
+    if p.writing is .Some(w) { return styled(" Enter ${match w.0 { .Title => "save", .Prompt => "send", .Task => "start" }} · Esc cancel", QUIET) }
     if p.notice.len() > 0 { return styled(" ${p.notice}", Style { fg: AMBER }) }
-    if p.naming.is_some() { return styled(" Enter save · Esc cancel", QUIET) }
-    let other: str = if p.all { "this folder" } else { "all folders" }
-    let settled = match p.selected() { .Some(s) => s.settled, .None => false }
-    let keys: str = if p.typing {
-        "↑↓ move · Enter open · Tab $other · Esc ${if p.query.len() > 0 { "clear" } else { "back" }}"
-    } else {
-        "→ open · s ${if settled { "unsettle" } else { "settle" }} · p pin · r rename · n new · / search · Tab $other · Esc back"
-    }
-    let t = styled(" $keys", QUIET)
+    let t = styled(" ${p.key_help()}", QUIET)
     if p.shown.len() == 0 { return t }
     let count = "${p.cursor.index + 1} of ${p.shown.len()} "
     let used = t.width() + cells(count)
     if used < width { t.push("${spaces(width - used)}$count", QUIET) }
     t
+}
+
+priv fn SessionPicker.key_help(p: SessionPicker) -> str {
+    if p.typing { return "↑↓ move · Enter open · Esc ${if p.query.len() > 0 { "clear" } else { "back" }}" }
+    let keys: Vec<str> = []
+    if p.selected() is .Some(s) {
+        keys.push("→ open")
+        keys.push("m message")
+        if s.is_working() { keys.push("x stop") }
+        if p.split > 0 { keys.push("^U ^D scroll") }
+        if p.place.is_none() {
+            keys.push("d delegates")
+            keys.push(if s.settled { "s unsettle" } else { "s settle" })
+            keys.push("p pin")
+        }
+        keys.push("r rename")
+        keys.push("R new title")
+    }
+    keys.push("n new")
+    if p.place.is_some() { keys.push("← up") }
+    keys.push("/ search")
+    keys.push("Esc back")
+    std.text.join(keys, " · ")
 }
 
 pub fn age_text(seconds: u64) -> str {
@@ -200,12 +233,8 @@ pub fn age_text(seconds: u64) -> str {
 }
 
 /// For output that is not a terminal: one line each, the ID first.
-pub fn session_lines(list: Vec<SessionInfo>, home: str) -> Vec<Text> {
-    let table: Vec<Vec<str>> = []
-    for s in list { table.push([s.id.clone(), age_text(s.age_s), root_label(s.root, home), session_title(s)]) }
-    let cols = Columns.of(["Session", "Used", "Folder", "Title"], table, [0, 0, 0, 0])
-    let out: Vec<Text> = [plain(cols.header().trim_end())]
-    for row in table { out.push(plain(cols.row(row).trim_end())) }
-    out.push(plain("Open one with: byoke resume ID"))
-    out
+pub fn session_table(list: Vec<SessionInfo>, home: str) -> Block {
+    let rows: Vec<Vec<str>> = []
+    for s in list { rows.push([s.id.clone(), age_text(s.age_s), root_label(s.root, home), session_title(s)]) }
+    .Table { title: "Open one with: byoke resume ID", heads: ["Session", "Used", "Folder", "Title"], rows }
 }

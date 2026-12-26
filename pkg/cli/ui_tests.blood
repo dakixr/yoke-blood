@@ -242,7 +242,7 @@ test "an idle session names its summarizer, and /cold changes it for one prompt"
         write(mut u, "/cold", "enter", 11 * SECOND)
         let models: Vec<Model> = [Model { provider: "codex", id: "gpt", efforts: ["low"] }, Model { provider: "codex", id: "terra", efforts: ["low", "high"] }, Model { provider: "zai", id: "glm", efforts: ["low", "max"] }]
         u.on(.Models(models.clone()), 11 * SECOND)
-        assert screen(mut u, 11 * SECOND).contains(">*  codex")
+        assert screen(mut u, 11 * SECOND).contains("▌*  codex")
         keys(mut u, "down enter", 11 * SECOND)
         assert screen(mut u, 11 * SECOND).contains("Thinking effort for glm:")
         keys(mut u, "down enter", 11 * SECOND)
@@ -259,7 +259,7 @@ test "an idle session names its summarizer, and /cold changes it for one prompt"
         assert !screen(mut u, 12 * SECOND).contains("cache expired")
         write(mut u, "more", "enter", 12 * SECOND)
         let sent = Shared.with_mutex(fake, { mut f => f.take_requests() })
-        assert sent[1] == .Coordinate { command: "/cold", argument: "" }
+        assert sent[1] == .SetCold { to: "" }
         assert sent[2] == .Load(.Models) && sent[3] == .Load(.Models)
         assert sent[4] is .Submit { cold: .Some(c), .. } && c.label() == "zai:glm:max"
         assert sent[5] is .Submit { cold: .None, .. }
@@ -345,7 +345,7 @@ test "Esc Esc marks earlier messages in the conversation, and Enter goes back" {
         for i in 0..lines.len() { if lines[i].contains("answer one") { row = i } }
         u.mouse(.Click { row, col: 0 }, 5 * SECOND)
         assert screen(mut u, 6 * SECOND).contains("▌ answer one")
-        u.mouse(.WheelDown, 6 * SECOND)
+        u.mouse(.Wheel { up: false, col: 0 }, 6 * SECOND)
         assert screen(mut u, 7 * SECOND).contains("▌ second")
         keys(mut u, "enter", 7 * SECOND)
         let half = screen(mut u, 7 * SECOND + 100 * ms)
@@ -537,4 +537,76 @@ test "the sidebar opens with Left, changes sessions and keeps drafts apart" {
         assert u.mode == .Prompt && !u.done(SECOND) && u.editor.text() == "my draft"
     }
     Shared.release_mutex(move fake)
+}
+
+test "/delegates lists them, prompts, starts and stops them, and Left goes up" {
+    let fake = Shared.new_mutex(FakeState {})
+    provide { Backend.Fake(fake.share()), std.sys.Host } {
+        let u = started()
+        write(mut u, "/delegates", "enter", SECOND)
+        assert u.mode == .Sessions
+        let list: Vec<SessionInfo> = [
+            SessionInfo { id: "k1", title: "Check the parser", task: "t1", role: "review", state: "running", work_ms: 5000, note: "Read  src/a.py" },
+            SessionInfo { id: "k2", title: "Write docs", task: "t2", outcome: "completed", work_ms: 65000, note: "All written" },
+        ]
+        let above = Place { id: "top", title: "The top" }
+        u.on(.DelegatesOf { id: "s1", above: .Some(above), list: list.clone() }, SECOND)
+        let shown = wide(mut u)
+        assert shown.contains(" Delegates   Untitled session   1 working · 1 finished") && shown.contains(" ▌ Check the parser")
+        assert shown.contains("● 5s") && shown.contains("Read src/a.py") && shown.contains("✓ 1m05s") && shown.contains("│ review")
+        // Messages and new tasks are typed in the search row.
+        keys(mut u, "m h i enter n g o enter", SECOND)
+        // Stopping takes two presses in a row.
+        keys(mut u, "x j k x", SECOND)
+        assert wide(mut u).contains("Press x again to stop “Check the parser”")
+        keys(mut u, "x R enter", SECOND)
+        assert wide(mut u).contains("Opening")
+        let sent: Vec<Request> = []
+        for r in Shared.with_mutex(fake, { mut f => f.take_requests() }) { if !(r is .Load(_)) { sent.push(r.clone()) } }
+        assert sent == [
+            Request.PromptSession { id: "k1", text: "hi" }, Request.StartDelegate { of: "s1", task: "go" },
+            Request.StopSession { id: "k1", task: "t1", of: "s1" }, Request.ChangeSession { id: "k1", change: .NewTitle },
+            Request.OpenSession { id: "k1" },
+        ]
+        // In the delegate, Left shows the ones beside it, and Left again what is above.
+        let child = info()
+        child.id = "k1"
+        child.parent = .Some(Place { id: "s1", title: "Main" })
+        u.on(.Opened { session: child, messages: [], images: [], reason: .Resumed }, SECOND)
+        keys(mut u, "left", 5 * SECOND)
+        u.on(.DelegatesOf { id: "s1", above: .None, list: list.clone() }, 5 * SECOND)
+        assert wide(mut u).contains(" Delegates   Main") && wide(mut u).contains(" ▌ Check the parser")
+        keys(mut u, "left", 5 * SECOND)
+        u.on(.Preview { id: "k1", messages: [] }, 5 * SECOND)
+        let main = info()
+        main.title = "Main"
+        main.delegates = 1
+        u.on(.Sessions { search: "", all: true, list: [saved()[0].clone(), main], settled: 0 }, 5 * SECOND)
+        assert wide(mut u).contains(" ▌ Main") && wide(mut u).contains("1 delegate · w")
+        keys(mut u, "d", 5 * SECOND)
+        assert wide(mut u).contains(" Delegates   Main")
+    }
+    Shared.release_mutex(move fake)
+}
+
+priv fn said(n: u64) -> Vec<Message> {
+    let list: Vec<Message> = []
+    for i in 0..n { list.push(Message { id: "$i", kind: .Assistant, text: "line $i" }) }
+    list
+}
+
+test "the preview scrolls and keeps its place" {
+    let v = Preview {}
+    v.set("a", said(20))
+    assert v.lacks("b") && !v.lacks("a")
+    let last = v.view("a", 40, 5)
+    assert last[4].string() == "line 19"
+    v.scroll(true, 6)
+    let up = v.view("a", 40, 5).map({ r => r.string() })
+    v.set("a", said(22))
+    assert v.view("a", 40, 5).map({ r => r.string() }) == up
+    v.scroll(false, 1000)
+    assert v.view("a", 40, 5)[4].string() == "line 21"
+    v.scroll(true, 1000)
+    assert v.view("a", 40, 5)[0].string().contains("line 0") && v.view("b", 40, 5).len() == 0
 }

@@ -50,3 +50,52 @@ priv fn reload_tasks(mut s: Session) needs { Socket,std.sys.Clock } fails { Erro
         s.out.push(.Delegates(list))
     }
 }
+
+priv fn one_of(s: str,all: Vec<str>) -> bool { all.contains(s) }
+
+priv const DELEGATES_MAX: u64 = 100
+
+/// Every delegate of a session, as rows of the sidebar.
+priv fn delegates_of(s: Session,of: str) -> cli.Event needs { Socket,std.sys.Clock } fails { Error } {
+    let page = get_data(s.ep,"/session/${escape(of)}/task?view=panel&status=all&limit=$DELEGATES_MAX")?
+    let active = get_data(s.ep,"/session/active")?
+    let now = std.sys.Clock.wall().ns
+    let working: Vec<cli.SessionInfo> = []
+    let ended: Vec<cli.SessionInfo> = []
+    for v in rows(get(page,"tasks")) {
+        let model = get(v,"model")
+        let info = cli.SessionInfo { id: field(v,"childSessionID"), title: field(v,"title"), provider: field(model,"provider"), model: field(model,"model"),
+            effort: field(model,"reasoningEffort"), task: field(v,"taskID"), role: field(v,"role") }
+        let started = since(field(v,"startedAt"),now)
+        if field(v,"status") == "running" {
+            let step = get(v,"step")
+            info.state = if yoke.flag(v,"hasPendingQuestion") || yoke.flag(v,"hasPendingPermission") { "waiting_input" } else { "running" }
+            info.work_ms = started
+            info.note = if field(v,"workState") == "waiting_for_children" { "Waiting for its own delegates" } else if field(step,"name") != "" {
+                let view_ = cli.tool_view(field(step,"name"),field(step,"arguments"))
+                "${view_.name} ${view_.target}"
+            } else { field(v,"progress") }
+            working.push(info)
+        } else {
+            info.outcome = field(v,"status")
+            info.work_ms = started.saturating_sub(since(field(v,"completedAt"),now))
+            info.note = field(v,"summary")
+            // Someone may have prompted it since. That is no longer the parent's task.
+            let runtime = get(active,info.id)
+            if one_of(field(runtime,"state"),["running","waiting_input","stopping"]) {
+                info.state = field(runtime,"state")
+                info.work_ms = since(field(runtime,"startedAt"),now)
+                info.note = field(runtime,"activity")
+                info.task = ""
+                info.outcome = ""
+                working.push(info)
+                continue
+            }
+            ended.push(info)
+        }
+    }
+    working.append_move(ended)
+    let up = get(page,"parent")
+    let above: Option<cli.Place> = if field(up,"parentSessionID") != "" { .Some(cli.Place { id: field(up,"parentSessionID"), title: field(up,"parentSessionTitle") }) } else { .None }
+    .DelegatesOf { id: of.clone(), above, list: working }
+}

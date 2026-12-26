@@ -9,8 +9,8 @@ pub enum Signal {
     CursorAt { row: u64 },
 }
 
-/// `row` and `col` count from 0. The wheel has no button.
-@derive(Copy, Eq) pub enum Mouse { Click { row: u64, col: u64 }, WheelUp, WheelDown }
+/// `row` and `col` count from 0.
+@derive(Copy, Eq) pub enum Mouse { Click { row: u64, col: u64 }, Wheel { up: bool, col: u64 } }
 
 priv const PASTE_OPEN: str = "\x1b[200~"
 priv const PASTE_CLOSE: str = "\x1b[201~"
@@ -164,7 +164,7 @@ priv fn cursor_row(b: [u8]) -> Option<u64> {
 
 priv fn mouse_of(kind: u8, button: u8, row: u64, col: u64) -> Option<Mouse> {
     if kind == terminal.MOUSE_PRESS && button == 0 { return .Some(.Click { row, col }) }
-    if kind == terminal.MOUSE_SCROLL_UP { return .Some(.WheelUp) }
-    if kind == terminal.MOUSE_SCROLL_DOWN { return .Some(.WheelDown) }
+    if kind == terminal.MOUSE_SCROLL_UP { return .Some(.Wheel { up: true, col }) }
+    if kind == terminal.MOUSE_SCROLL_DOWN { return .Some(.Wheel { up: false, col }) }
     .None
 }

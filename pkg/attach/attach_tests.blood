@@ -46,8 +46,8 @@ test "provider warnings include the affected model and retry timing" {
 
 test "usage distinguishes the delegate subtotal and unknown prices" {
     let report = json(r#"{"session":{"requests":1,"totalTokens":7,"estimatedCostUSD":null,"unknownCostRequests":1},"subtree":{"requests":2,"totalTokens":20,"estimatedCostUSD":0.001,"unknownCostRequests":1},"sessions":[{},{}],"models":[{"provider":"custom","model":"small","requests":1,"unknownCostRequests":1}]}"#)
-    let lines = usage_text(report).split("\n")
-    assert lines.len()==3 && lines[0].contains("7 total") && !lines[0].contains("USD")
-    assert lines[1].contains("With delegates") && lines[1].contains("0.001000") && lines[1].contains("1 unpriced")
-    assert lines[2].starts_with("custom:small")
+    let .Table { title, rows: lines, .. } = usage_table(report) else { fail invalid() }
+    assert lines.len()==3 && lines[0][5]=="7" && lines[0][6]=="-"
+    assert lines[1][0]=="With delegates" && lines[1][6]=="$$0.0010+" && title.contains("no known price")
+    assert lines[2][0]=="custom:small"
 }

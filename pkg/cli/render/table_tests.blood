@@ -1,0 +1,28 @@
+namespace cli
+
+priv fn table_lines(source: str, width: u64) -> Vec<str> {
+    let rows = markdown_rows(source, width, false)
+    for r in rows { assert r.width() <= width }
+    rows.map({ r => r.string().trim_end().clone() })
+}
+
+test "a table is a box with numbers on the right" {
+    let rows = table_lines("| Name | Cost |\n|---|---|\n| `a` | 9 |\n| **long name** | 1,200 |", 60)
+    assert std.text.join(rows, "\n") == "\n╭───────────┬───────╮\n│ Name      │  Cost │\n├───────────┼───────┤\n│ a         │     9 │\n│ long name │ 1,200 │\n╰───────────┴───────╯"
+}
+
+test "a narrow table wraps between words, with lines between its rows" {
+    let rows = table_lines("| Step | About |\n|:-:|---|\n| 1 | reads the file and checks it |\n| 2 | writes |", 30)
+    assert std.text.join(rows, "\n") == "\n╭──────┬─────────────────────╮\n│ Step │ About               │\n├──────┼─────────────────────┤\n│  1   │ reads the file and  │\n│      │ checks it           │\n├──────┼─────────────────────┤\n│  2   │ writes              │\n╰──────┴─────────────────────╯"
+}
+
+test "a table that cannot fit becomes cards" {
+    let rows = table_lines("| Setting | Default | Meaning |\n|---|---|---|\n| timeout | 30s | how long it waits |\n| retries |  | how often |", 26)
+    assert std.text.join(rows, "\n") == "\nSetting  timeout\nDefault  30s\nMeaning  how long it waits\n──────────────────────────\nSetting  retries\nMeaning  how often"
+    for w in 1..40u64 { let _ = markdown_rows("| A | 日本語 | |\n|---|---|---|\n| x | y | |\n| | | |", w, false) }
+}
+
+test "amounts are numbers with a sign or a short unit" {
+    for x in ["12", "-1,200.5", "$$3", "40%", "1.2k", "30 ms", "~5"] { assert is_amount(x) }
+    for x in ["", "a1", "1 to 2", "2026-01-02", "3 files changed", "v2", "-"] { assert !is_amount(x) }
+}

@@ -137,14 +137,8 @@ priv fn query(s: Session,q: cli.Query) -> cli.Event needs { Socket, std.sys.Cloc
             }
             .Processes(list)
         },
-        .AgentRuns => {
-            let list: Vec<cli.AgentRun> = []
-            for v in rows(get_data(s.ep,"/agent-run?sessionID=$id")?) {
-                list.push(cli.AgentRun { agent: field(v,"agentId"), name: field(v,"name"), model: field(v,"model"), status: field(v,"status"),
-                    observation: field(v,"observation"), last_tool: field(v,"lastToolName"), started: field(v,"startedAt"), tools: yoke.opt_u64(get(v,"typedUsage"),"toolUses") })
-            }
-            .AgentRuns(list)
-        },
+        .Usage => usage_table(get_data(s.ep,"${s.base}/usage")?),
+        .Delegates { of } => delegates_of(s,of)?,
         .Sessions { search, all } => sessions(s,search,all)?,
         .Preview { id } => {
             let t = Transcript {}
@@ -159,7 +153,7 @@ priv fn query(s: Session,q: cli.Query) -> cli.Event needs { Socket, std.sys.Cloc
     }
 }
 
-priv const PREVIEW_MESSAGES: u64 = 30
+priv const PREVIEW_MESSAGES: u64 = 100
 /// The latest ones. A search reaches the rest.
 priv const SESSIONS_MAX: u64 = 200
 
@@ -185,6 +179,7 @@ priv fn sessions(s: Session,search: str,all: bool) -> cli.Event needs { Socket, 
         info.settled = field(v,"archivedAt") != ""
         info.age_s = since(if info.settled { field(v,"archivedAt") } else if field(time,"lastUserMessage") != "" { field(time,"lastUserMessage") } else { field(time,"created") },now)/1000
         info.queued = number(get(v,"queue"),"total")
+        info.delegates = number(v,"activeDelegates")
         let runtime = get(active,info.id)
         let state = field(runtime,"state")
         if state == "running" { info.work_ms = since(field(runtime,"startedAt"),now) }

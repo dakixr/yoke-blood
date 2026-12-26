@@ -94,11 +94,11 @@ pub fn Rewinder.point(mut r: Rewinder, m: Mouse, now: u64) -> RewindAnswer {
                 choose(mut r, i)
             }
         },
-        .WheelUp | .WheelDown => {
+        .Wheel { up, .. } => {
             // One notch arrives as several events.
             if now < r.wheeled + WHEEL_NS { return .Open }
             r.wheeled = now
-            choose(mut r, if m == .WheelUp { r.at.saturating_sub(1) } else { r.at + 1 })
+            choose(mut r, if up { r.at.saturating_sub(1) } else { r.at + 1 })
         },
     }
     .Open

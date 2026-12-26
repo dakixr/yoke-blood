@@ -10,7 +10,7 @@ test "commands, skills and image paths complete" {
         std.sys.Fs.make_dir_all("/w/pics")?
         std.sys.write_text("/w/a.png", "")?
         std.sys.write_text("/w/a.txt", "")?
-        assert labels("/t") == ["/tasks", "/task <task-id>", "/title <new-title>", "/tree", "/tools"]
+        assert labels("/t") == ["/title <new-title>", "/tree", "/tools"]
         assert labels("/title") == []
         assert labels("/title x") == []
         assert labels("use $$") == ["$$demo", "$$review"]

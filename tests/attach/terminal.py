@@ -142,29 +142,93 @@ def run(binary):
                 term.close()
 
 
+TABLE = "| Step | What it does | Cost |\n|---|---|---|\n| parse | reads one line at a time and keeps the state between calls | 12 |\n| check | compares lengths | 1,200 |"
+
+
 def delegates(binary):
-    replies = [{"calls": [["command_exec", {"cmd": "sleep 4"}]]}, {"text": "child done"}, {"text": "parent done"}]
+    """`/delegates`: starting, reading, prompting, opening and stopping them."""
+    replies = [{"calls": [["command_exec", {"cmd": "sleep 4"}]]}, {"text": f"child done\n\n{TABLE}"},
+               {"text": "a further answer"}, {"calls": [["command_exec", {"cmd": "sleep 60"}]]}, {"text": "unused"}]
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp) / "home"
         with start(binary, home, replies=replies) as (_, rec):
             call(rec, "session", dict(id="root", title="Root", location=dict(directory=tmp), startup=True))
             env = dict(os.environ, HOME=str(home), TERM="xterm-256color", OPENCODE_API_KEY="test-key", YOKE_OPENCODE_GO_BASE_URL=rec["fake_url"])
-            term = Term([str(Path(binary).resolve()), "resume", "root"], 100, 30, env=env, cwd=tmp)
+            term = Term([str(Path(binary).resolve()), "resume", "root"], 120, 30, env=env, cwd=tmp)
             text = lambda: "\n".join(term.lines())
+            tasks = lambda: call(rec, "session/root/task?view=panel&status=all")[1]["data"]["tasks"]
+
+            def until(what, seconds=8):
+                assert term.until(what, seconds), f"no {what!r} in\n{text()}"
+
+            def eventually(check, seconds=6):
+                end = time.monotonic() + seconds
+                while not check() and time.monotonic() < end:
+                    term.run(0.05)
+                assert check(), text()
+
+            def shot(name):
+                if folder := os.environ.get("UI_TEXT"):
+                    Path(folder, name).write_text(text())
+
             try:
-                assert term.until("deepseek"), text()
-                term.send("/delegate Check the parser" + key("enter"))
-                assert term.until("↳ Check the parser"), text()
-                assert term.until("Command Exec sleep 4", 5), text()
+                until("deepseek")
+                term.send("/delegates" + key("enter"))
+                until("No delegates yet")
+                term.send("n")
+                until("New delegate ›")
+                term.send("Check the parser" + key("enter"))
+                until("▌ Check the parser")
+                until("Command Exec sleep 4")
+                until("1 working")
+                shot("working.txt")
+                term.send(key("esc"))
+                # The rows above the prompt still show it.
+                until("↳ Check the parser")
                 term.send(key("down"))
-                assert term.until("› Check the parser"), text()
+                until("› Check the parser")
                 term.send(key("enter"))
-                assert term.until("Delegated task from root"), text()
-                assert term.until("child done"), text()
-                term.send("/parent" + key("enter"))
+                until("Delegated task from root")
+                until("│ check │ compares lengths")
+                until("╰───────┴")
+                shot("table.txt")
+
+                # Left shows the delegate among the others. It answers another prompt without being opened.
+                term.send(key("left"))
+                until("Delegates   Root")
+                until("✓ ")
+                term.send("j" + "k")
+                child = tasks()[0]["childSessionID"]
+                term.send(key("left"))
+                until("▌ Root")
+                term.send("d")
+                until("Delegates   Root")
+                until("▌ Check the parser")
+                term.send("R")
+                eventually(lambda: call(rec, f"session/{child}")[1]["data"]["title"] == "Fix the notes")
+                until("▌ Fix the notes")
+                term.send(key("left"))
+                until("▌ Root")
+                term.send(key("enter"))
+                until("deepseek")
+                eventually(lambda: "All folders" not in text())
+                term.send("/delegates" + key("enter"))
+                until("▌ Fix the notes")
+                term.send("mGo on" + key("enter"))
+                until("a further answer")
+                shot("read.txt")
+
+                # Stopping one that works.
+                eventually(lambda: "● " not in text())
                 term.run(1)
-                assert not any("↳ Check the parser" in row for row in term.lines()[-6:]), text()
-                print("delegate rows and opening one passed in the terminal")
+                term.send("nSleep long" + key("enter"))
+                until("sleep 60", 12)
+                term.send("gx")
+                until("Press x again")
+                term.send("x")
+                eventually(lambda: any(t["status"] == "cancelled" for t in tasks()))
+                until("Stopped")
+                print("delegates passed in the terminal")
             finally:
                 term.close()
 

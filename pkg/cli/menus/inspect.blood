@@ -181,60 +181,8 @@ priv fn grouped(n: u64) -> str {
 }
 
 /// The table basic mode prints for `/ps`.
-pub fn process_table(processes: Vec<Process>) -> Vec<Text> {
+pub fn process_table(processes: Vec<Process>) -> Block {
     let rows: Vec<Vec<str>> = []
     for p in processes { rows.push(["${p.session}", process_name(p.status), "${p.pid}", seconds_text(p.elapsed_ms), visible(one_line(p.command))]) }
-    table_rows("Command Processes", ["ID", "Status", "PID", "Elapsed", "Command"], rows)
-}
-
-pub fn agent_table(runs: Vec<AgentRun>) -> Vec<Text> {
-    let latest: Vec<AgentRun> = []
-    for r in runs {
-        let at = latest.len()
-        for i in 0..latest.len() { if latest[i].agent == r.agent { at = i } }
-        if at == latest.len() { latest.push(r.clone()) } else if r.started > latest[at].started { latest[at] = r.clone() }
-    }
-    latest.sort_by({ a, b => b.started.cmp(a.started) })
-    let live: u64 = 0
-    let rows: Vec<Vec<str>> = []
-    for r in latest {
-        if r.status == "running" && r.observation == "live" { live += 1 }
-        rows.push([
-            or_dash(r.name), or_dash(r.agent), or_dash(r.model), run_status(r), or_dash(r.last_tool),
-            match r.tools { .Some(n) => "$n", .None => "-" },
-        ])
-    }
-    let out: Vec<Text> = [plain("SDK agents: $live running, ${latest.len()} total. Latest run per agent.")]
-    out.append_move(table_rows("", ["Agent", "ID", "Model", "Status", "Last tool", "Tools"], rows))
-    out
-}
-
-priv fn or_dash(s: str) -> str { if s.len() == 0 { "-" } else { visible(shorten(s, 163)) } }
-
-priv fn run_status(r: AgentRun) -> str {
-    let odd = r.observation == "stale" || r.observation == "lost"
-    if r.status == "running" && r.observation != "live" { return if odd { r.observation.clone() } else { "unobserved" } }
-    if !one_of(["running", "completed", "failed", "cancelled", "interrupted"], r.status) { return "unknown" }
-    if odd { "${r.status} / ${r.observation}" } else { r.status.clone() }
-}
-
-/// A table without lines, as Rich draws one with no box.
-priv fn table_rows(title: str, heads: Vec<str>, rows: Vec<Vec<str>>) -> Vec<Text> {
-    let widths: Vec<u64> = []
-    for i in 0..heads.len() {
-        let w = cells(heads[i])
-        for r in rows { w = std.num.max(w, cells(r[i])) }
-        widths.push(w)
-    }
-    let out: Vec<Text> = []
-    if title.len() > 0 { out.push(styled(title, Style { attrs: ITALIC })) }
-    let head = Text {}
-    for i in 0..heads.len() { head.push(pad(heads[i], widths[i] + 2), Style { attrs: BOLD }) }
-    out.push(head)
-    for r in rows {
-        let line = Text {}
-        for i in 0..heads.len() { line.push(pad(r[i], widths[i] + 2)) }
-        out.push(line)
-    }
-    out
+    .Table { title: "Command processes", heads: ["ID", "Status", "PID", "Elapsed", "Command"], rows }
 }

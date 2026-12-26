@@ -1,22 +1,18 @@
 namespace attach
 
-priv fn usage_line(label: str, t: std.json.Value) -> str {
-    let line = "$label · ${number(t,"requests")} requests · ${number(t,"inputTokens")} in (${number(t,"cachedInputTokens")} cached, ${number(t,"cacheWriteTokens")} written) · ${number(t,"outputTokens")} out · ${number(t,"totalTokens")} total"
-    if get(t,"estimatedCostUSD").as_f64() is .Some(cost) {
-        line.push(" · est. USD ${std.text.fmt_f64_fixed_ties_even(cost,6)}")
-    }
+priv fn usage_row(label: str, t: std.json.Value) -> Vec<str> {
+    let cost: str = match get(t,"estimatedCostUSD").as_f64() { .Some(usd) => "$$${std.text.fmt_f64_fixed_ties_even(usd,4)}", .None => "-" }
     let unknown = number(t,"unknownCostRequests")
-    if unknown>0 { line.push(" · $unknown unpriced") }
-    line
+    if unknown>0 && cost != "-" { cost.push("+") }
+    [label.clone(),"${number(t,"requests")}",cli.count_text(number(t,"inputTokens")),cli.count_text(number(t,"cachedInputTokens")),
+        cli.count_text(number(t,"outputTokens")),cli.count_text(number(t,"totalTokens")),cost]
 }
 
-priv fn usage_text(report: std.json.Value) -> str {
-    let lines: Vec<str> = [usage_line("Session",get(report,"session"))]
-    if rows(get(report,"sessions")).len()>1 {
-        lines.push(usage_line("With delegates",get(report,"subtree")))
-    }
-    for m in rows(get(report,"models")) {
-        lines.push(usage_line("${field(m,"provider")}:${field(m,"model")}",m))
-    }
-    std.text.join(lines,"\n")
+/// The session first, then it with its delegates, then each model.
+priv fn usage_table(report: std.json.Value) -> cli.Event {
+    let list: Vec<Vec<str>> = [usage_row("This session",get(report,"session"))]
+    if rows(get(report,"sessions")).len()>1 { list.push(usage_row("With delegates",get(report,"subtree"))) }
+    for m in rows(get(report,"models")) { list.push(usage_row("${field(m,"provider")}:${field(m,"model")}",m)) }
+    let partly = list.any({ r => r[6].ends_with("+") })
+    .Table { title: if partly { "Token use and estimated cost. + leaves out requests with no known price." } else { "Token use and estimated cost" }, heads: ["","Requests","Input","Cached","Output","Total","Cost"], rows: list }
 }

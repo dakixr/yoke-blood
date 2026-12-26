@@ -32,7 +32,7 @@ priv fn mode_frame(mut u: Ui, width: u64, height: u64, room: u64, now: u64) -> F
         .Queue => full_frame(u.queue.view(width, height), height),
         .Rewind => full_frame(u.rewind.view(width, height, now, u.setup.diagrams), height),
         .Sessions => {
-            let f = full_frame(u.sessions.view(width, height, u.setup.diagrams), height)
+            let f = full_frame(u.sessions.view(width, height), height)
             f.cursor = u.sessions.caret(width)
             f
         },

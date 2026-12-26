@@ -87,7 +87,7 @@ priv fn on_answer(mut u: Ui, e: Event, now: u64) needs { Backend } {
         .Processes(list) => {
             if asked(mut u, .Processes) {
                 if u.setup.basic {
-                    if list.len() == 0 { u.note("No command processes yet.") } else { u.say(.Rows(process_table(list))) }
+                    if list.len() == 0 { u.note("No command processes yet.") } else { u.say(process_table(list)) }
                     return
                 }
                 u.panes = Panes { kind: .Processes }
@@ -95,16 +95,17 @@ priv fn on_answer(mut u: Ui, e: Event, now: u64) needs { Backend } {
             }
             if u.mode == .Panes && u.panes.kind == .Processes { u.panes.refresh(process_items(list)) }
         },
-        .AgentRuns(runs) => {
-            if !asked(mut u, .Agents) { return }
-            if runs.len() == 0 { u.note("No SDK agent runs yet.") } else { u.say(.Rows(agent_table(runs))) }
-        },
+        .Table { title, heads, rows } => u.say(.Table { title: title.clone(), heads: heads.clone(), rows: rows.clone() }),
         .SkillActivated { name } => {
             show_briefly(mut u, "Activated skill: $name", now)
             let rest = std.mem.replace(mut u.after_skill, "")
             if rest.len() > 0 { u.submit(rest, false, now) }
         },
         .Sessions { search, all, list, settled } => on_sessions(mut u, search, all, list, settled),
+        .DelegatesOf { id, above, list } => {
+            u.sessions.receive_delegates(id, above, list)
+            if u.mode == .Sessions { ask_sessions(mut u) }
+        },
         .Preview { id, messages } => {
             u.sessions.receive_preview(id, messages)
             if u.mode == .Sessions { ask_sessions(mut u) }
@@ -150,7 +151,7 @@ priv fn on_servers(mut u: Ui, list: Vec<McpServer>) {
 priv fn on_sessions(mut u: Ui, search: str, all: bool, list: Vec<SessionInfo>, settled: u64) needs { Backend } {
     if u.setup.basic {
         let open = list.filter({ s => search.len() > 0 || !s.settled })
-        u.say(.Rows(if open.len() == 0 { [error_line("No sessions found.")] } else { session_lines(open, u.setup.home) }))
+        u.say(if open.len() == 0 { .Rows([error_line("No sessions found.")]) } else { session_table(open, u.setup.home) })
         if !u.open { u.closing = .Now }
         return
     }
@@ -168,7 +169,8 @@ priv fn on_sessions(mut u: Ui, search: str, all: bool, list: Vec<SessionInfo>, s
 priv fn on_done(mut u: Ui, r: Request) needs { Backend } {
     match r {
         .SelectTools { .. } => u.note(u.tool_note.clone()),
-        .ChangeSession { .. } => { if u.mode == .Sessions { u.refresh_sessions() } },
+        .ChangeSession { .. } | .PromptSession { .. } | .StartDelegate { .. } | .StopSession { .. } => { if u.mode == .Sessions { u.sessions.finish(r)
+            u.refresh_sessions() } },
         .SetMcpServer { server, scope, enabled } => {
             u.note("MCP server $server ${if enabled { "enabled" } else { "disabled" }} for ${scope_name(scope)}.")
             u.load(.Mcp { open: "" }, .Mcp { tools: false })
@@ -205,10 +207,10 @@ priv fn on_failed(mut u: Ui, r: Request, text: str, now: u64) needs { Backend } 
             if !u.open { u.closing = .Now }
         },
         .Load(.Files) => {},
-        .Load(.Sessions { .. }) if u.mode == .Sessions => u.sessions.fail(text),
+        .Load(.Sessions { .. }) | .Load(.Delegates { .. }) if u.mode == .Sessions => u.sessions.fail(text),
         .Load(.Preview { id }) => u.sessions.receive_preview(id, []),
         .NewSession { .. } if u.mode == .Sessions => u.sessions.fail(text),
-        .ChangeSession { .. } if u.mode == .Sessions => {
+        .ChangeSession { .. } | .PromptSession { .. } | .StartDelegate { .. } | .StopSession { .. } if u.mode == .Sessions => {
             u.sessions.fail(text)
             u.refresh_sessions()
         },

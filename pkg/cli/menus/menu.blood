@@ -69,24 +69,24 @@ pub fn Menu.press(mut m: Menu, p: Press, height: u64) -> MenuAnswer {
 
 pub fn Menu.view(mut m: Menu, width: u64, height: u64) -> Vec<Text> {
     let room = std.num.max(width, 20)
-    let above: Vec<str> = [fit_line(m.title, room)]
-    if m.subtitle.len() > 0 { for l in lines_of(m.subtitle) { above.push(fit_middle(l, room)) } }
+    let out: Vec<Text> = [styled(fit_line(m.title, room), HEADS)]
+    if m.subtitle.len() > 0 { for l in lines_of(m.subtitle) { out.push(styled(fit_middle(l, room), Style { fg: GREY })) } }
     if m.header.len() > 0 {
-        above.push(fit_middle(m.header, room))
-        above.push(fit_middle("-".repeat(cells(m.header)), room))
-    }
-    let out = above.map({ l => plain(l) })
-    out.push(Text {})
-    let body = std.num.max(std.num.max(height, 6).saturating_sub(above.len() + 3), 1)
+        out.push(Text {})
+        out.push(styled(fit_middle(m.header, room), Style { attrs: BOLD }))
+        out.push(styled("─".repeat(room), LINES))
+    } else { out.push(Text {}) }
+    let above = out.len()
+    let body = std.num.max(std.num.max(height, 6).saturating_sub(above + 2), 1)
     let (from, to) = m.cursor.window(m.rows.len(), body)
     for i in from..to {
         let current = i == m.cursor.index
         let text: str = if current && m.rows[i].selected.len() > 0 { m.rows[i].selected.clone() } else { m.rows[i].text.clone() }
         if m.many { text = "${if m.marked[i] { "[x]" } else { "[ ]" }}$text" }
-        out.push(styled(fit_line(text, room), if current { Style { attrs: REVERSE } } else { PLAIN }))
+        out.push(styled(fit_line(text, room), if current { Style { fg: ACCENT, attrs: BOLD } } else { PLAIN }))
     }
     out.push(Text {})
-    out.push(plain(fit_line("Showing ${from + 1}-$to of ${m.rows.len()}. ${m.footer}", room)))
+    out.push(styled(fit_line("Showing ${from + 1}-$to of ${m.rows.len()}. ${m.footer}", room), Style { fg: GREY }))
     out
 }
 

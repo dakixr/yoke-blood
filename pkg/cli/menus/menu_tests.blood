@@ -13,8 +13,8 @@ priv fn sample() -> Menu {
 test "the model table lines up" {
     let m = sample()
     let rows = m.view(80, 24).map({ r => r.string().trim_end() })
-    assert rows[2] == "    Provider  Model  Context  Thinking"
-    assert rows[5] == ">   codex     gpt     400000  low, high"
+    assert rows[3] == "    Provider  Model  Context  Thinking"
+    assert rows[5] == "▌   codex     gpt       400k  low, high"
     assert rows[6] == " *  zai       glm-5      200"
     assert rows[8].starts_with("Showing 1-2 of 2. Use Up/Down")
     let _ = m.press(key("down"), 24)

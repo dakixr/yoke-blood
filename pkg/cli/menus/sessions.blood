@@ -1,5 +1,8 @@
-/// The saved sessions, as a sidebar on the terminal's other screen: to switch between them, settle,
-/// pin, rename or start one. `byoke resume` starts with it.
+/// The saved sessions, as a sidebar on the terminal's other screen: to switch between them, read
+/// them, prompt them, settle, pin, rename or start one. `byoke resume` starts with it.
+///
+/// `d` goes from a session into its delegates and Left back up, so `/delegates` is the same list
+/// one level down.
 ///
 /// Typing filters at once by title and folder, and the backend adds the sessions that say it
 /// somewhere in the conversation. `sessions_view` draws it.
@@ -7,6 +10,7 @@ namespace cli
 
 /// Shorter searches would match nearly everything.
 priv const SEARCH_MIN: u64 = 2
+priv const MAKING_TITLE: str = "Writing a new title…"
 
 pub enum SessionEntry {
     One(SessionInfo),
@@ -14,15 +18,11 @@ pub enum SessionEntry {
     Shelf,
 }
 
-/// The end of the selected conversation.
-priv struct Look {
-    priv id: str = ""
-    priv blocks: Vec<Block> = []
-    priv rows: Vec<Text> = []
-    priv width: u64 = 0
-    /// Shown until a newer copy arrives.
-    priv old: bool = false
-}
+/// A session whose delegates are listed instead of all sessions.
+@derive(Eq, Show) pub struct Place { id: str, title: str }
+
+/// Text being typed in the search row, and what it is for.
+@derive(Copy, Eq) priv enum Typing { Title, Prompt, Task }
 
 pub struct SessionPicker {
     priv home: str = ""
@@ -33,8 +33,14 @@ pub struct SessionPicker {
     /// Every folder, or the one of the open session.
     priv all: bool = true
     priv query: str = ""
-    /// The title being typed.
-    priv naming: Option<str> = .None
+    priv writing: Option<(Typing, str)> = .None
+    priv place: Option<Place> = .None
+    /// The session above `place`, when that is a delegate itself.
+    priv above: Option<Place> = .None
+    /// Selected as soon as the list has it.
+    priv follow: str = ""
+    /// Asked to stop once. The same key again does it.
+    priv stopping: str = ""
     priv recent: Vec<SessionInfo> = []
     priv settled: u64 = 0
     priv unfolded: bool = false
@@ -51,24 +57,27 @@ pub struct SessionPicker {
     /// Seen working, and finished since without being opened.
     priv worked: Vec<str> = []
     priv done: Vec<str> = []
-    priv look: Look = Look {}
+    priv look: Preview = Preview {}
     /// Whether there was room to show it, and where the list ended then.
     priv split: u64 = 0
     priv from: u64 = 0
     priv wheeled: u64 = 0
 }
 
-pub enum SessionAnswer { Open, Closed, Picked(str), New { directory: str }, Change { id: str, change: SessionChange } }
+pub enum SessionAnswer { Open, Closed, Picked(str), New { directory: str }, Send(Request) }
 
 /// Opens it, with what it showed last until the backend answers.
-pub fn SessionPicker.open(mut p: SessionPicker, search: str, home: str, current: str) {
+pub fn SessionPicker.open(mut p: SessionPicker, search: str, home: str, current: str, place: Option<Place> = .None) {
     // The open session may be in another folder now.
-    if !p.all { p.show_folders(false) }
+    if place != p.place || !p.all { p.go(place, p.all) }
     p.home = home.clone()
     p.current = current.clone()
+    p.follow = current.clone()
+    p.look.expire()
     p.typing = false
     p.query = search.clone()
-    p.naming = .None
+    p.writing = .None
+    p.stopping = ""
     p.opening = false
     p.notice = ""
     p.stale = true
@@ -83,11 +92,11 @@ pub fn SessionPicker.request(mut p: SessionPicker) -> Option<Query> {
     let out: Option<Query> = .None
     if !p.loaded || p.stale {
         p.stale = false
-        out = .Some(.Sessions { search: "", all: p.all })
-    } else if p.query.len() >= SEARCH_MIN && p.query != p.found_for {
+        out = match p.place { .Some(at) => .Some(.Delegates { of: at.id.clone() }), .None => .Some(.Sessions { search: "", all: p.all }) }
+    } else if p.place.is_none() && p.query.len() >= SEARCH_MIN && p.query != p.found_for {
         out = .Some(.Sessions { search: p.query.clone(), all: p.all })
     } else if p.split > 0 && p.selected() is .Some(s) {
-        if s.id != p.look.id || p.look.old { out = .Some(.Preview { id: s.id.clone() }) }
+        if p.look.lacks(s.id) { out = .Some(.Preview { id: s.id.clone() }) }
     }
     p.waiting = out.is_some()
     out
@@ -98,7 +107,7 @@ pub fn SessionPicker.refresh(mut p: SessionPicker) { if !p.waiting { p.stale = t
 
 pub fn SessionPicker.receive(mut p: SessionPicker, search: str, all: bool, list: Vec<SessionInfo>, settled: u64) {
     p.waiting = false
-    if all != p.all { return }
+    if all != p.all || p.place.is_some() { return }
     if search.len() > 0 {
         p.found = list.clone()
         p.found_for = search.clone()
@@ -106,15 +115,33 @@ pub fn SessionPicker.receive(mut p: SessionPicker, search: str, all: bool, list:
         p.loaded = true
         p.recent = list.clone()
         p.settled = settled
-        p.look.old = true
         p.notice_work()
     }
     p.filter("")
 }
 
+pub fn SessionPicker.receive_delegates(mut p: SessionPicker, of: str, above: Option<Place>, list: Vec<SessionInfo>) {
+    p.waiting = false
+    if p.place is .Some(at) { if at.id != of { return } } else { return }
+    p.loaded = true
+    p.above = above.clone()
+    p.recent = list.clone()
+    p.notice_work()
+    p.filter("")
+}
+
 pub fn SessionPicker.receive_preview(mut p: SessionPicker, id: str, messages: Vec<Message>) {
     p.waiting = false
-    p.look = Look { id: id.clone(), blocks: history_blocks(messages) }
+    p.look.set(id, messages)
+}
+
+/// What was asked for is done.
+pub fn SessionPicker.finish(mut p: SessionPicker, r: Request) {
+    match r {
+        .ChangeSession { change: .NewTitle, .. } => { if p.notice == MAKING_TITLE { p.notice = "" } },
+        .StopSession { .. } => { p.notice = "" },
+        _ => {},
+    }
 }
 
 /// A request failed. The list stays.
@@ -127,10 +154,13 @@ pub fn SessionPicker.fail(mut p: SessionPicker, what: str) {
 }
 
 /// Whether there is nothing to pick at all.
-pub fn SessionPicker.is_empty(p: SessionPicker) -> bool { p.all && p.loaded && p.recent.len() == 0 }
+pub fn SessionPicker.is_empty(p: SessionPicker) -> bool { p.all && p.place.is_none() && p.loaded && p.recent.len() == 0 }
 
-priv fn SessionPicker.show_folders(mut p: SessionPicker, all: bool) {
+/// Lists something else, from the start.
+priv fn SessionPicker.go(mut p: SessionPicker, place: Option<Place>, all: bool) {
+    p.place = place.clone()
     p.all = all
+    p.above = .None
     p.loaded = false
     p.recent = []
     p.settled = 0
@@ -139,9 +169,25 @@ priv fn SessionPicker.show_folders(mut p: SessionPicker, all: bool) {
     p.notice = ""
 }
 
+/// The delegates of the selected session.
+priv fn SessionPicker.go_in(mut p: SessionPicker) {
+    let .Some(s) = p.selected() else { return }
+    p.go(.Some(Place { id: s.id.clone(), title: session_title(s) }), p.all)
+    p.search("")
+}
+
+/// From delegates to the session above them.
+priv fn SessionPicker.go_up(mut p: SessionPicker) {
+    let .Some(at) = p.place.clone() else { return }
+    p.go(p.above.clone(), p.all)
+    p.search("")
+    p.follow = at.id
+}
+
 priv fn SessionPicker.notice_work(mut p: SessionPicker) {
+    p.look.expire()
     for s in p.recent {
-        let busy = s.state.len() > 0 && s.state != "error"
+        let busy = s.is_working()
         if busy {
             if !p.worked.contains(s.id) { p.worked.push(s.id.clone()) }
         } else if p.worked.contains(s.id) {
@@ -150,6 +196,8 @@ priv fn SessionPicker.notice_work(mut p: SessionPicker) {
         }
     }
 }
+
+pub fn SessionInfo.is_working(s: SessionInfo) -> bool { s.state.len() > 0 && s.state != "error" }
 
 pub fn session_title(s: SessionInfo) -> str { if s.title.trim().len() > 0 { one_line(s.title) } else { "Untitled session" } }
 
@@ -161,11 +209,13 @@ pub fn SessionPicker.selected(p: SessionPicker) -> Option<SessionInfo> {
 /// Lists what matches. `follow`, or else the selected session, is selected afterwards. One that
 /// left the list passes the selection on to its neighbour.
 priv fn SessionPicker.filter(mut p: SessionPicker, follow: str) {
-    let id: str = if follow.len() > 0 { follow.clone() } else { match p.selected() { .Some(s) => s.id, .None => "" } }
+    let id: str = if follow.len() > 0 { follow.clone() } else if p.follow.len() > 0 { p.follow.clone() } else { match p.selected() { .Some(s) => s.id, .None => "" } }
     let words = words_of(p.query.lower())
     let out: Vec<SessionEntry> = []
     let seen: Vec<str> = []
-    if words.len() == 0 {
+    if words.len() == 0 && p.place.is_some() {
+        for s in p.recent { out.push(.One(s.clone())) }
+    } else if words.len() == 0 {
         for s in p.recent { if !s.settled && s.pinned { out.push(.One(s.clone())) } }
         for s in p.recent { if !s.settled && !s.pinned { out.push(.One(s.clone())) } }
         if p.settled > 0 {
@@ -174,7 +224,7 @@ priv fn SessionPicker.filter(mut p: SessionPicker, follow: str) {
         }
     } else {
         for s in p.recent {
-            let text = "${session_title(s)} ${root_label(s.root, p.home)} ${s.id} ${s.model}".lower()
+            let text = "${session_title(s)} ${root_label(s.root, p.home)} ${s.id} ${s.model} ${s.note}".lower()
             if words.any({ w => !text.contains(w) }) { continue }
             seen.push(s.id.clone())
             out.push(.One(s.clone()))
@@ -183,7 +233,10 @@ priv fn SessionPicker.filter(mut p: SessionPicker, follow: str) {
     }
     p.shown = out
     let at = p.cursor.index
-    if id.len() > 0 { for i in 0..p.shown.len() { if p.shown[i] is .One(s) { if s.id == id { at = i } } } }
+    if id.len() > 0 { for i in 0..p.shown.len() { if p.shown[i] is .One(s) { if s.id == id {
+        at = i
+        p.follow = ""
+    } } } }
     p.cursor.select(at, p.shown.len())
 }
 
@@ -220,6 +273,7 @@ priv fn change_entry(mut list: Vec<SessionInfo>, id: str, change: SessionChange)
                 s.settled = on
                 s.age_s = 0
             },
+            .NewTitle => {},
         }
     }
 }
@@ -236,12 +290,12 @@ priv fn SessionPicker.apply(mut p: SessionPicker, id: str, change: SessionChange
         if on && p.query.len() == 0 { if p.cursor.index + 1 < p.shown.len() && p.shown[p.cursor.index + 1] is .One(next) { follow = next.id.clone() } }
     }
     p.filter(follow)
-    .Change { id: id.clone(), change: change.clone() }
+    .Send(.ChangeSession { id: id.clone(), change: change.clone() })
 }
 
 priv fn SessionPicker.settle(mut p: SessionPicker) -> SessionAnswer {
     let .Some(s) = p.selected() else { return .Open }
-    if !s.settled && s.state.len() > 0 && s.state != "error" {
+    if !s.settled && s.is_working() {
         p.notice = "It is still working. Stop its turn before settling it."
         return .Open
     }
@@ -252,10 +306,29 @@ priv fn SessionPicker.settle(mut p: SessionPicker) -> SessionAnswer {
     p.apply(s.id, .Settled(!s.settled))
 }
 
+/// The first time it asks, the second it stops.
+priv fn SessionPicker.stop(mut p: SessionPicker, again: bool) -> SessionAnswer {
+    let .Some(s) = p.selected() else { return .Open }
+    if !s.is_working() {
+        p.notice = "It is not working."
+        return .Open
+    }
+    if !again {
+        p.stopping = s.id.clone()
+        p.notice = "Press x again to stop “${session_title(s)}”."
+        return .Open
+    }
+    p.notice = "Stopping…"
+    .Send(.StopSession { id: s.id.clone(), task: s.task.clone(), of: match p.place { .Some(at) => at.id.clone(), .None => "" } })
+}
+
 pub fn SessionPicker.press(mut p: SessionPicker, k: Press, height: u64) -> SessionAnswer {
     if k.name == "c-c" { return .Closed }
     if p.opening { return .Open }
-    if p.naming is .Some(title) { return p.name_key(title.clone(), k) }
+    let writing = p.writing.clone()
+    if writing is .Some(w) { return p.write_key(w.0, w.1.clone(), k) }
+    let again = p.stopping.len() > 0 && k.name == "x" && match p.selected() { .Some(s) => s.id == p.stopping, .None => false }
+    p.stopping = ""
     if k.name.len() > 0 && !k.pasted { p.notice = "" }
     let count = p.shown.len()
     let page = std.num.max(height.saturating_sub(TOP_ROWS + BOTTOM_ROWS) / ENTRY_ROWS, 1)
@@ -278,14 +351,15 @@ pub fn SessionPicker.press(mut p: SessionPicker, k: Press, height: u64) -> Sessi
     match name {
         "enter" => return p.choose(),
         "tab" => {
-            p.show_folders(!p.all)
+            if p.place.is_some() { return .Open }
+            p.go(.None, !p.all)
             p.search(p.query.clone())
         },
         "escape" | "escape escape" => {
             if p.query.len() > 0 { p.search("") } else if p.typing { p.typing = false } else { return .Closed }
         },
         _ => {
-            if !p.typing { return p.command(name) }
+            if !p.typing { return if name == "x" { p.stop(again) } else { p.command(name) } }
             if edited(p.query, k) is .Some(s) { p.search(s) }
         },
     }
@@ -301,11 +375,25 @@ priv fn SessionPicker.command(mut p: SessionPicker, name: view str) -> SessionAn
         "g" => p.cursor.select(0, count),
         "G" => p.cursor.select(count, count),
         "right" | "l" => return p.choose(),
+        "d" => p.go_in(),
+        "left" | "h" => p.go_up(),
+        "c-u" => p.look.scroll(true, p.look.page()),
+        "c-d" => p.look.scroll(false, p.look.page()),
         "q" => return .Closed,
         "/" => { p.typing = true },
-        "s" => return p.settle(),
-        "p" => { if p.selected() is .Some(s) { return p.apply(s.id, .Pinned(!s.pinned)) } },
-        "r" => { if p.selected() is .Some(s) { p.naming = .Some(s.title) } },
+        "m" => {
+            let .Some(s) = p.selected() else { return .Open }
+            if s.id == p.current { p.notice = "This one is open. Esc goes back to its prompt." } else { p.writing = .Some((.Prompt, "")) }
+        },
+        "s" if p.place.is_none() => return p.settle(),
+        "p" if p.place.is_none() => { if p.selected() is .Some(s) { return p.apply(s.id, .Pinned(!s.pinned)) } },
+        "r" => { if p.selected() is .Some(s) { p.writing = .Some((.Title, s.title)) } },
+        "R" => {
+            let .Some(s) = p.selected() else { return .Open }
+            p.notice = MAKING_TITLE
+            return .Send(.ChangeSession { id: s.id, change: .NewTitle })
+        },
+        "n" if p.place.is_some() => { p.writing = .Some((.Task, "")) },
         "n" => {
             let directory: str = match p.selected() { .Some(s) => s.root, .None => "" }
             p.opening = true
@@ -316,19 +404,24 @@ priv fn SessionPicker.command(mut p: SessionPicker, name: view str) -> SessionAn
     .Open
 }
 
-priv fn SessionPicker.name_key(mut p: SessionPicker, title: str, k: Press) -> SessionAnswer {
+priv fn SessionPicker.write_key(mut p: SessionPicker, what: Typing, text: str, k: Press) -> SessionAnswer {
     if !k.pasted && (k.name == "escape" || k.name == "escape escape") {
-        p.naming = .None
+        p.writing = .None
         return .Open
     }
-    if !k.pasted && k.name == "enter" {
-        p.naming = .None
-        let .Some(s) = p.selected() else { return .Open }
-        let clean = title.trim().clone()
-        return if clean.len() == 0 || clean == s.title { .Open } else { p.apply(s.id, .Title(clean)) }
+    if k.pasted || k.name != "enter" {
+        if edited(text, k) is .Some(s) { p.writing = .Some((what, s)) }
+        return .Open
     }
-    if edited(title, k) is .Some(s) { p.naming = .Some(s) }
-    .Open
+    p.writing = .None
+    let clean = text.trim().clone()
+    if clean.len() == 0 { return .Open }
+    if what == .Task { return match p.place { .Some(at) => .Send(.StartDelegate { of: at.id.clone(), task: clean }), .None => .Open } }
+    let .Some(s) = p.selected() else { return .Open }
+    if what == .Title { return if clean == s.title { .Open } else { p.apply(s.id, .Title(clean)) } }
+    // It is not stopped from here: opening it and writing there does that.
+    p.notice = if s.is_working() { "Sent. It reads this when its turn ends." } else { "Sent." }
+    .Send(.PromptSession { id: s.id.clone(), text: clean })
 }
 
 /// A one-line text after a key, or None when the key does not change it.
@@ -348,7 +441,7 @@ priv fn edited(text: str, k: Press) -> Option<str> {
 
 /// A click marks a session, and one on the marked session or its preview opens it.
 pub fn SessionPicker.point(mut p: SessionPicker, m: Mouse, now: u64) -> SessionAnswer {
-    if p.opening || p.naming.is_some() { return .Open }
+    if p.opening || p.writing.is_some() { return .Open }
     match m {
         .Click { row, col } => {
             if row < TOP_ROWS { return .Open }
@@ -361,11 +454,12 @@ pub fn SessionPicker.point(mut p: SessionPicker, m: Mouse, now: u64) -> SessionA
             }
             p.cursor.select(at, p.shown.len())
         },
-        .WheelUp | .WheelDown => {
+        .Wheel { up, col } if p.split > 0 && col >= p.split => p.look.scroll(up, 2),
+        .Wheel { up, .. } => {
             // One notch arrives as several events.
             if now < p.wheeled + WHEEL_NS { return .Open }
             p.wheeled = now
-            if m == .WheelUp { p.cursor.up(1, p.shown.len()) } else { p.cursor.down(1, p.shown.len()) }
+            if up { p.cursor.up(1, p.shown.len()) } else { p.cursor.down(1, p.shown.len()) }
         },
     }
     .Open

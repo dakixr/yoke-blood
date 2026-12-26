@@ -1,4 +1,5 @@
-/// Markdown as rows of styled text, laid out the way Rich lays it out for Python Yoke.
+/// Markdown as rows of styled text, laid out the way Rich lays it out for Python Yoke. Tables
+/// are byoke's own.
 namespace cli
 
 priv enum Node {
@@ -8,13 +9,12 @@ priv enum Node {
     Items { first: Option<u64>, items: Vec<Entry> },
     Code { lang: str, text: str },
     Rule,
-    Grid { heads: Vec<Text>, aligns: Vec<md.Align>, rows: Vec<GridRow> },
+    Grid { heads: Vec<Text>, sides: Vec<Side>, rows: Vec<Vec<Text>> },
     /// Raw HTML, which Rich leaves out but still puts a blank line around.
     Nothing,
 }
 
 priv struct Entry { nodes: Vec<Node> }
-priv struct GridRow { cells: Vec<Text> }
 
 /// A quote, list or list item that is still open.
 priv struct Open { kind: OpenKind, nodes: Vec<Node> = [], items: Vec<Entry> = [], first: Option<u64> = .None }
@@ -125,16 +125,16 @@ priv fn read_block(batch: md.Batch, i: u64, mut inlines: md.Inlines, mut stack: 
 
 priv fn read_table(batch: md.Batch, text: [u8], layout: md.TableLayout, mut inlines: md.Inlines) -> Node {
     let heads: Vec<Text> = []
-    let aligns: Vec<md.Align> = []
+    let sides: Vec<Side> = []
     for k in layout.start..layout.end {
         if k >= batch.columns.len { break }
         let c = batch.columns[k]
         let name = cell_text(c.cell.slice(text), mut inlines, PLAIN)
-        for p in mut name.pieces { p.style = Style { fg: .Ansi(6), bg: p.style.bg, attrs: p.style.attrs & ~BOLD } }
+        for p in mut name.pieces { p.style = p.style.over(HEADS) }
         heads.push(name)
-        aligns.push(c.align)
+        sides.push(match c.align { .Left => .Left, .Center => .Center, .Right => .Right, _ => .Auto })
     }
-    let rows: Vec<GridRow> = []
+    let rows: Vec<Vec<Text>> = []
     let at = layout.body
     while at < text.len {
         let end = std.bytes.find_byte(text, at, text.len, 10)
@@ -144,11 +144,11 @@ priv fn read_table(batch: md.Batch, text: [u8], layout: md.TableLayout, mut inli
             md.split_table_row(line, mut spans)
             let cells: Vec<Text> = []
             for k in 0..heads.len() { cells.push(if k < spans.len() { cell_text(spans[k].slice(line), mut inlines, PLAIN) } else { Text {} }) }
-            rows.push(GridRow { cells })
+            rows.push(cells)
         }
         at = end + 1
     }
-    .Grid { heads, aligns, rows }
+    .Grid { heads, sides, rows }
 }
 
 priv fn heading_style(level: u64) -> Style {
@@ -232,7 +232,7 @@ priv fn node_rows(n: Node, width: u64, diagrams: bool) -> Vec<Text> {
         .Items { first, items } => list_rows(first, items, room, diagrams),
         .Code { lang, text } => if diagrams && lang.lower() == "mermaid" { diagram_rows(text, room) } else { code_rows(lang, text, room) },
         .Rule => [styled("-".repeat(room), FAINT), Text {}],
-        .Grid { heads, aligns, rows } => grid_rows(heads, aligns, rows, room),
+        .Grid { heads, sides, rows } => table_box(heads, sides, rows, room),
         .Nothing => [],
     }
 }
@@ -264,93 +264,4 @@ priv fn list_rows(first: Option<u64>, items: Vec<Entry>, width: u64, diagrams: b
         number = number.saturating_add(1)
     }
     out
-}
-
-/// Takes `excess` cells away from the columns `may` allows, evenly, each losing at most `most`.
-priv fn shrink(mut widths: Vec<u64>, excess: u64, may: Vec<bool>, most: Vec<u64>) {
-    let shares: u64 = 0
-    for i in 0..widths.len() { if may[i] && most[i] > 0 { shares += 1 } }
-    let left = excess
-    for i in 0..widths.len() {
-        if !may[i] || most[i] == 0 || shares == 0 { continue }
-        let take = std.num.min(std.num.min(most[i], half_even(left, shares)), widths[i])
-        widths[i] -= take
-        left -= std.num.min(take, left)
-        shares -= 1
-    }
-}
-
-priv fn sum(v: Vec<u64>) -> u64 {
-    let n: u64 = 0
-    for x in v { n += x }
-    n
-}
-
-/// Narrows the widest columns first until the table fits.
-priv fn fit_columns(mut widths: Vec<u64>, room: u64) {
-    while sum(widths) > room {
-        let widest: u64 = 0
-        let second: u64 = 0
-        for w in widths { widest = std.num.max(widest, w) }
-        for w in widths { if w != widest { second = std.num.max(second, w) } }
-        if widest == second || widest <= 1 { break }
-        let excess = sum(widths) - room
-        let step = std.num.min(excess, widest - second)
-        shrink(mut widths, excess, widths.map({ w => w == widest }), widths.map({ _ => step }))
-        if step == 0 { break }
-    }
-    if sum(widths) > room { shrink(mut widths, sum(widths) - room, widths.map({ _ => true }), widths.clone()) }
-}
-
-priv fn grid_rows(heads: Vec<Text>, aligns: Vec<md.Align>, rows: Vec<GridRow>, width: u64) -> Vec<Text> {
-    let n = heads.len()
-    if n == 0 { return [] }
-    // Every column but the last has a space after it, and one more stands between columns.
-    let widths: Vec<u64> = []
-    for k in 0..n {
-        let w = widest_line(heads[k])
-        for r in rows { w = std.num.max(w, widest_line(r.cells[k])) }
-        widths.push(w + if k + 1 < n { 1 } else { 0 })
-    }
-    let extra = n + 1
-    fit_columns(mut widths, if width > extra { width - extra } else { 1 })
-    let out: Vec<Text> = [Text {}]
-    push_grid_row(mut out, heads, aligns, widths)
-    let total = sum(widths) + n - 1
-    out.push(styled(" ${"─".repeat(total)} ", Style { fg: .Ansi(6) }))
-    for r in rows { push_grid_row(mut out, r.cells, aligns, widths) }
-    out.push(Text {})
-    out
-}
-
-priv fn widest_line(t: Text) -> u64 {
-    let w: u64 = 0
-    for l in t.split_lines() { w = std.num.max(w, l.width()) }
-    w
-}
-
-priv fn push_grid_row(mut out: Vec<Text>, cells: Vec<Text>, aligns: Vec<md.Align>, widths: Vec<u64>) {
-    let columns: Vec<GridRow> = []
-    let height: u64 = 1
-    let n = cells.len()
-    for k in 0..n {
-        let gap: u64 = if k + 1 < n { 1 } else { 0 }
-        let lines = cells[k].wrap(if widths[k] > gap { widths[k] - gap } else { 1 })
-        height = std.num.max(height, lines.len())
-        columns.push(GridRow { cells: lines })
-    }
-    for y in 0..height {
-        let row = plain(" ")
-        for k in 0..n {
-            let gap: u64 = if k + 1 < n { 1 } else { 0 }
-            let room = if widths[k] > gap { widths[k] - gap } else { 0 }
-            let piece = if y < columns[k].cells.len() { columns[k].cells[y].clone() } else { Text {} }
-            let spare = room - std.num.min(piece.width(), room)
-            let before = match aligns[k] { .Right => spare, .Center => spare / 2, _ => 0 }
-            row.push(spaces(before))
-            row.join(piece)
-            row.push(spaces(spare - before + if k + 1 < n { 2 } else { 1 }))
-        }
-        out.push(row)
-    }
 }

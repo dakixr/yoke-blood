@@ -42,7 +42,7 @@ def run(binary):
                 assert term.until("Summarize older context before the next prompt with:"), screen()
                 assert term.until("local"), screen()
                 for _ in range(20):
-                    if any(line.startswith(">") and "summarizer" in line for line in term.lines()):
+                    if any(line.startswith("▌") and "summarizer" in line for line in term.lines()):
                         break
                     term.send(key("up"))
                     term.run(0.1)

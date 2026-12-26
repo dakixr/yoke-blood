@@ -1,24 +1,5 @@
 namespace attach
 
-priv fn coordination_text(command: str,v: std.json.Value) -> str {
-    if command=="/send" { return "Message sent." }
-    if command=="/parent" { return "This session has no parent." }
-    if command=="/delegate" { return "Delegated ${field(v,"taskID")} · /open ${field(v,"childSessionID")}" }
-    if command=="/cancel" { return "Cancellation requested for ${field(v,"taskID")}." }
-    if command=="/task" { return "${field(v,"title")} · ${field(v,"status")}\n${field(v,"summary")}" }
-    let lines: Vec<str> = []
-    if command=="/inbox" {
-        for m in rows(get(v,"messages")) { lines.push("${field(m,"from")} · ${field(m,"text")}") }
-        if lines.len()==0 { return "Inbox is empty." }
-    } else {
-        for t in rows(get(v,"tasks")) {
-            lines.push("${field(t,"taskID")} · ${field(t,"status")} · ${field(t,"title")} · /open ${field(t,"childSessionID")}")
-        }
-        if lines.len()==0 { return "No delegated tasks." }
-    }
-    std.text.join(lines,"\n")
-}
-
 priv fn scope_text(scope: cli.Scope) -> str { match scope { .Session => "session", .Repo => "repo", .Global => "global" } }
 
 priv fn mcp_tool(s: Session,server: str,tool: str,scope: cli.Scope,on: bool) -> str needs { Socket } fails { Error } {
@@ -129,6 +110,16 @@ priv fn replace_session(mut s: Session,id: str,reason: cli.Opening,directory: st
     s = next
 }
 
+/// A turn of another session runs with this terminal's environment, as if it were open here. The
+/// daemon keeps that with the prompt, so the session can be left at once.
+priv fn lend(s: Session,id: str) needs { Socket } fails { Error } {
+    if id != s.info.id { let _ = request(s.ep,"PUT","/session/${escape(id)}/client",client(s))? }
+}
+
+priv fn take_back(s: Session,id: str) needs { Socket } {
+    if id != s.info.id { let _ = request(s.ep,"DELETE","/session/${escape(id)}/client?owner=${s.owner}") ?? return }
+}
+
 priv fn handle(mut s: Session,r: cli.Request) needs { Needs } fails { Error } {
     let b = s.base.clone()
     match r {
@@ -139,10 +130,29 @@ priv fn handle(mut s: Session,r: cli.Request) needs { Needs } fails { Error } {
         },
         .NewSession { directory } => return replace_session(mut s,"",.New,directory)?,
         .ChangeSession { id,change } => {
-            let body = yoke.Obj.new()
-            body = match change { .Title(t) => body.str("title",t), .Pinned(on) => body.bool("pinned",on), .Settled(on) => body.bool("archived",on) }
-            let _ = request(s.ep,"PATCH","/session/${escape(id)}",body.done())?
+            if change == .NewTitle {
+                let _ = request(s.ep,"POST","/session/${escape(id)}/title/regenerate")?
+            } else {
+                let body = yoke.Obj.new()
+                body = match change { .Title(t) => body.str("title",t), .Pinned(on) => body.bool("pinned",on), .Settled(on) => body.bool("archived",on), .NewTitle => body }
+                let _ = request(s.ep,"PATCH","/session/${escape(id)}",body.done())?
+            }
             if id == s.info.id { refresh(mut s)? }
+        },
+        .PromptSession { id,text } => {
+            lend(s,id)?
+            defer { take_back(s,id) }
+            let body = yoke.Obj.new().str("clientID",s.owner).str("delivery","queue").bool("resume",true).raw("prompt",yoke.Obj.new().str("text",text).done()).done()
+            let _ = request(s.ep,"POST","/session/${escape(id)}/prompt",body)?
+        },
+        .StartDelegate { of,task } => {
+            lend(s,of)?
+            defer { take_back(s,of) }
+            let _ = request(s.ep,"POST","/session/${escape(of)}/task",yoke.Obj.new().str("task",task).str("clientID",s.owner).done())?
+        },
+        .StopSession { id,task,of } => {
+            let path = if task != "" { "/session/${escape(of)}/task/${escape(task)}/cancel" } else { "/session/${escape(id)}/interrupt" }
+            let _ = request(s.ep,"POST",path,"{}")?
         },
         .ForkSession => return replace_session(mut s,"",.Forked)?,
         .OpenSession { id } => return replace_session(mut s,id,.Resumed)?,
@@ -176,29 +186,17 @@ priv fn handle(mut s: Session,r: cli.Request) needs { Needs } fails { Error } {
             refresh(mut s)?
         },
         .SwitchModel { provider,model } => return switch_model(mut s,provider,model)?,
-        .Coordinate { command,argument } => {
-            if command=="/usage" {
-                let report=get_data(s.ep,"$b/usage")?
-                s.out.push(.Notice(usage_text(report)))
+        .SetCold { to } => {
+            if to!="" && to!="on" && to!="off" {
+                s.out.push(.Notice("Usage: /cold [on|off]"))
                 return
             }
-            if command=="/cold" {
-                if argument!="" && argument!="on" && argument!="off" {
-                    s.out.push(.Notice("Usage: /cold [on|off]"))
-                    return
-                }
-                let info=if argument=="" { get_data(s.ep,b)? }
-                    else { get(request(s.ep,"PATCH","$b/cold",yoke.Obj.new().bool("enabled",argument=="on").done())?,"data") }
-                let cold=info.get("coldCompaction") ?? .Null
-                let who = get(cold,"defaultSelection")
-                let name = cli.ColdChoice { provider: field(who,"provider"), model: field(who,"model"), effort: field(who,"reasoningEffort") }.label()
-                s.out.push(.Notice(if yoke.flag(cold,"enabled") { "Cold compaction on. After 30 minutes idle, $name summarizes older context before the next prompt. Use /cold then to choose another model." } else { "Cold compaction off." }))
-            } else {
-                let body=yoke.Obj.new().str("command",command).str("argument",argument).str("clientID",s.owner).done()
-                let result=get(request(s.ep,"POST","$b/coordinate",body)?,"data")
-                if command=="/parent" && field(result,"parentSessionID")!="" { return replace_session(mut s,field(result,"parentSessionID"),.Resumed)? }
-                s.out.push(.Notice(coordination_text(command,result)))
-            }
+            let info=if to=="" { get_data(s.ep,b)? }
+                else { get(request(s.ep,"PATCH","$b/cold",yoke.Obj.new().bool("enabled",to=="on").done())?,"data") }
+            let cold=info.get("coldCompaction") ?? .Null
+            let who = get(cold,"defaultSelection")
+            let name = cli.ColdChoice { provider: field(who,"provider"), model: field(who,"model"), effort: field(who,"reasoningEffort") }.label()
+            s.out.push(.Notice(if yoke.flag(cold,"enabled") { "Cold compaction on. After 30 minutes idle, $name summarizes older context before the next prompt. Use /cold then to choose another model." } else { "Cold compaction off." }))
             return
         },
         .Compact => {

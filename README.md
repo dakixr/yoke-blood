@@ -43,20 +43,15 @@ configuration and `YOKE_CODEX_*` environment settings, including proxy routes.
 
 In the web UI, **Delegates** in the session header lists this session's tasks with
 their progress and results. Delegates never appear as sessions in the sidebar.
-The terminal has the same controls, and also starts tasks and shows the inbox. A delegate gets the task text, workspace and model selection.
+In the terminal, `/delegates` lists them with the end of the selected conversation beside
+them. `Enter` opens one, `m` sends it a prompt without opening it, `n` starts one, and `x`
+twice stops one. A prompt sent with `m` waits for the running turn to end. `Left` goes up,
+from a delegate to the ones beside it and then to all sessions. There, `d` lists the
+delegates of any session.
+
+A delegate gets the task text, workspace and model selection.
 It starts with its own conversation. Concurrent writers share files, so give
 each writer distinct paths or specify a different checkout with `directory`.
-
-```text
-/delegate Review the parser changes and report edge cases. Read only.
-/tasks
-/task TASK_ID
-/cancel TASK_ID
-/open SESSION_ID
-/parent
-/send SESSION_ID What did you find?
-/inbox
-```
 
 The `session.cooperate` capability enables `orchestrator_capabilities`,
 `session_create`, `delegate_task`, `task_status`, `task_cancel`, `task_question`,
@@ -70,17 +65,21 @@ Permission decisions stay with the user.
 ## Switching sessions in the terminal
 
 Press `Left` at the start of the prompt for the sessions sidebar, or start with it:
-`byoke resume`. `/resume TEXT` opens it with a search. It lists the sessions of every
-folder with their state, and shows the end of the selected conversation beside them when
-the terminal has at least 90 columns.
+`byoke resume`. It lists the sessions of every folder with their state, and shows the
+end of the selected conversation beside them when the terminal has at least 90 columns.
 
 | Key | Does |
 | --- | --- |
 | `Up` `Down` `j` `k` `g` `G` | Move. The wheel and clicks work too. |
 | `Right` or `Enter` | Open the session, or fold and unfold **Settled** |
+| `d` `Left` | Into the session's delegates, and back up |
+| `m` | Prompt the session without opening it |
+| `x` twice | Stop its turn |
 | `s` | Settle a session, or bring it back |
-| `p` `r` | Pin or rename |
-| `n` | New session in the same folder |
+| `p` | Pin |
+| `r` `R` | Rename, or have a new title written |
+| `n` | New session in the same folder, or a new delegate |
+| `Ctrl+U` `Ctrl+D` | Scroll the conversation. The wheel over it does too. |
 | `/` | Search titles, folders and conversations. An arrow goes back to the list. |
 | `Tab` | Only this folder, or all of them |
 | `Esc` | Clear the search, then go back |

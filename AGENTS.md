@@ -85,7 +85,7 @@ results, also with Yoke's Python environment.
 `scripts/test_tls.sh build/fetch` checks certificate handling.
 
 `tests/cli` compares the terminal UI with Python Yoke's. byoke now differs on purpose in
-tool lines, commentary, `Esc`, completion and rewinding, so read those rows as expected
+tool lines, commentary, `Esc`, completion, rewinding, tables and menus, so read those rows as expected
 differences. Build `uidemo.main` to
 `build/uidemo` first, and use a Python that has `pyte`:
 

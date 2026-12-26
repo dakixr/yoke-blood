@@ -41,7 +41,8 @@ pub service Backend {
     SetEffort { effort: str },
     /// Answered by `ModelSwitched`.
     SwitchModel { provider: str, model: str },
-    Coordinate { command: str, argument: str },
+    /// Turns summaries of idle sessions `on` or `off`, or says how it is.
+    SetCold { to: str },
     /// Runs a command for the user and adds it, with its output, to the conversation. Answered by `ShellEnded`.
     Shell { command: str },
     StopShell,
@@ -54,6 +55,12 @@ pub service Backend {
     OpenSession { id: str },
     /// Of any session, open or not.
     ChangeSession { id: str, change: SessionChange },
+    /// Prompts another session, after the turn it may be running.
+    PromptSession { id: str, text: str },
+    /// Starts a delegate of the session `of`.
+    StartDelegate { of: str, task: str },
+    /// Stops the turn of a session, or the delegate's `task` of the session `of`.
+    StopSession { id: str, task: str, of: str },
     SetTitle { title: str },
     RegenerateTitle,
     SetPinned { pinned: bool },
@@ -75,7 +82,7 @@ pub service Backend {
     Detach,
 }
 
-@derive(Eq, Show) pub enum SessionChange { Title(str), Pinned(bool), Settled(bool) }
+@derive(Eq, Show) pub enum SessionChange { Title(str), Pinned(bool), Settled(bool), NewTitle }
 
 @derive(Eq, Show) pub enum Query {
     Models,
@@ -91,10 +98,12 @@ pub service Backend {
     Info,
     ToolCalls,
     Processes,
-    AgentRuns,
+    Usage,
     Sessions { search: str, all: bool },
     /// The last messages of a session.
     Preview { id: str },
+    /// Newest first, with the running ones on top.
+    Delegates { of: str },
 }
 
 // ---------------------------------------------------------------- events
@@ -137,10 +146,11 @@ pub service Backend {
     Info(Vec<InfoLine>),
     ToolCalls(Vec<ToolCall>),
     Processes(Vec<Process>),
-    AgentRuns(Vec<AgentRun>),
+    Table { title: str, heads: Vec<str>, rows: Vec<Vec<str>> },
     /// The latest sessions, or those `search` finds. Repeats the question.
     Sessions { search: str, all: bool, list: Vec<SessionInfo>, settled: u64 },
     Preview { id: str, messages: Vec<Message> },
+    DelegatesOf { id: str, above: Option<Place>, list: Vec<SessionInfo> },
     /// `request` could not be done. `text` is for the user.
     Failed { request: Request, text: str },
     /// Something to tell the user that no request asked for.
@@ -229,6 +239,8 @@ pub fn View.busy(v: View) -> bool { v.state != .Idle && v.state != .Error }
     efforts: Vec<str> = []
     usage: Option<ContextUse> = .None
     cold: Cold = Cold {}
+    /// The session that delegated to it.
+    parent: Option<Place> = .None
     /// Where a search found its text, with `<mark>` around each match.
     snippet: str = ""
     /// The rest is known in a list. Seconds since the last prompt, or since it was settled.
@@ -238,6 +250,13 @@ pub fn View.busy(v: View) -> bool { v.state != .Idle && v.state != .Error }
     state: str = ""
     work_ms: u64 = 0
     queued: u64 = 0
+    /// Its delegates that run now.
+    delegates: u64 = 0
+    /// For a delegate: its task and role, how that ended, and its current step or its answer.
+    task: str = ""
+    role: str = ""
+    outcome: str = ""
+    note: str = ""
 }
 
 @derive(Eq, Show) pub struct ColdChoice { provider: str = "", model: str = "", effort: str = "" }
@@ -347,17 +366,6 @@ pub fn View.busy(v: View) -> bool { v.state != .Idle && v.state != .Error }
 }
 
 @derive(Copy, Eq, Show) pub enum ProcessStatus { Running, Exited, Failed }
-
-@derive(Eq, Show) pub struct AgentRun {
-    agent: str
-    name: str = ""
-    model: str = ""
-    status: str = ""
-    observation: str = ""
-    last_tool: str = ""
-    tools: Option<u64> = .None
-    started: str = ""
-}
 
 @derive(Eq, Show) pub struct PermissionRequest { id: str, permission: str, message: str, tool: str = "" }
 

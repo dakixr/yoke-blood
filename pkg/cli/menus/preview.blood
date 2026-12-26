@@ -1,0 +1,67 @@
+/// The end of a conversation beside the list it was selected in, with a way to scroll back.
+namespace cli
+
+pub struct Preview {
+    priv id: str = ""
+    priv messages: Vec<Message> = []
+    priv blocks: Vec<Block> = []
+    priv rows: Vec<Text> = []
+    priv width: u64 = 0
+    /// Rows below the ones shown.
+    priv below: u64 = 0
+    priv room: u64 = 1
+    /// Shown until a newer copy arrives.
+    priv old: bool = false
+}
+
+/// Whether `id` has to be asked for.
+pub fn Preview.lacks(v: Preview, id: str) -> bool { v.old || v.id != id }
+
+/// The conversation may have gone on.
+pub fn Preview.expire(mut v: Preview) { v.old = true }
+
+pub fn Preview.set(mut v: Preview, id: str, messages: Vec<Message>) {
+    let was = v.rows.len()
+    let same = v.id == id
+    v.id = id.clone()
+    v.old = false
+    if same && v.messages == messages { return }
+    v.messages = messages.clone()
+    v.blocks = history_blocks(messages)
+    if !same { v.below = 0 }
+    let width = v.width
+    v.lay(width)
+    // Someone reading further up keeps their place.
+    if same && v.below > 0 { v.below += v.rows.len().saturating_sub(was) }
+}
+
+priv fn Preview.lay(mut v: Preview, width: u64) {
+    v.width = width
+    v.rows = []
+    if width == 0 { return }
+    for b in v.blocks { v.rows.append_move(b.rows(width, true)) }
+    let to = v.rows.len()
+    while to > 0 && v.rows[to - 1].is_empty() { to -= 1 }
+    let from: u64 = 0
+    while from < to && v.rows[from].is_empty() { from += 1 }
+    v.rows = v.rows.slice(from, to)
+}
+
+pub fn Preview.scroll(mut v: Preview, up: bool, by: u64) {
+    v.below = if up { std.num.min(v.below + by, v.rows.len().saturating_sub(v.room)) } else { v.below.saturating_sub(by) }
+}
+
+pub fn Preview.is_empty(v: Preview) -> bool { v.messages.len() == 0 }
+
+pub fn Preview.page(v: Preview) -> u64 { std.num.max(v.room / 2, 1) }
+
+/// At most `height` rows of the conversation `id`, or nothing until it is here.
+pub fn Preview.view(mut v: Preview, id: str, width: u64, height: u64) -> Vec<Text> {
+    if v.id != id { return [] }
+    if v.width != width { v.lay(width) }
+    v.room = std.num.max(height, 1)
+    if v.rows.len() == 0 { return [styled("No messages yet.", Style { fg: GREY })] }
+    v.below = std.num.min(v.below, v.rows.len().saturating_sub(v.room))
+    let to = v.rows.len() - v.below
+    v.rows.slice(to.saturating_sub(v.room), to)
+}

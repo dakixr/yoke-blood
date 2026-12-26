@@ -26,7 +26,7 @@ pub struct Setup {
 @derive(Copy, Eq) pub enum Closing { No, WhenIdle { until: u64 }, Now }
 
 /// Data the user is waiting for, and what it is for.
-@derive(Eq) pub enum Ask { None, Models, ColdModels, Tools, Mcp { open: str }, McpTools { server: str }, Tree { at: str }, Info, Calls, Processes, Agents, Rewind }
+@derive(Eq) pub enum Ask { None, Models, ColdModels, Tools, Mcp { open: str }, McpTools { server: str }, Tree { at: str }, Info, Calls, Processes, Rewind }
 
 @derive(Eq) pub enum LineUse { Label { entry: str }, Summary { entry: str }, QueueItem, Answer { id: str } }
 
@@ -218,12 +218,13 @@ pub fn Ui.mouse(mut u: Ui, m: Mouse, now: u64) needs { Backend } {
 pub fn Ui.pointable(u: Ui) -> bool { u.mode == .Rewind || u.mode == .Sessions }
 
 /// Shows the saved sessions, to switch between them and tidy up.
-pub fn Ui.open_sidebar(mut u: Ui, search: str = "") needs { Backend } {
+/// `place` lists the delegates of that session instead.
+pub fn Ui.open_sidebar(mut u: Ui, search: str = "", place: Option<Place> = .None) needs { Backend } {
     if u.setup.basic {
         Backend.send(.Load(.Sessions { search: search.clone(), all: true }))
         return
     }
-    u.sessions.open(search, u.setup.home, u.session.id)
+    u.sessions.open(search, u.setup.home, u.session.id, place)
     u.mode = .Sessions
     ask_sessions(mut u)
 }
@@ -246,7 +247,7 @@ priv fn session_answer(mut u: Ui, a: SessionAnswer) needs { Backend } {
         // The list stays until the session is there.
         .Picked(id) => Backend.send(.OpenSession { id: id.clone() }),
         .New { directory } => Backend.send(.NewSession { directory: directory.clone() }),
-        .Change { id, change } => Backend.send(.ChangeSession { id: id.clone(), change: change.clone() }),
+        .Send(r) => Backend.send(r),
     }
 }
 
@@ -266,7 +267,7 @@ priv fn prompt_key(mut u: Ui, p: Press, now: u64) needs { Backend, std.sys.Fs, s
         .Used => return,
         .Open(id) => {
             Backend.send(.OpenSession { id })
-            show_briefly(mut u, "Use /parent to go back.", now)
+            show_briefly(mut u, "Press Left at the start of the prompt to go back.", now)
             return
         },
     }
@@ -282,7 +283,8 @@ priv fn prompt_key(mut u: Ui, p: Press, now: u64) needs { Backend, std.sys.Fs, s
         u.left_at = if again || u.editor.cursor() > 0 { now } else { 0 }
         if !again && u.editor.cursor() == 0 && u.chord.len() == 0 {
             u.completion = .None
-            u.open_sidebar()
+            // Out of a delegate, that leads to the ones beside it.
+            u.open_sidebar("", u.session.parent)
             return
         }
     }
@@ -394,7 +396,7 @@ priv fn act(mut u: Ui, a: Action, now: u64) needs { Backend, std.sys.Fs, std.sys
         .ProcessInspector => u.load(.Processes, .Processes),
         .QueueManager => u.open_queue(),
         .ModelMenu => u.load(.Models, .Models),
-        .Sidebar => u.open_sidebar(),
+        .Sidebar => u.open_sidebar("", u.session.parent),
         .SessionTree => u.load(.Tree { at: "" }, .Tree),
         .Rewind => { if u.busy() { u.note("Stop the current turn before going back.") } else { u.load(.Rewind, .Transcript) } },
         .OutsideEditor => { u.outside = true },

@@ -29,15 +29,11 @@ pub fn Ui.run_line(mut u: Ui, line: str, queue: bool, now: u64) needs { Backend,
     } else if c.id == .Skill && queue && (u.busy() || u.view.queue.items.len() > 0) {
         u.submit(line, true, now)
     } else {
-        if c.id==.Coordinate {
-            if c.name=="/cold" && rest.len()==0 && !u.setup.basic && u.is_cold(now) {
-                u.load(.ColdModels, .Models)
-                return
-            }
-            if c.name=="/cold" && rest=="off" { u.cold = .None }
-            if c.name=="/open" { Backend.send(.OpenSession {id:rest.clone()}) }
-            else { Backend.send(.Coordinate {command:c.name.clone(),argument:rest.clone()}) }
-        } else { run_slash(mut u, c.id, rest) }
+        if c.id == .Cold && rest.len() == 0 && !u.setup.basic && u.is_cold(now) {
+            u.load(.ColdModels, .Models)
+            return
+        }
+        run_slash(mut u, c.id, rest)
     }
 }
 
@@ -61,7 +57,12 @@ priv fn shell_ended(mut u: Ui, command: str, output: str, status: str) {
 
 priv fn run_slash(mut u: Ui, id: Slash, rest: str) needs { Backend, std.sys.Fs } {
     match id {
-        .Coordinate => {},
+        .Usage => Backend.send(.Load(.Usage)),
+        .Cold => {
+            if rest == "off" { u.cold = .None }
+            Backend.send(.SetCold { to: rest.clone() })
+        },
+        .Delegates => u.open_sidebar("", .Some(Place { id: u.session.id.clone(), title: session_title(u.session) })),
         .Help => u.note(command_help(u.setup.basic)),
         .Shortcuts => u.note(shortcut_help(u.setup.basic)),
         .Compact => {
@@ -76,7 +77,6 @@ priv fn run_slash(mut u: Ui, id: Slash, rest: str) needs { Backend, std.sys.Fs }
         .RegenerateTitle => Backend.send(.RegenerateTitle),
         .Tree => u.load(.Tree { at: "" }, .Tree),
         .Rewind => { if u.stoppable() { u.note("Stop the current turn before going back.") } else { u.load(.Rewind, .Transcript) } },
-        .Resume => u.open_sidebar(rest),
         .Model => { if rest.len() > 0 { u.note("Usage: /model") } else { u.load(.Models, .Models) } },
         .Tools => u.load(.Tools, .Tools),
         .Mcp => u.load(.Mcp { open: rest.clone() }, .Mcp { tools: false }),
@@ -89,7 +89,6 @@ priv fn run_slash(mut u: Ui, id: Slash, rest: str) needs { Backend, std.sys.Fs }
             else { u.open_queue() }
         },
         .Ps => u.load(.Processes, .Processes),
-        .Agents => u.load(.Agents, .AgentRuns),
         .Image => attach_named(mut u, rest),
         .Skill => {
             let name = words_of(rest)[0].clone()

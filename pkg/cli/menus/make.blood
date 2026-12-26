@@ -5,13 +5,13 @@ priv const MOVE_KEYS: str = "Use Up/Down or j/k"
 
 pub fn model_menu(models: Vec<Model>, session: SessionInfo) -> Menu {
     let cells: Vec<Vec<str>> = []
-    for m in models { cells.push(["  ", m.provider.clone(), m.id.clone(), "${m.context}", std.text.join(m.efforts, ", ")]) }
+    for m in models { cells.push(["  ", m.provider.clone(), m.id.clone(), count_text(m.context), std.text.join(m.efforts, ", ")]) }
     let cols = Columns.of(["  ", "Provider", "Model", "Context", "Thinking"], cells, [0, 0, 0, 0, 42], 3)
     let rows: Vec<MenuRow> = []
     for i in 0..models.len() {
         let star: str = if models[i].provider == session.provider && models[i].id == session.model { "*" } else { " " }
         let rest = cols.row(cells[i])[2..].clone()
-        rows.push(MenuRow { text: " $star$rest", selected: ">$star$rest", key: "$i" })
+        rows.push(MenuRow { text: " $star$rest", selected: "▌$star$rest", key: "$i" })
     }
     Menu {
         purpose: .SwitchModel, title: "Switch model:", subtitle: "Current model is marked with `*`.", header: cols.header(), rows,
@@ -68,7 +68,7 @@ priv fn list_menu(purpose: Purpose, title: str, subtitle: str, items: Vec<(str, 
     let rows: Vec<MenuRow> = []
     for i in items {
         let text: str = if i.2.len() > 0 { "${i.1} - ${i.2}" } else { i.1.clone() }
-        rows.push(MenuRow { text: "  $text", selected: "> $text", key: i.0.clone() })
+        rows.push(MenuRow { text: "  $text", selected: "▌ $text", key: i.0.clone() })
     }
     Menu { purpose: purpose.clone(), title: title.clone(), subtitle: subtitle.clone(), rows, footer: footer.clone(), full: false }
 }
